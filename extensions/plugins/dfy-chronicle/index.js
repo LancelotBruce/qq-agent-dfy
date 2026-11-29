@@ -1,4 +1,4 @@
-// 本机调试编年史 · 让机器人查得到 2026-10-27 → 11-27 的调试过程
+// 大肥鱼调试编年史 · 让机器人查得到 2026-10-27 → 11-27 的调试过程
 // 数据由《调试编年史.html》解析而来，纯本地只读，不联网、不写用户数据。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -53,7 +53,7 @@ function buildDocs() {
   const add = (doc) => docs.push(doc);
 
   add({
-    id: 'OVERVIEW', kind: '总览', title: '本机调试编年史总览',
+    id: 'OVERVIEW', kind: '总览', title: '大肥鱼调试编年史总览',
     date: data.span, text: [
       `时间跨度 ${data.span}，连续 ${data.days} 天，${data.versions} 个版本号，${data.incidents.length} 起有档案的事故，${data.extensionCount} 个插件与技能。`,
       `主线：${data.phases.map((p) => `${p.date} ${p.title}`).join('；')}。`,
@@ -189,7 +189,7 @@ function findDoc(id) {
 }
 
 function header() {
-  return `本机调试编年史｜${data.span}｜${data.days} 天｜${data.phases.length} 段主线｜${data.incidents.length} 起事故`;
+  return `大肥鱼调试编年史｜${data.span}｜${data.days} 天｜${data.phases.length} 段主线｜${data.incidents.length} 起事故`;
 }
 
 function overviewText() {
@@ -278,7 +278,7 @@ function registerTools(a) {
   a.registerTool({
     id: 'chronicle_send_image',
     name: '发调试编年史长图',
-    description: '把《本机调试编年史》整页长图发到当前会话。用户说「发编年史长图」「看看这张图」「把编年史发我」时用。',
+    description: '把《大肥鱼调试编年史》整页长图发到当前会话。用户说「发编年史长图」「看看这张图」「把编年史发我」时用。',
     category: 'media',
     icon: '🖼️',
     parameters: {
@@ -292,7 +292,7 @@ function registerTools(a) {
         if (!chatKey) return { content: '不知道发哪个会话：当前上下文没有 chatKey。', isError: true };
         if (!fs.existsSync(IMAGE_FILE)) return { content: '编年史长图文件不在，先重新生成。', isError: true };
         if (!ctx?.sender?.sendImage) return { content: '当前上下文不能发图。', isError: true };
-        await ctx.sender.sendImage(chatKey, { file: IMAGE_FILE }, { note: '本机调试编年史长图' });
+        await ctx.sender.sendImage(chatKey, { file: IMAGE_FILE }, { note: '大肥鱼调试编年史长图' });
         return { content: '编年史长图已发到当前会话。' };
       } catch (e) { return { content: `发长图失败：${e?.message ?? e}`, isError: true }; }
     }

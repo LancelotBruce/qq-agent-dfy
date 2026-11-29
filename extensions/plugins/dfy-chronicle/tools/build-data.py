@@ -80,7 +80,7 @@ def main():
 
     data = {
         "id": "dfy-chronicle",
-        "title": "本机调试编年史",
+        "title": "大肥鱼调试编年史",
         "subtitle": txt(soup.select_one(".lede")),
         "span": "2026-10-27 → 2026-11-27",
         "days": 32, "versions": 8, "incidentCount": len(incidents), "extensionCount": 17,
