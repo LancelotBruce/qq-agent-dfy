@@ -18,6 +18,7 @@ import {resolveScheme} from '../panels/theme.js';
 import {createIcon} from '../panels/icons.js';
 import {LOCAL_PROTOCOL_RELEASES,localProtocolLoginUrl} from '../panels/local-protocol-links.js';
 import {installMotion,observeInterfaceMotion} from '../panels/motion.js';
+import {bindDestructiveAction} from '../panels/destructive-action.js';
 import {createRefreshQueue} from './refresh-queue.js';
 import {createPanelRecovery} from './panel-recovery.js';
 import {createStartupNavigation} from './startup-navigation.js';
@@ -192,6 +193,23 @@ function applyRuntimeStatus(patch){
 pauseControls=createPauseControls({api,button:pauseButton,getPaused:()=>runtimeStatus.orchestrator?.paused,
   onBusy:value=>{pauseBusy=value;renderRuntime();},commitStatus:applyRuntimeStatus,notify:toast,refresh:()=>pollStatus()});
 window.addEventListener('pagehide',event=>{if(!event.persisted)pauseControls.dispose();});
+const quitButton=document.querySelector('#quit-btn');
+if(quitButton){
+  if(typeof window.qqAgentShell?.quit==='function'){
+    quitButton.hidden=false;
+    quitButton.prepend(createIcon('power',{size:14}));
+    bindDestructiveAction(quitButton,{
+      clicks:4,
+      action:()=>window.qqAgentShell.quit(),
+      target:()=>quitButton,
+      key:'shell-quit',
+      layoutMotion:false,
+      impact:'退出 QQ Agent：停止机器人与协议端；本次守护不再拉起，手动双击或重启后恢复。',
+    });
+  }else{
+    quitButton.remove();
+  }
+}
 const externalLinks={
   'quote-btn':'https://kondius.cn/qq-agent/holyshits',
   'skill-market-btn':'https://www.kondius.cn/qq-agent/skill-market/',

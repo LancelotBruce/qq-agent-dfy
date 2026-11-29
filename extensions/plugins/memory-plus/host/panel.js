@@ -903,11 +903,14 @@
     return out.join('\n');
   }
 
-  function profCardHtml(item) {
+  function profCardHtml(item, cap) {
     var uid = esc(item.userId);
     var head = '<span class="mem-who">' + esc(item.name) + ' <span class="muted">(QQ ' + uid + ')</span>'
       + '<span class="muted">　画像 ' + (Number(item.portrait) || 0) + ' · 长期 ' + (Number(item.long) || 0)
-      + ' · 事件 ' + (Number(item.events) || 0) + ' · 短期 ' + (Number(item.shortTerm) || 0) + '</span></span>';
+      + '（喂 ≤' + Math.min(Number(cap) || 5, Number(item.long) || 0) + '）'
+      + ' · 事件 ' + (Number(item.events) || 0) + ' · 短期池 ' + (Number(item.shortTerm) || 0)
+      + ((Number(item.demoted) || 0) ? '（回落 ' + Number(item.demoted) + '）' : '')
+      + '</span></span>';
     return '<details class="collapsible mem-fold" data-prof="' + uid + '">'
       + '<summary>' + head
       + '<span class="mem-actions"><button class="btn btn-small" data-mp="prof-consolidate" data-uid="' + uid + '" title="只整理这个人：回看聊天记录补新记忆、重压标签、判晋升">整理他</button></span>'
@@ -964,13 +967,14 @@
       return;
     }
     var items = (r && r.items) || [];
+    var cap = Math.max(1, Number((r && r.ttl && r.ttl.inject) || 5));
     var sub = q1('#mp-prof-sub');
     if (sub) sub.textContent = '一人一份、跨会话合并　共 ' + items.length + ' 人　目录：' + (r.dir || '');
     if (!items.length) {
       list.innerHTML = '<div class="muted" style="padding:10px">档案目录还是空的，先整理任意一个会话就会生成</div>';
       return;
     }
-    list.innerHTML = items.map(profCardHtml).join('\n');
+    list.innerHTML = items.map(function (it) { return profCardHtml(it, cap); }).join('\n');
 
     qa('details[data-prof]', list).forEach(function (el) {
       el.addEventListener('toggle', function () {

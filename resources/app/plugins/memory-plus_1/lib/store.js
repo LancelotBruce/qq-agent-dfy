@@ -19,16 +19,18 @@ import { DATA_DIR } from '../../../src/config.js';
 
 // ── 存储布局（v2.6.0 起：按群分文件夹）─────────────────────────────────
 //   <storeDir>/_全局.json                      ← 归档清扫记录 + 累计计数
-//   <storeDir>/group_2000000000/_会话.json       ← 本会话的短期记忆 / 标签 / 长期元数据
-//   <storeDir>/group_2000000000/长期记忆.json    ← 核心长期印象的**只读快照**
+//   <storeDir>/group_2000000003/_会话.json       ← 本会话的短期记忆 / 标签 / 长期元数据
+//   <storeDir>/group_2000000003/长期记忆.json    ← 核心长期印象的**只读快照**
 //
-// storeDir 默认 <工作目录>\记忆，可用插件设置项 storeDir 改。
+// storeDir 默认 <DATA_DIR>/记忆（跟着宿主数据目录走，换机不用改），可用插件设置项 storeDir 改。
 // 为什么长期记忆只做快照：长期记忆的正文归核心 MemoryStore 独占
 // （<DATA_DIR>/memory/<会话>/<QQ>.json），它带内存缓存，绕过它直接写会被
 // 下一次写入"复活"。所以文件夹里的长期记忆只是给人看的导出副本，改它不生效。
-const DEFAULT_STORE_DIR = '<工作目录>\\<工作目录>\\记忆';
+const DEFAULT_STORE_DIR = path.join(DATA_DIR, '记忆');
 const CHAT_FILE = '_会话.json';
 const LONG_SNAPSHOT = '长期记忆.json';
+// 过期短期记忆不再直接丢弃：逐条追加到这个文件，留原文与来源会话。
+const EXPIRED_ARCHIVE = '_过期记忆留存.jsonl';
 // 老版本的单文件存储（v2.5.0 及以前），首次启动时自动拆分成上面的结构
 const LEGACY_DIR = path.join(DATA_DIR, 'memory-plus');
 const LEGACY_STATE = path.join(LEGACY_DIR, 'state.json');
@@ -60,7 +62,7 @@ export function coreMemoryRoot() {
 }
 
 /** 单条记忆的类型。约定类（appointment）永远优先、且注入时用原文。 */
-export const KINDS = ['general', 'appointment', 'preference', 'fact', 'relation'];
+export const KINDS = ['general', 'appointment', 'preference', 'fact', 'relation', 'correction'];
 
 /** 类型的中文名（界面下拉与列表都用它，避免用户看不懂英文枚举）。 */
 export const KIND_LABELS = {
@@ -68,7 +70,8 @@ export const KIND_LABELS = {
   appointment: '约定/待办',
   preference: '偏好',
   fact: '事实',
-  relation: '关系'
+  relation: '关系',
+  correction: '纠正/雷区'
 };
 
 const DEFAULT_STATE = () => ({ v: 1, chats: {}, archive: { lastSweepAt: 0, purges: [] }, stats: {} });
@@ -529,6 +532,34 @@ function newId(prefix) {
   return `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 }
 
+/** 本地时区的日期键：用来数“不同天命中”，不用 UTC 避免跨时区偏一天。 */
+export function dayKeyOf(ts = Date.now()) {
+  const d = new Date(Number(ts) || Date.now());
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** 给一条短期/候选记录记一天；同一天重复命中只加 hits，不重复记日期。 */
+export function addHitDay(record, ts = Date.now()) {
+  if (!record || typeof record !== 'object') return [];
+  const key = dayKeyOf(ts);
+  const days = Array.isArray(record.hitDays) ? record.hitDays.map(String).filter(Boolean) : [];
+  if (!days.includes(key)) days.push(key);
+  record.hitDays = days.slice(-60);
+  return record.hitDays;
+}
+
+/** 不同天命中数；老条目没有 hitDays 时用 createdAt 兜底算 1 天。 */
+export function distinctHitDays(record) {
+  if (!record) return 0;
+  if (Array.isArray(record.hitDays) && record.hitDays.length) {
+    return new Set(record.hitDays.map(String).filter(Boolean)).size;
+  }
+  return Number(record.createdAt) ? 1 : 0;
+}
+
 // ── 约定类识别（长期印象里没有类型字段，只能按文本兜底识别）──────────────
 
 const APPOINTMENT_HINTS = [
@@ -542,6 +573,201 @@ export function looksLikeAppointment(content) {
   const t = String(content || '');
   if (!t) return false;
   return APPOINTMENT_HINTS.some((k) => t.includes(k));
+}
+
+// ── 约定的到期时间（dueAt）─────────────────────────────────────────────
+//
+// 约定类记忆必须钉一个**绝对时间戳**。否则"明天三点"这种相对说法每过一天就被重新
+// 理解一遍：说的时候是明天，一周后还是"明天"，于是机器人一直在念叨五天前的旧账。
+// 写入时解析一次，之后只认这个绝对值：过了点就不再进提示词，也会被定期清掉。
+
+const CN_DIGIT = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+
+/** 把「三点 / 十一 / 23 / 十一点」换成数字；认不出返回 null。 */
+function clockNumber(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (/^\d{1,2}$/.test(s)) return Number(s);
+  if (/^十[一二三四五六七八九]?$/.test(s)) return 10 + (CN_DIGIT[s[1]] ?? 0);
+  if (/^[一二两三四五六七八九]十[一二三四五六七八九]?$/.test(s)) {
+    return CN_DIGIT[s[0]] * 10 + (s.length === 3 ? (CN_DIGIT[s[2]] ?? 0) : 0);
+  }
+  if (/^[零一二两三四五六七八九]$/.test(s)) return CN_DIGIT[s];
+  return null;
+}
+
+/**
+ * 从约定原文里解析具体到期时刻。
+ *
+ * @param {string} content 约定原文（"明天三点起看决赛"）
+ * @param {number} base    基准时间——必须是这条记忆自己的 createdAt。
+ *                         用"现在"当基准的话，"明天"永远算成未来的明天，等于永远不过期。
+ * @returns {{ at:number, note:string }} at=0 表示解析不出时间
+ */
+export function parseDueAt(content, base = Date.now()) {
+  const text = String(content || '');
+  if (!text) return { at: 0, note: '' };
+  const baseMs = Number(base) || Date.now();
+  const bd = new Date(baseMs);
+
+  // ① 日期：相对日 > 绝对日期 > "N 天后" > 周几
+  let dayOffset = null;
+  let abs = null;
+  let fromWeekday = false;   // 周几推算的日期：算出来已经过了就顺延到下一周
+  if (/大后天/.test(text)) dayOffset = 3;
+  else if (/后天/.test(text)) dayOffset = 2;
+  else if (/(明天|明日|明早|明晚|明儿)/.test(text)) dayOffset = 1;
+  else if (/(今天|今日|今晚|今早|今儿)/.test(text)) dayOffset = 0;
+  else {
+    const full = /(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})/.exec(text);
+    const short = /(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/.exec(text);
+    if (full) abs = { y: Number(full[1]), m: Number(full[2]), d: Number(full[3]) };
+    else if (short) abs = { y: bd.getFullYear(), m: Number(short[1]), d: Number(short[2]) };
+    else {
+      const rel = /(\d{1,2})\s*天\s*(?:之?后|以后)/.exec(text);
+      if (rel) dayOffset = Number(rel[1]);
+      else {
+        const wk = /(下下|下|这|本)?\s*(?:周|星期|礼拜)\s*([一二三四五六日天])/.exec(text);
+        if (wk) {
+          const map = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 0, 天: 0 };
+          const target = map[wk[2]];
+          const cur = bd.getDay();
+          let delta = target - cur;
+          if (wk[1] === '下下') delta += 14;
+          else if (wk[1] === '下') { if (delta <= 0) delta += 7; delta += 7; }   // 下周 = 下一周
+          else if (delta < 0) delta += 7;                                        // 本周：还没到就算这周
+          if (delta < 0) delta += 7;
+          dayOffset = delta;
+          fromWeekday = true;
+        }
+      }
+    }
+  }
+
+  // ② 时刻：优先"X点(半/X分)"，没有再认 HH:MM
+  //    先认"X点"很关键："2026-11-13 23:01 答应明天三点"里的 23:01 是**写下记忆的时间**，
+  //    不是约定时刻；约定时刻是"三点"。反过来取就把整条约定记成了别的时间。
+  let hour = null;
+  let minute = 0;
+  const cm = /(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里)?\s*([零一二两三四五六七八九十]+|\d{1,2})\s*点\s*(半|\d{1,2}分|[零一二三四五六七八九十]+分)?/.exec(text);
+  if (cm) {
+    const h = clockNumber(cm[2]);
+    if (h !== null && h >= 0 && h <= 24) {
+      hour = h;
+      const frac = String(cm[3] || '');
+      if (frac === '半') minute = 30;
+      else if (frac) {
+        // 分钟必须带"分"：否则"8点一起打"会把"一"当成 1 分
+        const n = clockNumber(frac.replace(/分$/, ''));
+        if (n !== null && n >= 0 && n < 60) minute = n;
+      }
+    }
+  }
+  if (hour === null) {
+    const hm = /(\d{1,2})[:：](\d{1,2})/.exec(text);
+    if (hm) {
+      const h = Number(hm[1]);
+      const mm = Number(hm[2]);
+      if (h <= 23 && mm <= 59) { hour = h; minute = mm; }
+    }
+  }
+  if (hour === null && /中午/.test(text)) hour = 12;
+  if (hour !== null) {
+    // 12 小时制修正看整句：中文里"今晚十一点半"的时段词常被拆在别处，只看紧邻前缀会漏。
+    // 注意不能把单字"夜"当晚间标志 —— 群里有人就叫"夜修"，会把三点判成十五点。
+    if (/(下午|傍晚|晚上|夜里|今晚|明晚|夜晚|夜间|半夜)/.test(text) && hour < 12) hour += 12;
+    else if (/(凌晨|早上|早晨|上午)/.test(text) && hour === 12) hour = 0;
+    if (hour > 23) hour = null;
+  }
+
+  if (!abs && dayOffset === null && hour === null) return { at: 0, note: '' };
+
+  // ③ 合成绝对时间
+  let target;
+  if (abs) {
+    target = new Date(abs.y, abs.m - 1, abs.d, hour ?? 23, hour === null ? 59 : minute, 0, 0);
+  } else if (dayOffset !== null) {
+    target = new Date(bd.getFullYear(), bd.getMonth(), bd.getDate() + dayOffset, hour ?? 23, hour === null ? 59 : minute, 0, 0);
+  } else {
+    // 只有时刻、没有日期：今天还没到（且 12 小时内）算今天，否则算明天
+    const today = new Date(bd.getFullYear(), bd.getMonth(), bd.getDate(), hour, minute, 0, 0);
+    target = (today.getTime() > baseMs && today.getTime() - baseMs <= 12 * 3600000)
+      ? today
+      : new Date(bd.getFullYear(), bd.getMonth(), bd.getDate() + 1, hour, minute, 0, 0);
+  }
+  // 周几算出来的时间如果已经过了（今晚说"周五"但周五的 20 点早过了），顺延一周
+  if (fromWeekday && target.getTime() <= baseMs) target = new Date(target.getTime() + 7 * 86400000);
+  const at = target.getTime();
+  if (!at || Number.isNaN(at)) return { at: 0, note: '' };
+  const pad = (v) => String(v).padStart(2, '0');
+  const note = `${pad(target.getMonth() + 1)}-${pad(target.getDate())} ${pad(target.getHours())}:${pad(target.getMinutes())}`;
+  return { at, note };
+}
+
+/** 这条约定是不是已经过期（含宽限小时数）。没有到期时间的条目一律不算过期。 */
+export function isDuePassed(item, now = Date.now(), graceHours = 12) {
+  const due = Number(item?.dueAt) || 0;
+  if (!due) return false;
+  return now > due + Math.max(0, Number(graceHours) || 0) * 3600000;
+}
+
+/**
+ * 清理已经过期很久的约定类短期记忆。
+ * 宽限默认 12 小时（留出"事后想起来问一句"的余地），超过的直接删掉；
+ * 单独计入 stats.apptExpired，面板上能看到清掉了几条过期待办。
+ */
+export function sweepDueAppointments({ graceHours = 12, now = Date.now(), dryRun = false } = {}) {
+  const state = load();
+  let removed = 0;
+  let chats = 0;
+  const items = [];
+  for (const chat of Object.values(state.chats || {})) {
+    let touched = false;
+    for (const member of Object.values(chat.members || {})) {
+      const before = (member.short || []).length;
+      member.short = (member.short || []).filter((s) => {
+        const gone = isDuePassed(s, now, graceHours);
+        if (gone) items.push(`${member.name || ''}：${String(s.content || '').slice(0, 80)}`);
+        return !gone;
+      });
+      if (member.short.length !== before) { removed += before - member.short.length; touched = true; }
+    }
+    if (touched) chats += 1;
+  }
+  if (removed && !dryRun) {
+    state.stats = state.stats || {};
+    state.stats.apptExpired = (Number(state.stats.apptExpired) || 0) + removed;
+    save();
+  }
+  return { removed, chats, items };
+}
+
+/**
+ * 给历史遗留的约定补上到期时间。
+ * 老条目只有 createdAt、没有 dueAt，而 isDuePassed 对没有 dueAt 的条目恒为 false
+ * —— 于是"明天三点"这种早过去的约定永远不过期，一周后还在念叨。
+ * 这里用**这条记忆自己的 createdAt** 当基准重算。
+ */
+export function backfillDueAt({ now = Date.now() } = {}) {
+  const state = load();
+  let filled = 0;
+  const items = [];
+  for (const chat of Object.values(state.chats || {})) {
+    for (const member of Object.values(chat.members || {})) {
+      for (const s of member.short || []) {
+        const isAppt = s.kind === 'appointment' || looksLikeAppointment(s.content);
+        if (!isAppt || Number(s.dueAt)) continue;
+        const due = parseDueAt(s.content, Number(s.createdAt) || now);
+        if (!due.at) continue;
+        s.dueAt = due.at;
+        s.dueNote = due.note;
+        filled += 1;
+        items.push(`${member.name || ''}：${String(s.content || '').slice(0, 60)} → ${due.note}`);
+      }
+    }
+  }
+  if (filled) save();
+  return { filled, items };
 }
 
 // ── 短期印象读写 ────────────────────────────────────────────────────────
@@ -572,13 +798,21 @@ export function addShort(chatKey, userId, name, { content, kind = 'general', tag
   if ((k === 'fact' || k === 'relation') && PLAY_TALK.test(text)) k = 'general';
   const now = Date.now();
   const src = String(source || 'tool').slice(0, 20);
-  const hit = member.short.find((s) => sameImpression(s.content, text));
+  // 约定类顺手解析到期时刻。同一时刻（±30 分钟）视为同一件事：
+  // "明天三点起看决赛" 与 "答应明天三点起床看决赛" 是同一句，不该各占一个位置。
+  const due = k === 'appointment' ? parseDueAt(text, now) : { at: 0, note: '' };
+  const nearDue = due.at
+    ? member.short.find((s) => (Number(s.dueAt) || 0) && Math.abs((Number(s.dueAt) || 0) - due.at) <= 1800000)
+    : null;
+  const hit = nearDue || member.short.find((s) => sameImpression(s.content, text));
   if (hit) {
     hit.hits = (Number(hit.hits) || 0) + 1;
     hit.lastHitAt = now;
     hit.updatedAt = now;
+    addHitDay(hit, now);
     // 类型一旦升级成"约定"就保持约定（约定比一般观察更硬）
     if (k === 'appointment') hit.kind = 'appointment';
+    if (due.at) { hit.dueAt = due.at; hit.dueNote = due.note; }
     if (note) hit.note = String(note).slice(0, 200);
     const addTags = Array.isArray(tags) ? tags : [];
     for (const t of addTags) {
@@ -600,9 +834,11 @@ export function addShort(chatKey, userId, name, { content, kind = 'general', tag
     updatedAt: now,
     hits: startHits,
     lastHitAt: now,
+    hitDays: [dayKeyOf(now)],
     source: src,
     note: note ? String(note).slice(0, 200) : ''
   };
+  if (due.at) { item.dueAt = due.at; item.dueNote = due.note; }
   member.short.push(item);
   // 单人短期印象不设死上限，但超过 60 条时丢最旧且提及最少的（防长期无人整理时无限膨胀）
   if (member.short.length > 60) {
@@ -781,32 +1017,62 @@ export function bumpLongMeta(chatKey, content, kind = '') {
 // ── 过期清理 ────────────────────────────────────────────────────────────
 
 /**
+ * 把过期短期记忆逐条追加到 <storeDir>/_过期记忆留存.jsonl。
+ * 先写档案再删内存，写失败时抛错、本轮不删除，避免记忆无声消失。
+ */
+function archiveExpiredShort(records) {
+  if (!records.length) return '';
+  const file = path.join(memRoot(), EXPIRED_ARCHIVE);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  return file;
+}
+
+/**
  * 删除超过 ttlDays 天、且没有被晋升的短期印象。
- * @returns {{ removed: number, chats: number }}
+ * 删除前把原文完整写入 _过期记忆留存.jsonl，供以后追溯/人工恢复。
+ * @returns {{ removed: number, chats: number, archive: string }}
  */
 export function expireShort(ttlDays, now = Date.now()) {
-  const ttl = Math.max(1, Number(ttlDays) || 14) * 86400000;
+  const ttlDaysValue = Math.max(1, Number(ttlDays) || 14);
+  const ttl = ttlDaysValue * 86400000;
   const state = load();
   let removed = 0;
   let chats = 0;
-  for (const chat of Object.values(state.chats || {})) {
+  const expired = [];
+  for (const [chatKey, chat] of Object.entries(state.chats || {})) {
     let touched = false;
-    for (const member of Object.values(chat.members || {})) {
-      const before = member.short.length;
-      member.short = member.short.filter((s) => {
+    for (const [uid, member] of Object.entries(chat.members || {})) {
+      const before = (member.short || []).length;
+      const keep = [];
+      for (const s of (member.short || [])) {
         const base = Number(s.createdAt) || 0;
-        return now - base < ttl;
-      });
+        if (now - base < ttl) {
+          keep.push(s);
+          continue;
+        }
+        expired.push({
+          ...s,
+          chatKey,
+          userId: String(uid),
+          name: String(member.name || ''),
+          expiredAt: now,
+          expiredReason: 'ttl',
+          ttlDays: ttlDaysValue
+        });
+      }
+      member.short = keep;
       if (member.short.length !== before) { removed += before - member.short.length; touched = true; }
     }
     if (touched) chats += 1;
   }
+  const archive = removed ? archiveExpiredShort(expired) : '';
   if (removed) {
     state.stats = state.stats || {};
     state.stats.expired = (Number(state.stats.expired) || 0) + removed;
     save();
   }
-  return { removed, chats };
+  return { removed, chats, archive };
 }
 
 // ── 待主人裁决的问题 ────────────────────────────────────────────────────

@@ -1,0 +1,103 @@
+{
+  "id": "dfy-state",
+  "name": "某机器人状态灯",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "category": "persona",
+  "description": "功能：给某机器人加一层很轻的“此刻状态”——精力、心情、不适、困意。只影响语气、句长和主动性，不影响判断、权限、拒绝和安全；不做疾病、药物、激素或生理周期模拟，不写医学建议。\n怎么用：装好即生效，默认只在后台记账、不往提示词里注入。主人发「/状态」看当前四项；「/状态 累」精力 -10、「/状态 困」困意 +20、「/状态 难受」不适 +1、「/状态 好了」不适清零、心情回中。非主人调状态一律拒绝。状态全局一份，不按群/私聊分裂；重启后保留。设置页可以打开「注入提示词」（默认关）、改主人 QQ、睡眠窗口和衰减速度。\n更新记录：0.1.0（2026-11-29）首版：精力/心情/不适/困意四项状态，惰性结算、JSON 持久化、/状态 指令、state_get / state_set 两个工具；默认不注入提示词，先观察。",
+  "author": "本机定制",
+  "enabledByDefault": true,
+  "requires": [],
+  "permissions": [
+    "qq.send"
+  ],
+  "capabilities": [],
+  "settings": {
+    "enabled": true,
+    "inject": false,
+    "ownerQq": "1000000000",
+    "energyDecayPerHour": 1,
+    "sleepStart": "00:30",
+    "sleepEnd": "07:30",
+    "sleepRecoverPerHour": 6,
+    "moodReturnPerHour": 0.2,
+    "discomfortDecayHours": 6,
+    "maxAdjust": 10,
+    "injectMaxChars": 40
+  },
+  "configSchema": {
+    "enabled": {
+      "type": "boolean",
+      "label": "启用状态灯",
+      "description": "总开关。关掉后 /状态 和工具都不可用，已有状态保留但不结算。"
+    },
+    "inject": {
+      "type": "boolean",
+      "label": "注入提示词",
+      "description": "默认关闭。打开后每轮只在最后一条 user 消息末尾追加最多 40 字的状态提示，不改 system、不改工具列表。"
+    },
+    "ownerQq": {
+      "type": "string",
+      "label": "主人 QQ 号",
+      "description": "只有这些 QQ 能用 /状态 累/困/难受/好了 和 state_set。多个用英文逗号分隔。默认 1000000000。"
+    },
+    "energyDecayPerHour": {
+      "type": "number",
+      "label": "清醒时精力每小时下降",
+      "description": "默认 1。只在睡眠窗口外生效。",
+      "min": 0,
+      "max": 20,
+      "step": 1
+    },
+    "sleepStart": {
+      "type": "string",
+      "label": "睡眠窗口开始",
+      "description": "默认 00:30。格式 HH:MM，跨午夜按 00:30–07:30 处理。"
+    },
+    "sleepEnd": {
+      "type": "string",
+      "label": "睡眠窗口结束",
+      "description": "默认 07:30。"
+    },
+    "sleepRecoverPerHour": {
+      "type": "number",
+      "label": "睡眠窗口精力每小时恢复",
+      "description": "默认 6，封顶 100。",
+      "min": 0,
+      "max": 30,
+      "step": 1
+    },
+    "moodReturnPerHour": {
+      "type": "number",
+      "label": "心情每小时回中",
+      "description": "默认 0.2。只向 0 回，不会自动变负。",
+      "min": 0,
+      "max": 3,
+      "step": 0.1
+    },
+    "discomfortDecayHours": {
+      "type": "number",
+      "label": "不适每几小时降一级",
+      "description": "默认 6 小时。0 表示不自动回落。",
+      "min": 0,
+      "max": 48,
+      "step": 1
+    },
+    "maxAdjust": {
+      "type": "number",
+      "label": "单次手动调整上限",
+      "description": "默认 10。防止手滑一次拉到底；/状态 累 和 state_set 都受它限制。",
+      "min": 1,
+      "max": 50,
+      "step": 1
+    },
+    "injectMaxChars": {
+      "type": "number",
+      "label": "注入字数上限",
+      "description": "默认 40。超过直接截断，避免每轮把提示词撑大。",
+      "min": 20,
+      "max": 100,
+      "step": 1
+    }
+  }
+}

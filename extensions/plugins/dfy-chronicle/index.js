@@ -209,7 +209,7 @@ function overviewText() {
 }
 
 function detailText(doc) {
-  if (!doc) return '没有这个编号。可用 P1~P12、I1~I10、N1~N8、R1~R7、E1~E3、O1~O6，或 OVERVIEW。';
+  if (!doc) return '没有这个编号。可用 P1~P13、I1~I10、N1~N8、R1~R7、E1~E3、O1~O6，或 OVERVIEW。';
   const head = `[${doc.id}｜${doc.kind}] ${doc.title}${doc.date ? `｜${doc.date}` : ''}`;
   return `${head}\n${clip(doc.text, 1400)}`;
 }
@@ -218,7 +218,7 @@ function registerTools(a) {
   a.registerTool({
     id: 'chronicle_overview',
     name: '调试编年史总览',
-    description: '本机本机 2026-10-27→11-27 的调试编年史总览：32 天、8 个版本号、12 段主线、10 起事故、31 条入档。'
+    description: '本机本机 2026-10-27→11-27 的调试编年史总览：32 天、8 个版本号、13 段主线、10 起事故、32 条入档。'
       + '问「以前调试过什么」「总共出过哪些事故」「版本怎么演进」时先用它建立时间轴。',
     category: 'memory',
     icon: '📜',
@@ -258,7 +258,7 @@ function registerTools(a) {
   a.registerTool({
     id: 'chronicle_get',
     name: '调试编年史详情',
-    description: '按编号取编年史全文：P1~P12 主线段落、I1~I10 事故、N1~N8 数字、R1~R7 定型口径、E1~E3 证据地图、O1~O6 未决项、OVERVIEW 总览。'
+    description: '按编号取编年史全文：P1~P13 主线段落、I1~I10 事故、N1~N8 数字、R1~R7 定型口径、E1~E3 证据地图、O1~O6 未决项、OVERVIEW 总览。'
       + '先 chronicle_search 拿编号，再取全文；回答要带日期和证据出处。',
     category: 'memory',
     icon: '📖',

@@ -14,9 +14,9 @@ const SENSITIVE = ['黄油', '黄游', '小黄游', '成人游戏', '隆胸', '�
 const MAX_CACHE = 400;
 
 /**
- * 档案默认目录。
- * 跟着宿主数据目录走（QQ_AGENT_DATA_DIR）；拿不到才回落到进程目录。
- * 旧版直接写死某一台机器的路径，换机后 storeDir 一旦为空就会静默写到旧机路径。
+ * 档案默认目录（最后兜底）。
+ * 跟着宿主数据目录走：宿主启动时会把真实数据目录写进 QQ_AGENT_DATA_DIR，
+ * 拿不到才回落到进程目录。不再写死任何一台机器的路径，换机不用改代码。
  */
 export function defaultDir() {
   const root = String(process.env.QQ_AGENT_DATA_DIR || '').trim();
@@ -56,6 +56,32 @@ function uidOf(uid) {
 
 function nowMs() {
   return Date.now();
+}
+
+/** 本地日期键：按“不同天命中”计数，不用 UTC。 */
+function dayKeyOf(ts = Date.now()) {
+  const d = new Date(Number(ts) || Date.now());
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function addHitDay(record, ts = Date.now()) {
+  if (!record || typeof record !== 'object') return [];
+  const key = dayKeyOf(ts);
+  const days = Array.isArray(record.hitDays) ? record.hitDays.map(String).filter(Boolean) : [];
+  if (!days.includes(key)) days.push(key);
+  record.hitDays = days.slice(-60);
+  return record.hitDays;
+}
+
+export function distinctHitDays(record) {
+  if (!record) return 0;
+  if (Array.isArray(record.hitDays) && record.hitDays.length) {
+    return new Set(record.hitDays.map(String).filter(Boolean)).size;
+  }
+  return Number(record.createdAt) ? 1 : 0;
 }
 
 function emptyProfile(uid) {
@@ -107,16 +133,81 @@ export function writeProfile(dir, data) {
   return file;
 }
 
+function audit(data, action, layer, detail = '') {
+  if (!data || typeof data !== 'object') return;
+  data.audit = Array.isArray(data.audit) ? data.audit : [];
+  data.audit.unshift({ at: nowMs(), action: String(action || ''), layer: String(layer || ''), detail: String(detail || '').slice(0, 160) });
+  if (data.audit.length > 200) data.audit = data.audit.slice(0, 200);
+}
+
 function touch(data, chatKey) {
   data.updatedAt = nowMs();
   const ck = String(chatKey || '');
   if (ck && Array.isArray(data.scopes) && !data.scopes.includes(ck)) data.scopes.push(ck);
 }
 
-function audit(data, op, target, detail) {
-  data.audit = Array.isArray(data.audit) ? data.audit : [];
-  data.audit.unshift({ at: nowMs(), op, target: String(target || ''), detail: String(detail || '').slice(0, 200) });
-  data.audit = data.audit.slice(0, 50);
+function longScore(it, now) {
+  const ref = Math.max(Number(it.lastVerified) || 0, Number(it.createdAt) || 0);
+  const daysAgo = ref ? Math.max(0, (now - ref) / 86400000) : 30;
+  let score = (Number(it.hits) || 0) * 2 + (Number(it.confidence) || 0) / 10;
+  if (it.source === 'owner') score += 100;
+  if (it.pinned) score += 80;
+  if (it.promoted) score += 60;
+  if (it.kind === 'correction') score += 40;
+  score -= Math.min(30, daysAgo) * 0.5;
+  return score;
+}
+
+/**
+ * 长期硬上限（默认每人 5 条）。
+ * 超出的按“提及/复核/置信度/主人/红线”综合分从低到高淘汰，
+ * 被淘汰的不删除，落到 state 短期层，保留原文并重新给 21 天。
+ * 返回 { cap, demoted: [text...] }，调用方负责 writeProfile。
+ */
+/** 条数上限不该动的东西：约定（到点还要提醒）、纠错雷区、主人亲口、红线、被钉住的。 */
+function capExempt(it) {
+  return !!it && (it.pinned || it.redline || it.source === 'owner'
+    || it.kind === 'appointment' || it.kind === 'correction');
+}
+
+export function enforceLongCap(data, { cap = 5, shortTtlDays = 21, now = nowMs(), protectId = '', trim = false } = {}) {
+  const capN = Math.max(1, Number(cap) || 5);
+  const ttlMs = Math.max(1, Number(shortTtlDays) || 21) * 86400000;
+  data.longTerm = Array.isArray(data.longTerm) ? data.longTerm : [];
+  data.state = Array.isArray(data.state) ? data.state : [];
+  const demoted = [];
+  // 上限只管"喂给模型几条"，不再管"存几条"：长期层可以一直变长，注入时按分数取前 N。
+  // 真要腾位置才传 trim=true（目前没有调用方）。
+  if (!trim) return { cap: capN, demoted, over: Math.max(0, data.longTerm.length - capN) };
+  while (data.longTerm.length > capN) {
+    // 刚晋升的一条先保住，淘汰一条旧的；否则“刚转正就被挤掉”会白干。
+    const pool = data.longTerm.filter((it) => String(it.id) !== String(protectId) && !capExempt(it));
+    // 可挤的一条都没有（全是约定/雷区/主人亲口/红线），宁可暂时超限也不动它们
+    if (!pool.length) break;
+    const ranked = pool.map((it) => ({ it, score: longScore(it, now) }))
+      .sort((a, b) => a.score - b.score || (Number(a.it.createdAt) || 0) - (Number(b.it.createdAt) || 0));
+    const worst = ranked[0]?.it;
+    if (!worst) break;
+    data.longTerm = data.longTerm.filter((x) => x !== worst);
+    data.state.push({
+      id: `st_${Math.random().toString(36).slice(2, 10)}`,
+      text: worst.text,
+      kind: worst.kind || 'general',
+      createdAt: now,
+      expiresAt: now + ttlMs,
+      hits: 0,
+      hitDays: [dayKeyOf(now)],
+      scopes: Array.isArray(worst.chats) ? worst.chats.slice() : [],
+      fromTier: 'longTerm',
+      originalCreatedAt: Number(worst.createdAt) || 0,
+      originalHits: Number(worst.hits) || 0,
+      originalLastVerified: Number(worst.lastVerified) || 0,
+      evidence: worst.evidence || ''
+    });
+    demoted.push(String(worst.text || '').slice(0, 60));
+    audit(data, 'cap-demote', 'state', String(worst.text || '').slice(0, 60));
+  }
+  return { cap: capN, demoted };
 }
 
 /**
@@ -124,7 +215,7 @@ function audit(data, op, target, detail) {
  * 命中已稳定的长期/画像 -> 只加 hits，不新增。
  * 返回 { status: 'duplicate'|'candidate'|'promoted' }
  */
-export function ingestObservation(dir, uid, chatKey, { content, kind = 'general', confidence = 60, name = '', evidence = '', minHits = 3 } = {}) {
+export function ingestObservation(dir, uid, chatKey, { content, kind = 'general', confidence = 60, name = '', evidence = '', minHits = 3, longCap = 5, shortTtlDays = 21 } = {}) {
   const u = uidOf(uid);
   const text = String(content || '').trim();
   if (!u || !text) return { status: 'skip' };
@@ -145,40 +236,77 @@ export function ingestObservation(dir, uid, chatKey, { content, kind = 'general'
     return { status: 'duplicate', id: hitLong.id };
   }
 
+  // 被回落进短期的老条目：再被提到就是"重新激活"—— 命中续命 21 天，
+  // 攒够不同天再搬回长期。不这么做，回落过的条目只会拖着到期被归档，永远回不来。
+  const hitState = (data.state || []).find((it) => it.text === text || sim(it.text, text) >= 0.78);
+  if (hitState) {
+    const at = nowMs();
+    hitState.hits = (Number(hitState.hits) || 1) + 1;
+    hitState.lastSeen = at;
+    addHitDay(hitState, at);
+    hitState.kind = kind || hitState.kind;
+    hitState.expiresAt = at + (Math.max(1, Number(shortTtlDays) || 21) * 86400000);
+    const sDays = distinctHitDays(hitState);
+    if (sDays >= Math.max(2, Number(minHits) || 3)) {
+      data.state = data.state.filter((x) => x !== hitState);
+      const back = {
+        id: `lt_${Math.random().toString(36).slice(2, 10)}`, text: hitState.text, kind: hitState.kind || 'general',
+        confidence: Math.max(conf, Number(hitState.confidence) || 70), status: '稳定',
+        createdAt: Number(hitState.originalCreatedAt) || Number(hitState.createdAt) || at,
+        lastVerified: at, hits: hitState.hits, source: 'reactivated',
+        flag: isSensitive(hitState.text) ? 'sensitive' : '', promoted: false,
+        evidence: hitState.evidence || '',
+        chats: Array.isArray(hitState.scopes) ? hitState.scopes.slice() : []
+      };
+      data.longTerm.push(back);
+      audit(data, 'reactivate', 'longTerm', String(hitState.text || '').slice(0, 60));
+      writeProfile(dir, data);
+      return { status: 'reactivated', id: back.id, days: sDays };
+    }
+    writeProfile(dir, data);
+    return { status: 'state-hit', id: hitState.id, days: sDays };
+  }
+
   const hitCand = data.candidates.find((it) => it.text === text || sim(it.text, text) >= 0.78);
   if (hitCand) {
     hitCand.hits = (hitCand.hits || 1) + 1;
     hitCand.lastSeen = nowMs();
+    addHitDay(hitCand, nowMs());
     hitCand.kind = kind || hitCand.kind;
     hitCand.confidence = Math.max(Number(hitCand.confidence) || 0, conf);
   } else {
+    const at = nowMs();
     data.candidates.push({
       id: `cd_${Math.random().toString(36).slice(2, 10)}`, text, kind,
-      confidence: conf, hits: 1, createdAt: nowMs(), lastSeen: nowMs(), evidence: evidence || ''
+      confidence: conf, hits: 1, createdAt: at, lastSeen: at, hitDays: [dayKeyOf(at)], evidence: evidence || ''
     });
   }
   const cand = data.candidates.find((it) => it.text === text || sim(it.text, text) >= 0.78);
-  // 转正门槛：同一件事被提到 minHits 次（默认 3）才变长期；约定类带时刻，单次就收，不等重复。
+  // 转正门槛：命中次数到 minHits，或在 minHits 个“不同天”被提到；约定类带时刻，单次就收。
   const min = Math.max(2, Number(minHits) || 3);
-  const shouldPromote = cand && (cand.hits >= min || cand.kind === 'appointment');
+  const days = distinctHitDays(cand);
+  const hitsN = Math.max(0, Number(cand?.hits) || 0);
+  const shouldPromote = cand && (days >= min || hitsN >= min || cand.kind === 'appointment');
   if (shouldPromote) {
-    data.longTerm.push({
+    const promotedItem = {
       id: `lt_${Math.random().toString(36).slice(2, 10)}`, text: cand.text, kind: cand.kind || 'general',
       confidence: Math.max(conf, 70), status: '稳定', createdAt: cand.createdAt,
       lastVerified: nowMs(), hits: cand.hits, source: 'candidate', flag: isSensitive(cand.text) ? 'sensitive' : '',
       promoted: false, evidence: cand.evidence || '', chats: chatKey ? [String(chatKey)] : []
-    });
+    };
+    data.longTerm.push(promotedItem);
     data.candidates = data.candidates.filter((it) => it !== cand);
     audit(data, 'promote', 'longTerm', cand.text.slice(0, 60));
+    const cap = enforceLongCap(data, { cap: longCap, shortTtlDays, now: nowMs(), protectId: promotedItem.id });
     writeProfile(dir, data);
-    return { status: 'promoted', id: data.longTerm[data.longTerm.length - 1].id };
+    return { status: 'promoted', id: promotedItem.id, days, cap };
   }
   writeProfile(dir, data);
   return { status: 'candidate' };
 }
 
 /** 人工/整理确认的一条长期结论（直接写长期，做同义合并）。pinned=红线豁免，不参与 stale 下沉。 */
-export function addLongTerm(dir, uid, chatKey, { content, kind = 'general', confidence = 75, source = 'consolidate', name = '', pinned = false } = {}) {
+export function addLongTerm(dir, uid, chatKey, { content, kind = 'general', confidence = 75, source = 'consolidate', name = '', pinned = false, longCap = 5, shortTtlDays = 21 } = {}) {
   const u = uidOf(uid);
   const text = String(content || '').trim();
   if (!u || !text) return null;
@@ -194,8 +322,10 @@ export function addLongTerm(dir, uid, chatKey, { content, kind = 'general', conf
     hit.confidence = Math.max(Number(hit.confidence) || 0, Number(confidence) || 0);
     if (source === 'owner') hit.source = 'owner';   // 主人后来亲口确认过的，升级成 owner
     if (pinned) hit.pinned = true;
+    if (!Array.isArray(hit.chats)) hit.chats = [];
     if (!hit.chats.includes(String(chatKey))) hit.chats.push(String(chatKey));
     data.candidates = (data.candidates || []).filter((c) => !(c.text === text || sim(c.text, text) >= 0.78));
+    enforceLongCap(data, { cap: longCap, shortTtlDays, now: nowMs(), protectId: hit.id });
     writeProfile(dir, data);
     return hit;
   }
@@ -208,6 +338,7 @@ export function addLongTerm(dir, uid, chatKey, { content, kind = 'general', conf
   data.longTerm.push(item);
   data.candidates = (data.candidates || []).filter((c) => !(c.text === text || sim(c.text, text) >= 0.78));
   audit(data, 'add', 'longTerm', text.slice(0, 60));
+  enforceLongCap(data, { cap: longCap, shortTtlDays, now: nowMs(), protectId: item.id });
   writeProfile(dir, data);
   return item;
 }
@@ -368,6 +499,7 @@ export function demoteTraitToLong(dir, uid, id = '') {
     });
   }
   audit(data, 'demote-trait', 'longTerm', String(t.text || '').slice(0, 60));
+  enforceLongCap(data, { cap: 5, shortTtlDays: 21, now: nowMs() });
   writeProfile(dir, data);
   return { text: t.text };
 }
@@ -384,11 +516,13 @@ export function demoteLongToCandidate(dir, uid, id = '') {
   if (hit) {
     hit.hits = Math.max(Number(hit.hits) || 1, Number(it.hits) || 1);
     hit.lastSeen = nowMs();
+    addHitDay(hit, nowMs());
   } else {
+    const at = nowMs();
     data.candidates.push({
       id: `cd_${Math.random().toString(36).slice(2, 10)}`, text: it.text, kind: it.kind || 'general',
-      confidence: Number(it.confidence) || 60, hits: 1, createdAt: Number(it.createdAt) || nowMs(),
-      lastSeen: nowMs(), evidence: it.evidence || '', aspect: it.aspect || ''
+      confidence: Number(it.confidence) || 60, hits: 1, createdAt: at,
+      lastSeen: at, hitDays: [dayKeyOf(at)], evidence: it.evidence || '', aspect: it.aspect || ''
     });
   }
   audit(data, 'demote-long', 'candidate', String(it.text || '').slice(0, 60));
@@ -396,28 +530,43 @@ export function demoteLongToCandidate(dir, uid, id = '') {
   return { text: it.text };
 }
 
-/** 自动降级（遗忘曲线）：长期 N 天没再被复核 → 回候选；画像 M 天没再被复核 → 回长期。0 = 不动这一层。 */
-export function demoteStale(dir, { longDays = 0, traitDays = 0 } = {}) {
-  const out = { scanned: 0, long: 0, trait: 0 };
+/** 自动降级（遗忘曲线）：长期 N 天没再被复核 → 回短期；画像 M 天没再被复核 → 回长期。0 = 不动这一层。 */
+/** 越"持久"的类型越该容忍沉默：性格、关系、偏好不是一次性事实，不该按同一把尺子砍。 */
+const STICKY_KINDS = new Set(['preference', 'relation', 'general']);
+
+export function demoteStale(dir, { longDays = 0, stickyDays = 0, traitDays = 0, shortTtlDays = 21, longCap = 5 } = {}) {
+  const out = { scanned: 0, long: 0, trait: 0, cap: 0 };
   const now = nowMs();
+  const ttlMs = Math.max(1, Number(shortTtlDays) || 21) * 86400000;
   const cutLong = longDays > 0 ? now - longDays * 86400000 : 0;
+  // 属性类窗口：stickyDays 为 0 时跟随 longDays（等于旧行为），两者都给 0 就都不动
+  const sticky = Number(stickyDays) > 0 ? Number(stickyDays) : Number(longDays);
+  const cutSticky = sticky > 0 ? now - sticky * 86400000 : 0;
   const cutTrait = traitDays > 0 ? now - traitDays * 86400000 : 0;
   for (const p of listProfiles(dir)) {
     out.scanned += 1;
     const data = readProfile(dir, p.userId);
     if (!data || data.self) continue;
     let changed = false;
-    if (cutLong) {
+    if (cutLong || cutSticky) {
+      data.state = Array.isArray(data.state) ? data.state : [];
       for (const it of (data.longTerm || []).slice()) {
-        if (it.kind === 'event' || it.kind === 'appointment' || it.promoted || it.pinned) continue;
+        if (it.kind === 'event' || it.kind === 'appointment' || it.kind === 'correction'
+          || it.promoted || it.pinned) continue;
         if (it.source === 'owner') continue;   // 主人亲口交代的，不自动往下沉
+        // 性格/关系/偏好按属性类窗口，其余（事实、一次性观察）按通用窗口
+        const isSticky = STICKY_KINDS.has(String(it.kind || 'general'));
+        const cut = isSticky ? cutSticky : cutLong;
+        if (!cut) continue;
         const ref = Math.max(Number(it.lastVerified) || 0, Number(it.createdAt) || 0);
-        if (!ref || ref >= cutLong) continue;
+        if (!ref || ref >= cut) continue;
         data.longTerm = data.longTerm.filter((x) => x !== it);
-        data.candidates.push({
-          id: `cd_${Math.random().toString(36).slice(2, 10)}`, text: it.text, kind: it.kind || 'general',
-          confidence: Number(it.confidence) || 60, hits: 1, createdAt: Number(it.createdAt) || now,
-          lastSeen: now, evidence: it.evidence || '', aspect: it.aspect || ''
+        data.state.push({
+          id: `st_${Math.random().toString(36).slice(2, 10)}`, text: it.text, kind: it.kind || 'general',
+          createdAt: now, expiresAt: now + ttlMs, hits: 0, hitDays: [dayKeyOf(now)],
+          scopes: Array.isArray(it.chats) ? it.chats.slice() : [],
+          fromTier: 'longTerm', originalCreatedAt: Number(it.createdAt) || 0,
+          originalHits: Number(it.hits) || 0, evidence: it.evidence || ''
         });
         out.long += 1; changed = true;
       }
@@ -443,15 +592,65 @@ export function demoteStale(dir, { longDays = 0, traitDays = 0 } = {}) {
         out.trait += 1; changed = true;
       }
     }
+    const cap = enforceLongCap(data, { cap: longCap, shortTtlDays, now });
+    out.cap += cap.demoted.length;
+    if (cap.demoted.length) changed = true;
     if (changed) {
-      audit(data, 'demote-stale', 'mix', `long-${out.long} trait-${out.trait}`);
+      audit(data, 'demote-stale', 'mix', `long-${out.long} trait-${out.trait} cap-${out.cap}`);
       writeProfile(dir, data);
     }
   }
   return out;
 }
 
-/** 把画像分主题桶：同一个人「自称孤」写三遍时，同桶只留信息量最大的一条。 */
+/**
+ * 档案层短期（state）过期清理：超过 TTL 先逐条写进记忆根的
+ * `_过期记忆留存.jsonl`，写成功后才从档案里删；写失败就整批不删。
+ */
+export function expireProfileShort(dir, { ttlDays = 21, now = nowMs() } = {}) {
+  const ttl = Math.max(1, Number(ttlDays) || 21) * 86400000;
+  const d = profileDir(dir);
+  const expired = [];
+  const pending = [];
+  for (const p of listProfiles(d)) {
+    if (!p || !Array.isArray(p.state)) continue;
+    const keep = [];
+    const gone = [];
+    for (const s of p.state) {
+      const base = Number(s.createdAt) || 0;
+      const exp = Number(s.expiresAt) || (base ? base + ttl : 0);
+      if (exp && exp <= now) {
+        gone.push(s);
+        expired.push({
+          ...s,
+          profileUserId: String(p.userId || ''),
+          name: String(p.name || ''),
+          layer: 'profile.state',
+          expiredAt: now,
+          expiredReason: 'profile-ttl',
+          ttlDays: Math.max(1, Number(ttlDays) || 21)
+        });
+      } else {
+        keep.push(s);
+        if (!Number(s.expiresAt) && base) s.expiresAt = base + ttl;
+      }
+    }
+    if (gone.length) pending.push({ data: p, keep, count: gone.length });
+  }
+  if (!expired.length) return { removed: 0, profiles: 0, archive: '' };
+  const archive = path.join(path.dirname(d), '_过期记忆留存.jsonl');
+  fs.mkdirSync(path.dirname(archive), { recursive: true });
+  fs.appendFileSync(archive, expired.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  let profiles = 0;
+  for (const item of pending) {
+    item.data.state = item.keep;
+    audit(item.data, 'expire-profile', 'state', `${item.count} 条`);
+    writeProfile(d, item.data);
+    profiles += 1;
+  }
+  return { removed: expired.length, profiles, archive };
+}
+
 function bucketOf(text) {
   const t = String(text || '');
   if (/说话|语气|口吻|腔|自称|称呼|文白/.test(t)) return 'speech';
@@ -559,6 +758,7 @@ export function profileSummary(dir, uid) {
     long: (p.longTerm || []).filter((it) => it.kind !== 'event').length,
     events: (p.longTerm || []).filter((it) => it.kind === 'event').length,
     shortTerm: (p.state || p.shortTerm || []).length,
+    demoted: (p.state || p.shortTerm || []).filter((it) => it.fromTier === 'longTerm').length,
     candidates: (p.candidates || []).length, updatedAt: p.updatedAt
   };
 }

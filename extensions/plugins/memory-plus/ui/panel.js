@@ -52,15 +52,16 @@ function toast(text, bad = false) {
   setTimeout(() => node.remove(), bad ? 6000 : 2800);
 }
 
-/** 向宿主发一条 RPC，等回复。 */
-function rpc(method, params) {
+/** 向宿主发一条 RPC，等回复。timeoutMs 给长动作（提取要走模型）留更宽的窗口。 */
+function rpc(method, params, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     if (!state.nonce) { reject(new Error('面板还没和宿主握手（刷新控制台重试）')); return; }
     const id = `mp-${++state.seq}`;
+    const wait = Math.max(5000, Number(timeoutMs) || 30000);
     const timer = setTimeout(() => {
       state.pending.delete(id);
-      reject(new Error('宿主没有响应（超时）'));
-    }, 30000);
+      reject(new Error(`宿主没有响应（${Math.round(wait / 1000)} 秒超时）`));
+    }, wait);
     state.pending.set(id, { resolve, reject, timer });
     window.parent.postMessage({
       jsonrpc: '2.0',
@@ -73,8 +74,8 @@ function rpc(method, params) {
 }
 
 /** 面板专属动作通道：ctx.call → 插件 memory-plus__panel_api 工具。 */
-async function act(action, body = {}) {
-  const reply = await rpc('ctx.call', { tool: FALLBACK_TOOL, args: { action, body } });
+async function act(action, body = {}, opts = {}) {
+  const reply = await rpc('ctx.call', { tool: FALLBACK_TOOL, args: { action, body } }, opts.timeout);
   if (reply && reply.ok === false) throw new Error(reply.error || '动作失败');
   const payload = reply && Object.hasOwn(reply, 'result') ? reply.result : reply;
   const raw = payload && typeof payload === 'object' && 'content' in payload ? payload.content : payload;
@@ -197,6 +198,26 @@ function renderBanner() {
   </div>`;
 }
 
+/** 左侧工具条：立刻提取 / 清理过期短期 / 刷新群名片。
+ *  这三个后端早就有（handleAction 里），0.5 面板从来没接过按钮，等于只能等定时器。 */
+function renderTools() {
+  const host = el('tools');
+  if (!host) return;
+  const chatKey = String(state.activeChat || '');
+  const isGroup = /^group:\d+$/.test(chatKey);
+  host.innerHTML = `<div class="tip banner-tip">
+    <span class="dot">◆</span>
+    <span class="tip-text">手动工具：只触发后端已有的动作，不改判定规则；原始聊天存档保留 45 天、到期自动清理（清理前先备份），面板不提供手动删档</span>
+    <div class="row-actions">
+      <button class="btn xs ghost" type="button" data-tool="extract-now" title="不等定时器，马上跑一次自动提取（会花一次模型调用）">立刻提取</button>
+      <button class="btn xs ghost" type="button" data-tool="expire-now" title="把超过设定天数（默认 21 天）的短期记忆先写进过期留存，再移出档案">清理过期短期</button>
+      <button class="btn xs ghost" type="button" data-tool="refresh-names"${isGroup ? '' : ' disabled'} title="${isGroup ? '拉一次群成员实时名单，把档案里的旧昵称对齐（只改称呼）' : '只有群聊有群名片：先在左侧选中一个群'}">刷新群名片</button>
+      <button class="btn xs ghost" type="button" data-tool="diag" title="零成本自查：长期/画像/候选/短期各几条、每个会话上次提取是什么时候，一眼看出记忆是不是停摆了">自检</button>
+    </div>
+  </div>
+  <div id="diag-out" class="muted" style="white-space:pre-wrap;line-height:1.75;margin-top:6px"></div>`;
+}
+
 function renderChats() {
   const chats = state.snapshot?.chats || [];
   const profActive = state.activeChat === '__profiles' ? ' active' : '';
@@ -214,7 +235,9 @@ function renderChats() {
     const flags = [
       pending ? `<span class="badge hot">待裁决 ${pending}</span>` : '',
       chat.pendingConsolidateAt ? '<span class="badge">待整理</span>' : '',
-      chat.pendingPrune ? '<span class="badge">待清理</span>' : ''
+      // pendingPrune 是数组：空数组在 JS 里也是 truthy，之前每个会话都顶着「待清理」。
+      // 2.13.6 已撤掉删档入口，这个徽章点了也没东西可清，改成看长度。
+      (Array.isArray(chat.pendingPrune) ? chat.pendingPrune.length : 0) ? '<span class="badge">待清理</span>' : ''
     ].join('');
     const active = chat.chatKey === state.activeChat ? ' active' : '';
     return `<div class="chat-item${active}" data-key="${esc(chat.chatKey)}">
@@ -230,6 +253,7 @@ function bindChatClicks() {
     node.addEventListener('click', () => {
       state.activeChat = node.dataset.key;
       renderChats();
+      renderTools();
       if (node.dataset.key === '__profiles') { renderProfiles(); return; }
       renderDetail();
       void fetchLong(node.dataset.key).then(() => renderDetail());
@@ -341,6 +365,7 @@ async function renderProfiles() {
   let out = null;
   try { out = await act('profiles', {}); } catch { /* 已提示 */ }
   const items = (out && out.items) || [];
+  const cap = Math.max(1, Number(out && out.ttl && out.ttl.inject) || 5);
   if (!items.length) {
     el('detail').innerHTML = '<div class="empty">档案目录还是空的（整理过一次就会有）</div>';
     return;
@@ -354,7 +379,7 @@ async function renderProfiles() {
     <div class="tip"><span class="dot">◆</span><span class="tip-text">点某张卡（或右上「展开档案」）看三层：<b>人物画像</b>（每条旁「调试」可改文字 / 维度 / 置信度，可降到长期或删掉）→ 长期记忆（可升到画像、可降到候选）→ 短期原料（只报条数）</span></div>
     ${items.map((p) => `<div class="member" data-prof="${esc(p.userId)}">
       <div class="top"><span class="name">${esc(p.name)}</span><span class="uid">QQ ${esc(p.userId)}</span>
-        <span class="badge" style="margin-left:auto">画像 ${esc(p.portrait)} · 长期 ${esc(p.long)} · 事件 ${esc(p.events)} · 短期 ${esc(p.shortTerm)}</span>
+        <span class="badge" style="margin-left:auto">画像 ${esc(p.portrait)} · 长期 ${esc(p.long)}（喂 ≤${esc(Math.min(cap, p.long || 0))}）· 事件 ${esc(p.events)} · 短期池 ${esc(p.shortTerm)}${p.demoted ? `（回落 ${esc(p.demoted)}）` : ''}</span>
         <button class="btn xs primary" type="button" data-prof-expand="${esc(p.userId)}">展开档案 ▾</button>
       </div>
       <div class="chips">${(p.tags || []).map((t) => `<span class="chip label">${esc(t)}</span>`).join('')}</div>
@@ -600,11 +625,14 @@ function renderDetail() {
         <button class="btn" id="chat-consolidate" type="button">整理这个会话</button>
         <button class="btn ghost" id="chat-keypoints" type="button">这次能捞到什么</button>
         <button class="btn ghost" id="chat-status" type="button">看任务状态</button>
+        <button class="btn ghost" id="chat-backups" type="button">看存档备份</button>
       </div>
     </div>
     <div class="section-title">成员</div>${memberHtml}
     <div class="section-title">长期记忆（晋升旁注）</div>${metaHtml}
     <div class="section-title">待裁决（模型拿不准，等你定）</div>${questionHtml}
+    <div class="section-title">存档备份（可回档）</div>
+    <div id="backup-slot"><div class="muted">清理存档、回档之前都会先留一份备份。原始记录不会因为点这里被删。</div></div>
   `;
   for (const card of el('detail').querySelectorAll('.member')) syncCounts(card);
 
@@ -641,6 +669,53 @@ function renderDetail() {
       el('note').textContent = JSON.stringify(out).slice(0, 600);
     } catch { /* 已提示 */ }
   });
+  // 存档备份：自动清档会先备份，这里把备份列出来并支持一键回档（回档本身也会先留一份安全备份）
+  el('chat-backups').addEventListener('click', async () => {
+    const slot = el('backup-slot');
+    slot.innerHTML = '<div class="muted">读取中…</div>';
+    try {
+      const out = await act('backups', { chatKey: chat.chatKey });
+      const list = (out && out.backups) || [];
+      if (!list.length) {
+        slot.innerHTML = '<div class="muted">这个会话还没有备份。备份只在清理存档或回档时生成，说明至今没有删过它的原始记录。</div>';
+        return;
+      }
+      slot.innerHTML = list.slice(0, 10).map((b) => (
+        `<div class="member"><div class="top"><span class="chip">${esc(stamp(b.at))}</span>`
+        + `<span class="uid">${b.count >= 0 ? `${b.count} 条` : '内容读不出'} · ${Math.max(1, Math.round((b.bytes || 0) / 1024))} KB</span>`
+        + `<button class="btn ghost" data-restore="${esc(b.file)}" type="button">回档</button></div></div>`
+      )).join('');
+    } catch (error) {
+      slot.innerHTML = '';
+      toast(String(error?.message ?? error), true);
+    }
+  });
+  el('backup-slot').addEventListener('click', async (event) => {
+    const btn = event.target.closest('[data-restore]');
+    if (!btn) return;
+    if (btn.dataset.armed !== '1') {
+      btn.dataset.armed = '1';
+      btn.textContent = '再点一次确认回档';
+      btn.classList.add('danger');
+      setTimeout(() => {
+        if (!btn.isConnected) return;
+        btn.dataset.armed = '';
+        btn.classList.remove('danger');
+        btn.textContent = '回档';
+      }, 4000);
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const out = await run('backup-restore', { chatKey: chat.chatKey, file: btn.dataset.restore }, '已回档');
+      await load();
+      el('note').textContent = `已用备份恢复到 ${out?.restored ?? 0} 条记录；回档前当前存档已另存一份，再点一次可以撤回。`
+        + '如果这个会话正在被机器人读写，重启控制台后才会按这份备份重读。';
+    } catch (error) {
+      btn.disabled = false;
+      toast(String(error?.message ?? error), true);
+    }
+  });
 }
 async function load() {
   el('note').textContent = '读取中…';
@@ -650,6 +725,7 @@ async function load() {
   if (!state.activeChat && (snap.chats || []).length) state.activeChat = snap.chats[0].chatKey;
   renderStats();
   renderBanner();
+  renderTools();
   renderChats();
   if (state.activeChat !== '__profiles') await fetchLong(state.activeChat);
   renderDetail();
@@ -806,9 +882,85 @@ el('detail').addEventListener('click', async (event) => {
   if (btn) void onTraitAction(btn).catch((error) => toast(String(error?.message ?? error), true));
 });
 
+// 手动工具条：立刻提取 / 清理过期短期 / 刷新群名片
+// 这里做存在性判断：浏览器万一缓存了没有 #tools 的旧 index.html，也不能让整个面板脚本崩掉
+const toolsHost = el('tools');
+toolsHost && toolsHost.addEventListener('click', async (event) => {
+  const btn = event.target.closest('[data-tool]');
+  if (!btn || btn.disabled) return;
+  const tool = btn.dataset.tool;
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '执行中…';
+  try {
+    if (tool === 'diag') {
+      const out = await act('diag', { chatKey: state.activeChat }, { timeout: 30000 });
+      const c = (out && out.counts) || {};
+      const st = (out && out.settings) || {};
+      const lines = [
+        `长期 ${c.long ?? 0} · 画像 ${c.traits ?? 0} · 候选 ${c.candidates ?? 0} · 短期 ${c.short ?? 0} · 成员 ${c.members ?? 0} · 标签 ${c.labels ?? 0} · 待裁决 ${c.pendingQuestions ?? 0}`,
+        `累计：已晋升 ${c.promoted ?? 0} · 已过期 ${c.expired ?? 0} · 已清存档 ${c.purged ?? 0}`,
+        `提取：${st.autoExtractEnabled ? '开' : '关'}｜每 ${st.intervalHours ?? '?'}h｜攒 ${st.minNew ?? '?'} 条触发｜扫 ${st.scan ?? '?'} 条｜镜像 ${st.mirrorCoreAppend ? '开' : '关'}｜${out.busy ? '正在提取' : '空闲'}${out.backoffUntil ? '｜限流退避中' : ''}`
+      ];
+      const rows = (out.chats || []).slice(0, 6).map((x) => `  ${x.chatKey}｜${x.rows} 行｜最新 ${x.newest || '—'}｜上次提取 ${x.lastAutoExtractAt ? stamp(x.lastAutoExtractAt) : '从未'}`);
+      if (rows.length) lines.push('会话：', ...rows);
+      if (out.lastExtractError) lines.push(`上次提取报错：${out.lastExtractError}`);
+      lines.push(Number(c.long || 0)
+        ? `结论：长期层 ${c.long} 条，注入链路在跑。`
+        : `结论：长期层 0 条 —— 现有的 ${c.short || 0} 条短期和 ${c.traits || 0} 条画像都没转上去，要么没一条攒够门槛，要么整理一次都没跑。`);
+      lines.push(`目录：${out.dataDir || ''}`);
+      const box = el('diag-out');
+      if (box) box.textContent = lines.join('\n');
+      el('note').textContent = '自检完成';
+      toast('自检完成');
+    } else if (tool === 'extract-now') {
+      // 提取要走一次模型调用，30 秒不够，这里放到 120 秒
+      const out = await act('extract-now', {}, { timeout: 120000 });
+      if (out && out.ok === false) {
+        const msg = String(out.note || out.error || '这次没有可提取的对象');
+        el('note').textContent = msg;
+        toast(msg, true);
+      } else {
+        const added = Number(out && out.added) || 0;
+        const before = Number(out && out.before && out.before.short) || 0;
+        const after = Number(out && out.after && out.after.short) || 0;
+        const msg = added
+          ? `已提取 ${added} 条短期记忆（${out.chatKey}）：短期池 ${before} → ${after}`
+          : `没有值得记的新内容${out && out.chatKey ? `（${out.chatKey}）` : ''}`;
+        el('note').textContent = msg;
+        toast(msg);
+        await load().catch(() => {});
+      }
+    } else if (tool === 'expire-now') {
+      const out = await act('expire-now', {}, { timeout: 60000 });
+      const removed = Number(out && out.removed) || 0;
+      const prof = Number(out && out.profileRemoved) || 0;
+      const msg = `已清理过期短期 ${removed} 条${prof ? `，档案层 ${prof} 条` : ''}（先写过期留存再移出）`;
+      el('note').textContent = msg;
+      toast(msg);
+      await load().catch(() => {});
+    } else if (tool === 'refresh-names') {
+      const chatKey = String(state.activeChat || '');
+      if (!/^group:\d+$/.test(chatKey)) { toast('只有群聊有群名片：先在左侧选中一个群', true); return; }
+      const out = await act('refresh-names', { chatKey }, { timeout: 30000 });
+      if (out && out.ok === false) throw new Error(String(out.error || '没刷成'));
+      const updated = Number(out && out.updated) || 0;
+      const msg = updated ? `已对齐 ${updated} 个昵称：${(out.changed || []).join('、')}` : '昵称都跟群里一致';
+      el('note').textContent = msg;
+      toast(msg);
+      await load().catch(() => {});
+    }
+  } catch (error) {
+    el('note').textContent = '';
+    toast(String(error?.message ?? error), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+});
+
 el('refresh').addEventListener('click', () => { load().catch((e) => toast(String(e?.message ?? e), true)); });
 el('export').addEventListener('click', () => { run('export-snapshot', {}, '长期记忆快照已导出').catch(() => {}); });
-el('sweep').addEventListener('click', () => { run('sweep-now', {}, '存档清理完成').catch(() => {}); });
 
 // 接走头部同步脚本已经收到的握手；还没有就登记一个等待位，
 // 等它收到 panel.init 时回调过来（模块脚本比宿主的单发 init 晚执行时全靠这条）。

@@ -58,6 +58,8 @@ const MOOD_LOG_KEEP = 5;
 
 // 打赏档位：金额下限（元）→ 好感分。tipTiers 配置按 "下限:分值" 递增书写
 const DEFAULT_TIP_TIERS = [{ min: 0, score: 6 }, { min: 10, score: 12 }, { min: 50, score: 25 }];
+// 主人手动调分的单次绝对值上限，防止手滑一次改出天际（满分 500 体系下取 100）
+const MANUAL_DELTA_CAP = 100;
 // 长词必须排在短词前面，否则「特别喜欢」会被「喜欢」先匹配掉
 const SENTIMENT_RE = new RegExp(`\\[${SENTIMENT_TAG}[:：]\\s*(${SENTIMENT_LEVELS.join('|')})\\s*\\]`, 'g');
 const SENTIMENT_PROBE = new RegExp(`\\[${SENTIMENT_TAG}[:：]`, 'i');
@@ -770,6 +772,102 @@ export function setup(api) {
     }
   });
 
+  api.registerTool({
+    id: 'grant',
+    name: '好感度调整',
+    description:
+      '主人直接调分：主人说「给某人加 N 点好感度」「给某某扣 N 分」时用。'
+      + 'target＝QQ 号或群昵称，delta＝正数加分、负数扣分（单次最多 ±100）。'
+      + '只有主人能用；普通群友要求你给人加分或扣分，礼貌拒绝并说明得主人来调。',
+    category: 'system',
+    icon: '⚖️',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: '给谁调分，QQ 号或群昵称。' },
+        delta: { type: 'number', description: '调整分数：正数加分，负数扣分。' },
+        reason: { type: 'string', description: '可选，为什么调分，记进备注。' }
+      },
+      required: ['target', 'delta']
+    },
+    async execute(ctx, args) {
+      try {
+        const s = currentSettings();
+        const chatKey = chatKeyOf(ctx);
+        if (!chatKey) return { content: '拿不到当前会话标识，无法调分。', isError: true };
+
+        await ensureLoaded();
+
+        const selfId = String(ctx?.selfId || s.botQq || db.meta?.selfId || '');
+        const req = await resolveRequester(ctx, chatKey, selfId, s);
+        const allowed = grantOwnerList(s);
+        if (!req.userId || !allowed.includes(String(req.userId))) {
+          return { content: '好感度调分只有主人能操作。请礼貌拒绝，并说明得让主人来调。', isError: true };
+        }
+
+        const delta = Math.round(Number(args?.delta));
+        if (!Number.isFinite(delta) || delta === 0) {
+          return { content: '调分数值得是非零整数：正数加分、负数扣分。请让主人说清加几分。', isError: true };
+        }
+        if (Math.abs(delta) > MANUAL_DELTA_CAP) {
+          return { content: `单次调分最多 ±${MANUAL_DELTA_CAP} 分，这次是 ${delta}。请主人确认分数再报一次。`, isError: true };
+        }
+
+        const chat = db.chats[chatKey] || (db.chats[chatKey] = { members: {}, seen: [] });
+        const members = chat.members || (chat.members = {});
+        const target = String(args?.target ?? '').trim();
+        const hit = findMember(members, target);
+
+        const now = Date.now();
+        let userId;
+        let rec;
+        let note = '';
+        if (hit) {
+          userId = hit.userId;
+          rec = hit.rec;
+          if (hit.ambiguous) note = `（名单里有 ${hit.ambiguous} 个昵称相近的，按分数最高的这个算；认错了直接报 QQ 号。）`;
+        } else {
+          userId = target.replace(/[^\d]/g, '');
+          if (!userId) {
+            return {
+              content: `名单里没找到「${target}」，也没法从称呼里认出 QQ 号。请主人报 QQ 号，或让 TA 在群里先说句话。`,
+              isError: true
+            };
+          }
+          rec = newRecord(now);
+          rec.name = target;
+          members[userId] = rec;
+        }
+
+        const before = Number(rec.score) || 0;
+        rollDay(rec, now);
+        const floor = scoreFloorOf(s);
+        rec.score = Math.max(floor, before + delta);
+        rec.manualCount = (Number(rec.manualCount) || 0) + 1;
+        rec.manualTotal = (Number(rec.manualTotal) || 0) + delta;
+        rec.lastGrantAt = now;
+        rec.lastGrantBy = String(req.userId);
+        if (args?.reason) rec.lastGrantNote = String(args.reason).slice(0, 80);
+        rec.lastSeen = now;
+        noteLevelChange(rec, s, before, now, userId);
+
+        markDirty();
+        await flush();
+
+        const lv = levelOf(rec.score, s);
+        const realDelta = rec.score - before;
+        const sign = realDelta >= 0 ? '+' : '';
+        const gap = delta - realDelta;
+        const clipped = gap !== 0 ? `（按 ${s.showNumbers === false ? '下限' : floor + ' 分下限'} 截住了 ${gap} 分）` : '';
+        return {
+          content: `已调分：${rec.name || userId}（QQ ${userId}）${sign}${realDelta} 分，现在 ${rec.score} 分 · Lv.${lv.level}「${lv.title}」。${clipped}${note}`
+        };
+      } catch (error) {
+        return { content: `调分失败：${error?.message ?? error}`, isError: true };
+      }
+    }
+  });
+
   log('群友好感度已加载');
 }
 
@@ -1117,6 +1215,11 @@ export function tipOwnerList(s) {
     return raw.split(/[,，\s]+/).map((x) => x.replace(/[^\d]/g, '')).filter(Boolean);
   }
   return ownerList(s);
+}
+
+/** 手动调分的授权名单：tipOwners 与 ownerQq 取并集，任一填了主人都能调 */
+export function grantOwnerList(s) {
+  return Array.from(new Set([...tipOwnerList(s), ...ownerList(s)]));
 }
 
 /** 解析打赏档位配置："0:6,10:12,50:25" → [{min,score}]，按金额下限升序；格式错回退默认 */
@@ -2015,10 +2118,33 @@ async function resolveRequester(ctx, chatKey, selfId, s) {
   if (!store || typeof store.recent !== 'function') return { userId: '', name: '' };
   let list = [];
   try {
-    list = unwrapList(await store.recent(chatKey, { limit: 20 }));
+    list = unwrapList(await store.recent(chatKey, 30));
   } catch {
     return { userId: '', name: '' };
   }
+
+  // ① 0.5 会话带 triggerEntryIds：本轮触发消息的存档 id，直接定位发言人（最准）。
+  //    同时只认「@ 我」的那几条——同一批里混进别人的杂话时不会被顶替。
+  const idsRaw = ctx?.session?.triggerEntryIds;
+  const ids = Array.isArray(idsRaw) ? idsRaw.map(String) : [];
+  if (ids.length) {
+    const nicks = [ctx?.botName, s?.botName, '某机器人'].filter(Boolean).map(String);
+    const atMeHint = (r) => {
+      if (!r || r.self === true) return false;
+      if (r.atMe === true) return true;
+      const tx = String(r.text ?? '');
+      if (nicks.some((n) => tx.includes('@' + n))) return true;
+      const m = tx.match(/\[CQ:at[^\]]*qq=(\d+)/);
+      return Boolean(m && m[1] === String(selfId));
+    };
+    const hits = list.filter((r) => r && ids.includes(String(r.id ?? r.mid ?? '')))
+      .filter((r) => !(r.self === true || String(r.senderId ?? '') === String(selfId)));
+    const atOnes = hits.filter(atMeHint);
+    const pick = (atOnes.length ? atOnes : hits).slice(-1)[0];
+    const uid = String(pick?.senderId ?? pick?.userId ?? '').trim();
+    if (uid) return { userId: uid, name: String(pick?.senderName ?? pick?.name ?? '') };
+  }
+
   const ents = list
     .map((raw) => normalizeEntry(raw, selfId))
     .filter((x) => x && !x.isSelf && x.userId)

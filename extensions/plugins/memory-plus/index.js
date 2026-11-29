@@ -36,7 +36,8 @@ const {
   getLongMeta, setLongMeta, bumpLongMeta, load: loadState, save: saveState,
   listChats, dataDir, chatState, longMetaMap, touchMemberSeen, membersWithoutMemory,
   getLabelQueue, setLabelQueue, shiftLabelQueue, clearLabelQueue, chatsWithLabelQueue,
-  chatDirOf, writeLongSnapshot, setStoreDir, coreMemoryRoot, memRoot, sameImpression
+  chatDirOf, writeLongSnapshot, setStoreDir, coreMemoryRoot, memRoot, sameImpression,
+  distinctHitDays, dayKeyOf, addHitDay
 } = storeMod;
 
 const {
@@ -53,6 +54,7 @@ const { resolveMember, applyRename, applyFact } = await import(`./lib/member-edi
 const {
   buildProfileBlock, ingestObservation, addLongTerm, setTags: setProfileTags, addTrait,
   promoteLongToTrait, updateTrait, removeTrait, demoteTraitToLong, demoteLongToCandidate, demoteStale,
+  expireProfileShort,
   profileDir: profileDirOf, readProfile, writeProfile, listProfiles, profileSummary, sim: profileSim
 } = profileMod;
 
@@ -61,11 +63,15 @@ let apiRef = null;
 let readBodyFn = null;
 let jsonFn = null;
 let cfg = () => ({});
+/** 长期硬上限：不管设置填多少，代码层最多 5 条。 */
+function longCapOf(c) {
+  return Math.min(5, Math.max(1, Number(c?.longPerMember) || 5));
+}
 /** 面板返回体统一带的时效/门槛参数。 */
 function ttlOf(c) {
   return {
     long: Number(c.longTtlDays) || 0,
-    short: Math.max(1, Number(c.shortTtlDays) || 2),
+    short: Math.max(1, Number(c.shortTtlDays) || 21),
     minHits: Math.max(2, Number(c.promoteMinHits) || 3),
     demoteLong: Number(c.demoteLongDays) || 0,
     demoteTrait: Number(c.demoteTraitDays) || 0
@@ -173,6 +179,54 @@ function blockReason(toolId) {
   return '';
 }
 
+// ── 确定性晋升：记满 N 次的属性类印象自动转长期 ─────────────────────────
+// 以前只有"模型主动调 promote_impression"或"整理时模型给建议"才会晋升，
+// 模型一懒，长期层就永远是空的。这里补一条纯规则路径，不花 token：
+//   · hits 达到 promoteMinHits；
+//   · 类型是 fact / relation / preference（general 太杂，留给整理裁决；
+//     appointment 是一次性待办，升成长期等于把过期的事钉死）；
+//   · 长期没满额（满额就不动，别把主人确认过的旧条目挤掉）。
+const AUTO_PROMOTE_KINDS = new Set(['fact', 'relation', 'preference']);
+
+function autoPromoteIfReady(ctx, userId, item) {
+  try {
+    if (!ctx || !item || !item.id) return null;
+    const c = cfg();
+    const minHits = Math.max(1, Number(c.promoteMinHits) || 3);
+    const hits = Math.max(0, Number(item.hits) || 0);
+    if (hits < minHits) return null;
+    const kind = String(item.kind || 'general');
+    if (!AUTO_PROMOTE_KINDS.has(kind)) return null;
+    const body = String(item.content || '').trim().slice(0, 300);
+    if (body.length < 4) return null;
+    if (typeof ctx?.memory?.append !== 'function') return null;
+    const pdir = profileDirResolved(c);
+    const cap = longCapOf(c);
+    let dup = false;
+    try {
+      const prof = readProfile(pdir, userId);
+      const longs = prof?.longTerm || [];
+      dup = longs.some((x) => x.text === body || profileSim(x.text, body) >= 0.78);
+      if (!dup && longs.length >= cap) return null;
+    } catch { return null; }
+    addLongTerm(pdir, userId, ctx.chatKey, {
+      content: body,
+      kind,
+      confidence: 80,
+      source: 'auto',
+      longCap: cap,
+      shortTtlDays: Math.max(1, Number(c.shortTtlDays) || 30)
+    });
+    ctx.memory.append(ctx.chatKey, 'memberImpression', body, { userId, target: '' });
+    const r = promoteShortItem(ctx.chatKey, userId, item.id, { reason: `提及满 ${hits} 次，自动晋升`, by: 'auto' });
+    log(`自动晋升（${kind}×${hits}）：${body.slice(0, 24)}`);
+    return r || { content: body, kind, hits };
+  } catch (error) {
+    verbose(`自动晋升失败：${error?.message ?? error}`);
+    return null;
+  }
+}
+
 // ══════════════════════════════════════════════════════════════════════
 // 工具（模型看得见的那一侧）
 // ══════════════════════════════════════════════════════════════════════
@@ -215,15 +269,24 @@ function registerTools(api) {
           source: 'tool'
         });
         const item = r.item;
-        const ttl = Math.max(1, Number(cfg().shortTtlDays) || 14);
+        const days = distinctHitDays(item);
+        // 记够次数且属于属性类 → 直接升长期（纯规则判定，不需要模型再点一次）
+        const auto = autoPromoteIfReady(ctx, userId, item);
+        if (auto) {
+          return {
+            content: `「${auto.content}」已记满 ${item.hits} 次（跨 ${days} 天），按规则晋升为长期记忆（${kindLabel(auto.kind)}），以后不再过期、不必再提"最近"。`
+              + '记错了就去面板的长期记忆里删掉它。'
+          };
+        }
+        const ttl = Math.max(1, Number(cfg().shortTtlDays) || 21);
         const minHits = Math.max(1, Number(cfg().promoteMinHits) || 3);
         const head = r.merged
-          ? `已累加：这件事你之前记过，现在提及次数到 ${item.hits} 次`
+          ? `已累加：这件事你之前记过，现在 ${days} 个不同天、共 ${item.hits} 次`
           : '已记成短期记忆';
-        const hint = item.hits >= minHits
-          ? `\n它已经出现 ${item.hits} 次（≥ 阈值 ${minHits}）。如果它确实是稳定特征/真实约定，调 promote_impression 晋升成长期记忆（要写理由）；只是一时的事就放着，${ttl} 天后会自动过期。`
-          : `\n再遇到同一件事时重复调用本工具即可累加次数（当前 ${item.hits} 次，到 ${minHits} 次会被标成"建议晋升"）。${ttl} 天内没晋升就会自动删除。`;
-        return { content: `${head}（类型 ${kindLabel(item.kind)}，提及×${item.hits}）。${hint}` };
+        const hint = (days >= minHits || Number(item.hits) >= minHits)
+          ? `\n它已经记了 ${item.hits} 次、跨 ${days} 天（阈值 ${minHits} 次）。如果它确实是稳定特征/真实约定，调 promote_impression 晋升成长期记忆（要写理由）；只是一时的事就放着，${ttl} 天后会自动过期。`
+          : `\n同一件事记满 ${minHits} 次就算稳（当前 ${item.hits} 次、跨 ${days} 天），不必等够天数。${ttl} 天内没晋升就会自动删除。`;
+        return { content: `${head}（类型 ${kindLabel(item.kind)}，提及×${item.hits}，跨${days}天）。${hint}` };
       } catch (error) {
         return { content: `记记忆失败：${error?.message ?? error}`, isError: true };
       }
@@ -279,10 +342,11 @@ function registerTools(api) {
           const shorts = shortEntry?.short || [];
           if (shorts.length) {
             lines.push('  —— 短期（可能不准，会自动过期）——');
-            const ttl = Math.max(1, Number(cfg().shortTtlDays) || 14);
+            const ttl = Math.max(1, Number(cfg().shortTtlDays) || 21);
             for (const s of shorts) {
               const hits = Math.max(0, Number(s.hits) || 0);
-              lines.push(`  · ${s.content}（${kindLabel(s.kind)}${hits > 0 ? `，提及×${hits}` : ''}，${daysLeft(s.createdAt, ttl)} 天后过期）id=${s.id}`);
+              const days = distinctHitDays(s);
+              lines.push(`  · ${s.content}（${kindLabel(s.kind)}${hits > 0 ? `，提及×${hits}／${days}天` : ''}，${daysLeft(s.createdAt, ttl)} 天后过期）id=${s.id}`);
             }
           }
           if (!longItems.length && !shorts.length) lines.push('  （还没有任何记忆）');
@@ -311,7 +375,7 @@ function registerTools(api) {
     id: 'promote_impression',
     name: '把短期记忆晋升为长期记忆',
     description: '把反复出现、你判断足够稳定的**短期记忆**晋升为**长期记忆**（写进群友档案，不再自动过期）。'
-      + '先看提及次数：达到阈值才可信；只有一两次或只是今天的话题，别晋升。必须写理由。晋升后只能删，不能退回短期。',
+      + '先看不同天命中：同一件事至少在 3 个不同天出现才可信；只是同一天刷屏、或只有一两次，别晋升。必须写理由。长期每人最多 5 条，满了会把最弱的一条落回短期。',
     category: 'memory',
     icon: '⬆️',
     parameters: {
@@ -321,7 +385,7 @@ function registerTools(api) {
         shortId: { type: 'string', description: '要晋升的那条短期记忆的 id（recall_impression 的 mode=full 会给出）。与 content 二选一。' },
         content: { type: 'string', description: '直接给要写进长期记忆的正文（当你不是从短期列表里挑、而是要写一条新长期记忆时用）。' },
         reason: { type: 'string', description: '为什么它够稳（一句话）。会记在档案旁注里，供以后复查。' },
-        force: { type: 'boolean', description: '提及次数还没到阈值但你仍然确定要晋升时，填 true。' },
+        force: { type: 'boolean', description: '不同天命中还没到阈值但你仍然确定要晋升时，填 true。' },
         redline: { type: 'boolean', description: '红线/雷区类记忆填 true：标记为豁免，不参与过期下沉和 stale 清理。只用于不能再碰的明确禁忌，别滥用。' }
       },
       required: ['userId', 'reason']
@@ -344,17 +408,34 @@ function registerTools(api) {
           return { content: '没找到要晋升的短期记忆：请用 recall_impression（mode=full）拿到 id，或直接用 content 给出正文。', isError: true };
         }
         const hits = Math.max(0, Number(item?.hits) || 0);
-        // 手工记的（提及为 0 也是人工确认过的）不卡阈值；模型记的才看提及次数
+        const days = distinctHitDays(item);
+        // 手工记的（人工确认过）不卡阈值；模型记的要看“不同天命中”
         const manual = item?.source === 'manual';
-        if (item && !manual && hits < minHits && args?.force !== true) {
+        // 转正门槛两选一：命中次数够，或分布的天数够（次数优先，见 2.13.8）
+        if (item && !manual && days < minHits && hits < minHits && args?.force !== true) {
           return {
-            content: `这条只被提到 ${hits} 次（阈值 ${minHits}），还不到该晋升的程度。`
-              + '要么再观察一阵（重复调用 note_impression 累加次数），要么确认无误后带 force=true 重试。',
+            content: `这条记了 ${hits} 次、分布在 ${days} 个不同天（阈值 ${minHits} 次），还不到该晋升的程度。`
+              + '同一件事再被提到、次数凑够就行，不必等够天数；确认无误也可以带 force=true 重试。',
             isError: true
           };
         }
         const body = trimText(item?.content || args?.content, 300);
         if (!body) return { content: '要晋升的正文是空的', isError: true };
+        // 档案层先写：面板/提示词以 profiles 的 longTerm 为准；旧核心 append 继续保留兼容。
+        try {
+          addLongTerm(profileDirResolved(cfg()), userId, ctx.chatKey, {
+            content: body,
+            kind: looksLikeAppointment(body) ? 'appointment' : (KINDS.includes(item?.kind) ? item.kind : 'general'),
+            confidence: 85,
+            source: 'promote',
+            name: '',
+            pinned: args?.redline === true,
+            longCap: longCapOf(cfg()),
+            shortTtlDays: Number(cfg().shortTtlDays) || 21
+          });
+        } catch (error) {
+          verbose(`档案长期写入失败：${error?.message ?? error}`);
+        }
         if (typeof ctx?.memory?.append !== 'function') {
           return { content: '核心记忆不可写（拿不到 ctx.memory），这次晋升没做。', isError: true };
         }
@@ -372,8 +453,8 @@ function registerTools(api) {
         }
         if (args?.redline === true) setLongMeta(ctx.chatKey, body, { pinned: true });
         return {
-          content: `已晋升为长期记忆：「${body}」（${carried > 0 ? `提及×${carried}` : '手工确认'}，理由：${reason}）。`
-            + '这条不再会过期；以后引用它不需要加"最近""好像"。'
+          content: `已晋升为长期记忆：「${body}」（${hits > 0 ? `提及×${hits}、跨${days}天` : '手工确认'}，理由：${reason}）。`
+            + '这条不再会过期；以后引用它不需要加"最近""好像"。长期每人最多 5 条。'
         };
       } catch (error) {
         return { content: `晋升失败：${error?.message ?? error}`, isError: true };
@@ -713,7 +794,7 @@ function registerTools(api) {
     id: 'rename_member',
     name: '改对某人的称呼',
     description: '主人明确指定称呼时用：把这个人档案里的名字换成新称呼（旧名自动进别名），画像里加一条「称呼：xx」，'
-      + '之后所有会话都按新称呼叫他。主人怎么说都行（"叫1000000004为蜥蜴哥哥""把某用户叫老木""他外号是阿明"），'
+      + '之后所有会话都按新称呼叫他。主人怎么说都行（"叫1000000005为蜥蜴哥哥""把某用户叫老木""他外号是阿明"），'
       + '你只负责填 who 和 name。群友自己说"叫我大哥"、互相起外号、玩梗、角色扮演，一律不调。',
     category: 'memory',
     icon: '✏️',
@@ -743,7 +824,7 @@ function registerTools(api) {
   api.registerTool({
     id: 'remember_fact',
     name: '记下主人交代的事实',
-    description: '主人明确交代要记住某人的某件事时用（"记住1000000004喜欢半夜打游戏""记一下某用户生日是5月1日"）：'
+    description: '主人明确交代要记住某人的某件事时用（"记住1000000005喜欢半夜打游戏""记一下某用户生日是5月1日"）：'
       + '直接写进长期结论层，置信度 95，提示词里排在所有普通结论前面，不吃时效、不会被自动降级。'
       + '猜测、听说、玩笑、群友自己说的，一律不用这个——那些走 note_impression 攒次数。',
     category: 'memory',
@@ -896,6 +977,13 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
   step('清理过期短期记忆', 0, 1);
   const ex = expireShort(c.shortTtlDays, now);
   result.expired = ex;
+  try {
+    const pex = expireProfileShort(pdir, { ttlDays: c.shortTtlDays, now });
+    result.expired.profileRemoved = pex.removed;
+    result.expired.profileArchive = pex.archive;
+  } catch (error) {
+    result.diagnostics.push(`档案短期过期清理失败：${error?.message ?? error}`);
+  }
 
   const longMembers = safeMembers(ctx);
   const ids = new Set([...longMembers.map((m) => String(m.userId)), ...Object.keys(chatMembers(chatKey))]
@@ -924,7 +1012,8 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
         try {
           ingestObservation(pdir, it.userId, chatKey, {
             content: it.content, kind, confidence: Number(it.confidence) || (kind === 'appointment' ? 85 : 65),
-            name: it.name || '', minHits: Number(c.promoteMinHits) || 3, evidence: it.evidence || ''
+            name: it.name || '', minHits: Number(c.promoteMinHits) || 3, evidence: it.evidence || '',
+            longCap: longCapOf(c), shortTtlDays: Number(c.shortTtlDays) || 21
           });
         } catch (error2) { verbose(`档案候选写入失败：${error2?.message ?? error2}`); }
         result.extracted += 1;
@@ -1020,10 +1109,11 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
         const s = shorts.find((x) => x.id === String(p.shortId));
         if (!s) continue;
         const hits = Math.max(0, Number(s.hits) || 0);
+        const days = distinctHitDays(s);
         const minHits = Math.max(1, Number(c.promoteMinHits) || 3);
         const manual = s.source === 'manual';
-        // 手工记的（人工确认过）可以直接晋升；模型记的要看次数或模型自己的把握
-        if (!manual && hits < minHits && Number(p.confidence) < 75) continue;
+        // 手工记的（人工确认过）可以直接晋升；模型记的看命中次数或不同天数，或模型自己的把握
+        if (!manual && days < minHits && hits < minHits && Number(p.confidence) < 75) continue;
         const body = trimText(s.content, 300);
         // 档案层先记：面板任务没有 ctx（也拿不到 memory.append），但档案层不依赖宿主
         if (apply) {
@@ -1033,7 +1123,9 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
               kind: s.kind === 'appointment' ? 'appointment' : (KINDS.includes(s.kind) ? s.kind : 'general'),
               confidence: Math.max(70, Number(p.confidence) || 0),
               source: 'consolidate',
-              name: entry.name || long?.name || ''
+              name: entry.name || long?.name || '',
+              longCap: longCapOf(c),
+              shortTtlDays: Number(c.shortTtlDays) || 21
             });
           } catch (error2) { verbose(`档案长期写入失败：${error2?.message ?? error2}`); }
         }
@@ -1077,11 +1169,18 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
     chatFlags(chatKey, { pendingConsolidateAt: 0 });
   }
 
-  // 记忆降级（遗忘曲线）：按设置里的天数把久未复核的长期回候选、画像回长期；0 = 不动
+  // 记忆降级（遗忘曲线）：按设置里的天数把久未复核的长期回短期、画像回长期；0 = 不动
   try {
     const dl = Number(c.demoteLongDays) || 0;
     const dt = Number(c.demoteTraitDays) || 0;
-    if (dl || dt) result.demoted = demoteStale(pdir, { longDays: dl, traitDays: dt });
+    const ds = Number(c.demoteStickyDays) || 0;
+    if (dl || dt || ds) result.demoted = demoteStale(pdir, {
+      longDays: dl,
+      stickyDays: ds,
+      traitDays: dt,
+      shortTtlDays: Number(c.shortTtlDays) || 21,
+      longCap: longCapOf(c)
+    });
   } catch (error) {
     verbose(`自动降级失败：${error && error.message ? error.message : error}`);
   }
@@ -1202,7 +1301,7 @@ function sleep(ms) {
 async function judgeMember({ name, long = [], shorts = [], maxTags = 6, settings = {} }) {
   const longLines = long.slice(0, 20).map((e) => `- ${trimText(e.content, 300)}`).join('\n');
   const shortLines = shorts.slice(0, 20)
-    .map((s) => `- [id=${s.id} 提及×${Math.max(0, Number(s.hits) || 0)} ${kindLabel(s.kind)}] ${trimText(s.content, 300)}`)
+    .map((s) => `- [id=${s.id} 提及×${Math.max(0, Number(s.hits) || 0)} 跨${distinctHitDays(s)}天 ${kindLabel(s.kind)}] ${trimText(s.content, 300)}`)
     .join('\n');
   if (!longLines && !shortLines) return { tags: [], promote: [], traits: [], raw: '', error: '' };
   const messages = [
@@ -1217,16 +1316,16 @@ async function judgeMember({ name, long = [], shorts = [], maxTags = 6, settings
       role: 'user',
       content: `关于「${name}」现有记忆：\n`
         + `【长期（已确认、稳定）】\n${longLines || '（暂无）'}\n`
-        + `【短期（临时观察，带提及次数）】\n${shortLines || '（暂无）'}\n\n`
+        + `【短期（临时观察，带提及次数和跨天数）】\n${shortLines || '（暂无）'}\n\n`
         + `请输出 JSON：\n`
         + `1) tags：不超过 ${maxTags} 个"刻板印象"式短标签（每个 2~6 个汉字，如"嘴硬""夜猫子""爱发图"），用于让人一眼抓住这个人；不要整句、不要标点。\n`
-        + `2) promote：从上面的短期记忆里挑出**确实已经稳定**的（提及次数高、与长期记忆一致、是稳定特征/真实约定，而不是一时的话题或情绪），`
+        + `2) promote：从上面的短期记忆里挑出**确实已经稳定**的（至少在 3 个不同天出现、与长期记忆一致、是稳定特征/真实约定，而不是一时的话题或情绪），`
         + `最多 3 条。confidence 是你对"它就是稳定特征"的把握（0~100）。拿不准就不要放进 promote。\n`
         + `3) traits：总结这个人的性格，最多 2 条，每条 15~40 字，写稳定的性格/说话风格/处事方式，不写具体事件、不写评价性辱骂、不写"可能/也许"。`
         + `必须有多条长期或短期记忆互相支撑，只有一条一次性观察就留空数组；dim 取 人格/性格/偏好/关系/身份 之一，confidence 低于 80 的不要输出。\n`
         + `4) tags 只写中性描述，不要写成评价性判断（"和事佬""很可爱"这类不要）。\n`
         + `5) promote 只收客观、可复现的特征；带推测、动机猜测、评价色彩的一律不晋升。\n`
-        + `注意：短期记忆里带〔约定〕性质的（说好/答应/待提醒）如果次数够、内容具体，优先考虑晋升。`
+        + `注意：短期记忆里带〔约定〕性质的（说好/答应/待提醒）如果不同天次数够、内容具体，优先考虑晋升。`
     }
   ];
   const r = await askModel({ messages, temperature: 0.1, maxTokens: 1200, chatKey: '', settings });
@@ -1274,9 +1373,14 @@ const KEY_DROP = /^(哈+|笑死|草+|6+|？+|\?+|啊+|嗯+|哦+|好+|顶+|复读
 const KEY_SELF = /(我(?!的)|俺|咱|自己|家里|我家|我这|我这儿|我爸|我妈|我爹|我娘|我哥|我姐|我弟|我妹|我儿子|我女儿|我老婆|我老公|我媳妇|我对象|我刚|我准备|我打算|我昨天|我今天|我这几天|我下周|我明天|我在)/;
 const KEY_OTHER = /((你|您|你们|他|她|人家)(妈|爸|爹|娘|家|家那|们家)|他(说|讲)|她说|转述)/;
 const KEY_ROLEPLAY = /(孤|朕|本宫|父皇|母后|儿臣|臣妾|殿下|娘娘|本座|哀家|寡人)/;
-const KEY_HARD = /(住院|手术|开刀|化疗|透析|移植|吃药|复查|挂号|输液|发烧|疼|病|怀孕|孕检|去世|走了|葬礼|离职|辞职|离婚)/;
+const KEY_HARD = /(住院|手术|开刀|化疗|透析|移植|吃药|复查|挂号|输液|发烧|生孩子|怀孕|孕检|去世|葬礼|离职|辞职|离婚)/;
 // 问句不是事实：「你生日几号」「大学生扎马尾辫吗」这类只配当噪声。
 const KEY_QUESTION = /(?:[?？]|(?:几号|几点|哪个|谁|什么|怎么|为什么|多少|吗|呢)\s*(?:@|$))/u;
+// 玩梗/夸张句：字面上带生活词（"没钱""儿子"），实际是段子，交模型也是白花 token。
+// 只在没有真事（KEY_HARD）时才丢，避免把"我妈手术后疼得厉害"这类真话误杀。
+const KEY_PLAYFUL = /(传送门|屑|昏君|乐子|地狱笑话|抽象|离谱|笑不活|栓Q|绷不住|赢麻|逆天|整活|节目效果|玩梗|赛博|奥利给|尊嘟|V我|溜溜梅|孝死|典中典)/;
+// 转述别人的剧情/传闻，不是本人自述的事实（"以前看小说男主…"）。
+const KEY_SECONDHAND = /(看小说|小说里|电视剧|动漫|番剧|漫画|刷到|听说|看视频)/;
 
 /** 从最近记录里挑"可能有信息量"的句子，带前后各一句上下文。纯规则，不花 token。 */
 function keyPointScan(chatKey, { days = 3, max = 40 } = {}) {
@@ -1306,7 +1410,9 @@ function keyPointScan(chatKey, { days = 3, max = 40 } = {}) {
     if (/^\[[^\]]{1,12}\]$/u.test(t)) continue;            // 纯表情占位
     const selfRef = KEY_SELF.test(t);
     const otherRef = KEY_OTHER.test(t);
-    if (KEY_ROLEPLAY.test(t) && !KEY_HARD.test(t)) continue;   // 宫廷腔里的话，除非带真病真事
+    if (KEY_ROLEPLAY.test(t) && !(KEY_HARD.test(t) && selfRef)) continue;   // 宫廷腔，除非本人自述的真病真事
+    if (KEY_PLAYFUL.test(t) && !(KEY_HARD.test(t) && selfRef)) continue;    // 玩梗/夸张段子，除非本人自述的真病真事
+    if (KEY_SECONDHAND.test(t) && !selfRef) continue;                        // 转述剧情/传闻，不是本人事实
     if (otherRef && !selfRef) continue;                        // 「你妈」「他说」不是本人自述
     let aspect = ''; let score = 0; let strong = 0;
     for (const [k, re] of KEY_SIGNALS) {
@@ -1395,6 +1501,37 @@ function keyPointMessages(points, known, focus = [], label = '') {
     + (focus.length ? `**优先看这几个人**：${focus.map((f) => `${f.name || f.userId}(${f.userId})`).join('、')}\n` : '')
     + '输出要求：事实类（fact / appointment）最多 8 条，性格类（preference / relation / general）最多 1 条；宁可少写。';
   return [{ role: 'system', content: system }, { role: 'user', content: user }];
+}
+
+// ── 可行动性打分（吸收 Warm-Isle NightlyMemoryService.nightlyOne 的四维加权）─────
+// 模型只给四个维度分，总分在本地算 —— 不让模型自评总分，避免它给自己写的东西打高分。
+// care=能不能用来关心/追问，emotion=情绪色彩(-1~1，负面为正)，timeliness=时效，stability=稳定程度。
+const ACTIONABLE_WRITE = 0.40;      // 低于此分直接不记
+const ACTIONABLE_FOLLOW_UP = 0.65;  // 达到此分值得事后主动提一句（排期功能还没接）
+function clamp01(v) { const n = Number(v); return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : null; }
+function clamp11(v) { const n = Number(v); return Number.isFinite(n) ? Math.max(-1, Math.min(1, n)) : null; }
+
+/**
+ * 一条候选的可行动性。模型没给分（旧提示词/字段缺失）时不拦、按满分放行：
+ * 宁可放过，也不要把"没打分"误判成"不值得记"。约定与纠正类天然高价值，一律放行。
+ */
+function actionabilityOf(it) {
+  const kind = String(it?.kind || 'general');
+  if (kind === 'appointment' || kind === 'correction') return 1;
+  const care = clamp01(it?.care);
+  const emo = clamp11(it?.emotion);
+  const time = clamp01(it?.timeliness);
+  const stab = clamp01(it?.stability);
+  if (care === null && time === null && stab === null) return 1;
+  // 四维全踩提示词里的"拿不准"默认值（0.5 / 0 / 0.5 / 0.3），加权只有 0.345 ——
+  // 当成模型没真判、直接放行，免得它保守作答时把整批内容一起丢掉。
+  const emoGiven = it?.emotion !== undefined && it?.emotion !== null && Number.isFinite(Number(it?.emotion));
+  if ((care === null || care === 0.5) && (time === null || time === 0.5) && (stab === null || stab === 0.3)
+      && (!emoGiven || Number(it?.emotion) === 0)) return 1;
+  return 0.4 * (care === null ? 0.5 : care)
+    + 0.25 * Math.abs(emo === null ? 0 : emo)
+    + 0.2 * (time === null ? 0.5 : time)
+    + 0.15 * (stab === null ? 0.3 : stab)
 }
 
 /** 名额按类分配：事实类多留、性格类只留一条 —— 角落里的关键点不该被"性格"挤掉。 */
@@ -1515,7 +1652,16 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
           + '扮演出来的称呼和身份（如「我是太子」「叫我母后」）不是真实关系或身份；确有回忆价值就写明「（扮演）」「（自称）」，别删掉这个限定。'
           + '本人后来澄清「刚才是开玩笑」的，按他的纠正来记，不要另猜一个身份。'
           + '输出严格 JSON，不要解释、不要 markdown 代码块。'
-          + '格式：{"items":[{"userId":"123456","name":"张三","content":"一句话的观察","kind":"general|appointment|preference|fact|relation|correction"}]}'
+          + '格式：{"items":[{"userId":"123456","name":"张三","content":"一句话的观察","kind":"general|appointment|preference|fact|relation|correction",'
+          + '"care":0.6,"emotion":0,"timeliness":0.5,"stability":0.4,"confidence":0.85}]}\n'
+          + '除了 kind，每条还要给四个维度分（0~1；emotion 用 -1~1，负面为正）。照实给、别凑整数，也不要自评总分：\n'
+          + '- care：这条以后能不能用来关心、追问、接话（最重要，拿不准给 0.5）\n'
+          + '- emotion：事件带多少情绪色彩（吵架、生病、委屈给 0.5 以上，纯信息给 0）\n'
+          + '- timeliness：眼下这几天还用得上吗（刚发生的事高，陈年属性低）\n'
+          + '- stability：这条本身有多稳（长期属性高，一次性的事低）\n'
+          + '- confidence：你对"这是真的、不是玩梗"的把握\n'
+          + '程序按 0.4×care + 0.25×|emotion| + 0.2×timeliness + 0.15×stability 算总分，低于 0.40 直接丢弃；'
+          + '所以复读、客套、纯玩梗的东西别给高分。'
       },
       {
         role: 'user',
@@ -1527,7 +1673,7 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
           + `请挑出值得长期记住的**关于某个人的稳定信息**，最多 ${focus.length ? 5 : 3} 条：\n`
           + '- 适合记：稳定性格特点、说话习惯、明确偏好/雷点、身份关系、以及"约定/答应/待提醒"类的事。\n'
           + '- 每条都要写清对象：写「示例用户称某用户为姐姐、自称孤」，不要写「称对方为姐姐」；'
-          + '写「某用户答应下完影之刃叫机器人」，不要写「下完要叫他」。\n'
+          + '写「无￥答应下完影之刃叫机器人」，不要写「下完要叫他」。\n'
           + '- **每条都必须带主语**：写「张三喜欢打游戏」，不要写「喜欢打游戏」；'
           + '写「李四和王五是夫妻」，不要写「和王五是夫妻」；写「张三打游戏只玩战地6」，'
           + '不要写「打游戏只玩战地6」。主语用记录里出现的那个昵称或 QQ 号。\n'
@@ -1570,6 +1716,8 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
     if (!messages) messages = baseMessages;
     const r = await askModel({ messages, temperature: 0.1, maxTokens: 2600, chatKey: ctx.chatKey, settings });
     if (!r.ok) return { items: [], error: r.error, rateLimited: !!r.rateLimited || /429|rate.?limit|rps|tpm|rpm/i.test(String(r.error || '')) };
+    // verbose 时留一行原始输出，排查「模型没按格式给分」这类问题
+    if (cfg().verbose) verbose(`提取原始输出（${String(r.text || '').length} 字）：${trimText(r.text, 400)}`);
     let parsed = extractJson(r.text);
     // 模型偶尔在 JSON 末尾多逗号、夹说明文字，或被长度截断 → 整批解析失败；捞出已完整的条目，别整批作废
     if (!parsed) {
@@ -1584,7 +1732,13 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
       content: trimText(it?.content, 300),
       kind: String(it?.kind || 'general'),
       aspect: trimText(it?.aspect, 20),
-      evidence: trimText(it?.evidence, 80)
+      evidence: trimText(it?.evidence, 80),
+      care: clamp01(it?.care),
+      emotion: clamp11(it?.emotion),
+      timeliness: clamp01(it?.timeliness),
+      stability: clamp01(it?.stability),
+      confidence: clamp01(it?.confidence),
+      actionable: actionabilityOf(it)
     })).filter((it) => it.userId && it.content)
       // 收尾校验：模型还是常常漏主语/漏时间，这里兜一层，不让"喜欢打游戏"这种没头没尾的句子进库
       .map((it) => {
@@ -1597,8 +1751,23 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
         return { ...it, content };
       })
       .filter(Boolean);
-    if (!items.length) return { items: [], note: `模型认为这次没有值得记的内容（返回 ${raw.length} 条候选）` };
-    return { items };
+    // 可行动性门槛：挡掉"高频复读/客套"这类能堆次数却没价值的内容（约定、纠正类不受影响）
+    const kept = items.filter((it) => it.actionable >= ACTIONABLE_WRITE);
+    const dropped = items.length - kept.length;
+    for (const it of items) {
+      if (it.actionable < ACTIONABLE_WRITE) verbose(`按可行动性丢弃（${it.actionable.toFixed(2)}）：${trimText(it.content, 40)}`);
+    }
+    if (!kept.length) {
+      return {
+        items: [],
+        note: items.length
+          ? `模型给了 ${items.length} 条，可行动性都低于 ${ACTIONABLE_WRITE}（最高 ${Math.max(...items.map((i) => i.actionable)).toFixed(2)}），这次不记`
+          : `模型认为这次没有值得记的内容（返回 ${raw.length} 条候选）`
+      };
+    }
+    const lo = Math.min(...kept.map((i) => i.actionable));
+    const hi = Math.max(...kept.map((i) => i.actionable));
+    return { items: kept, note: `可行动性 ${lo.toFixed(2)}~${hi.toFixed(2)}${dropped ? `，丢弃 ${dropped} 条` : ''}` };
   } catch (error) {
     return { items: [], error: String(error?.message ?? error) };
   }
@@ -1797,7 +1966,7 @@ async function crossCheck(chatKey, { settings = {}, longMembers = null, apply = 
           role: 'system',
           content: '你是记忆核对模块。下面是同一个群里多个人的记忆档案。只做核对，绝不发明新事实、不推测。'
             + '输出严格 JSON，不要解释、不要 markdown 代码块。输出越短越好，否则会被截断。格式：'
-            + '{"issues":[{"type":"conflict","userId":"1000000002","content":"其中一条原句","otherContent":"另一条互相排斥的原句","confidence":90},{"type":"attribution","userId":"1000000002","content":"主语不对的那条原句","confidence":90}]}'
+            + '{"issues":[{"type":"conflict","userId":"1000000001","content":"其中一条原句","otherContent":"另一条互相排斥的原句","confidence":90},{"type":"attribution","userId":"1000000001","content":"主语不对的那条原句","confidence":90}]}'
         },
         {
           role: 'user',
@@ -1976,7 +2145,7 @@ export const hooks = {
             limits: {
               portrait: Number(c.portraitPerMember) || 3,
               tags: Number(c.labelsPerMember) || 8,
-              long: Number(c.longPerMember) || 5,
+              long: longCapOf(c),
               longTtlDays: Number(c.longTtlDays) || 0
             }
           });
@@ -2359,7 +2528,7 @@ async function handleAction(key, body, ctx) {
       const pdir = profileDirResolved(cfg());
       const list = listProfiles(pdir).map((p) => profileSummary(pdir, p.userId)).filter(Boolean);
       list.sort((a, b) => (b.long + b.portrait) - (a.long + a.portrait));
-      return { body: { ok: true, dir: pdir, count: list.length, items: list, ttl: { long: Number(cfg().longTtlDays) || 0, short: Math.max(1, Number(cfg().shortTtlDays) || 2), minHits: Math.max(2, Number(cfg().promoteMinHits) || 3) } } };
+      return { body: { ok: true, dir: pdir, count: list.length, items: list, ttl: { long: Number(cfg().longTtlDays) || 0, short: Math.max(1, Number(cfg().shortTtlDays) || 21), minHits: Math.max(2, Number(cfg().promoteMinHits) || 3), demoteLong: Number(cfg().demoteLongDays) || 0, inject: Math.max(1, Number(cfg().longPerMember) || 5) } } };
     }
 
     case 'profile-detail': {
@@ -2419,7 +2588,10 @@ async function handleAction(key, body, ctx) {
       const pdir = profileDirResolved(cfg());
       const r = demoteStale(pdir, {
         longDays: Number(cfg().demoteLongDays) || 0,
-        traitDays: Number(cfg().demoteTraitDays) || 0
+        stickyDays: Number(cfg().demoteStickyDays) || 0,
+        traitDays: Number(cfg().demoteTraitDays) || 0,
+        shortTtlDays: Number(cfg().shortTtlDays) || 21,
+        longCap: longCapOf(cfg())
       });
       return { body: { ok: true, ...r } };
     }
@@ -2746,6 +2918,22 @@ async function handleAction(key, body, ctx) {
     case 'diag': {
       const chats = archivedChats();
       const c = cfg();
+      // 自检口径：档案层的长期/画像/候选总量。面板「自检」真正要看的就是这几个，
+      // 会话层的短期条数再热闹，长期是 0 就等于没记住任何东西。
+      const profCounts = { profiles: 0, long: 0, traits: 0, candidates: 0 };
+      try {
+        const pdir = profileDirResolved(c);
+        for (const f of fs.readdirSync(pdir)) {
+          if (!f.endsWith('.json') || f.startsWith('_')) continue;
+          try {
+            const p = JSON.parse(fs.readFileSync(path.join(pdir, f), 'utf8'));
+            profCounts.profiles += 1;
+            if (Array.isArray(p?.longTerm)) profCounts.long += p.longTerm.length;
+            if (Array.isArray(p?.persona?.traits)) profCounts.traits += p.persona.traits.length;
+            if (Array.isArray(p?.candidates)) profCounts.candidates += p.candidates.length;
+          } catch { /* 单份坏了不影响整体 */ }
+        }
+      } catch { /* 档案目录不存在 */ }
       return {
         body: {
           ok: true,
@@ -2771,7 +2959,7 @@ async function handleAction(key, body, ctx) {
           jobState: job ? (job.done ? 'done(已结束，不影响提取)' : 'running') : 'idle',
           backoffUntil: autoExtractBackoffUntil,
           lastExtractError,
-          counts: stats()
+          counts: { ...stats(), ...profCounts }
         }
       };
     }
@@ -2889,9 +3077,11 @@ async function handleAction(key, body, ctx) {
     }
 
     case 'expire-now': {
-      const r = expireShort(cfg().shortTtlDays);
+      const c = cfg();
+      const r = expireShort(c.shortTtlDays);
+      const p = expireProfileShort(profileDirResolved(c), { ttlDays: c.shortTtlDays });
       refreshSnapshotSoon();
-      return { body: { ok: true, ...r } };
+      return { body: { ok: true, ...r, profileRemoved: p.removed, profileArchive: p.archive } };
     }
 
     case 'data-dir': {
@@ -2929,9 +3119,9 @@ function refreshLongSnapshot(chatKey, force = false) {
   }
 }
 
-/** 核心数据根（<应用>/data），长期记忆正文在它下面的 memory/。
- *  ⚠️ 不能用 dataDir() 往上退：dataDir() 现在是用户指定的记忆文件夹，
- *  退一级会指到桌面这类位置，长期记忆就读不到了。 */
+/** 核心数据根（宿主数据目录），长期记忆正文在它下面的 memory/。
+ *  ⚠️ 不能用 dataDir() 往上退：dataDir() 是用户指定的记忆文件夹（可用 storeDir
+ *  改到任意磁盘），退一级会落到桌面之类的位置，长期记忆就读不到了。 */
 function dataDirRoot() {
   return path.dirname(coreMemoryRoot());
 }
@@ -3447,7 +3637,7 @@ async function maybeAutoExtract({ force = false } = {}) {
       saveState();
       const why = r.note ? `（${r.note}）` : '';
       noteOperation(true, added
-        ? `自动提取：从 ${chatKey} 最近的 ${fresh} 条记录里记下 ${added} 条短期记忆`
+        ? `自动提取：从 ${chatKey} 最近的 ${fresh} 条记录里记下 ${added} 条短期记忆${why}`
         : `自动提取：${chatKey} 最近的 ${fresh} 条记录里没有值得记的新内容${why}`);
       refreshSnapshotSoon();
       return { chatKey, added, fresh, note: r.note || '' };
@@ -3461,7 +3651,11 @@ async function maybeAutoExtract({ force = false } = {}) {
 function startTimers() {
   stopTimers();
   const t1 = setInterval(() => {
-    try { expireShort(cfg().shortTtlDays); } catch (error) { warn(`过期清理失败：${error?.message ?? error}`); }
+    try {
+      const c = cfg();
+      expireShort(c.shortTtlDays);
+      expireProfileShort(profileDirResolved(c), { ttlDays: c.shortTtlDays });
+    } catch (error) { warn(`过期清理失败：${error?.message ?? error}`); }
   }, 30 * 60 * 1000);
   const t2 = setInterval(() => {
     try { maybeSweepArchive(); } catch (error) { warn(`存档清理失败：${error?.message ?? error}`); }
@@ -3477,7 +3671,21 @@ function startTimers() {
   const t5 = setInterval(() => {
     try { maybeSweepAppointments(); } catch (error) { warn(`过期待办清理失败：${error?.message ?? error}`); }
   }, 60 * 60 * 1000);
-  for (const t of [t1, t2, t3, t4, t5]) { t.unref?.(); timers.push(t); }
+  // 长期/画像的自动回落与 5 条硬上限：每 6 小时扫一遍，不依赖用户点“整理”
+  const t6 = setInterval(() => {
+    try {
+      const c = cfg();
+      const r = demoteStale(profileDirResolved(c), {
+        longDays: Number(c.demoteLongDays) || 0,
+        stickyDays: Number(c.demoteStickyDays) || 0,
+        traitDays: Number(c.demoteTraitDays) || 0,
+        shortTtlDays: Number(c.shortTtlDays) || 21,
+        longCap: longCapOf(c)
+      });
+      if (r.long || r.trait || r.cap) verbose(`自动回落：长期 ${r.long}、画像 ${r.trait}、上限挤下 ${r.cap}`);
+    } catch (error) { warn(`自动回落失败：${error?.message ?? error}`); }
+  }, 6 * 60 * 60 * 1000);
+  for (const t of [t1, t2, t3, t4, t5, t6]) { t.unref?.(); timers.push(t); }
   // 启动后 60 秒做一次"到点就清"的检查，别在启动瞬间抢 IO
   const boot = setTimeout(() => {
     try {
@@ -3487,6 +3695,19 @@ function startTimers() {
       const filled = backfillDueAt();
       if (filled.filled) log(`约定到期时间回填：${filled.filled} 条`);
       maybeSweepAppointments(true);
+      try {
+        const c = cfg();
+        expireShort(c.shortTtlDays);
+        expireProfileShort(profileDirResolved(c), { ttlDays: c.shortTtlDays });
+        const r = demoteStale(profileDirResolved(c), {
+          longDays: Number(c.demoteLongDays) || 0,
+          stickyDays: Number(c.demoteStickyDays) || 0,
+          traitDays: Number(c.demoteTraitDays) || 0,
+          shortTtlDays: Number(c.shortTtlDays) || 21,
+          longCap: longCapOf(c)
+        });
+        if (r.long || r.trait || r.cap) log(`启动自动回落：长期 ${r.long}、画像 ${r.trait}、上限挤下 ${r.cap}`);
+      } catch (error) { warn(`启动过期清理失败：${error?.message ?? error}`); }
       if (cfg().uiPanel !== false) refreshSnapshot();
       maybeAutoExtract().catch(() => { /* ignore */ });
     } catch (error) { warn(`启动检查失败：${error?.message ?? error}`); }

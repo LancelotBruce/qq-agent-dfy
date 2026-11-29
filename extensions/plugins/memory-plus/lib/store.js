@@ -19,8 +19,8 @@ import { DATA_DIR } from '../../../src/config.js';
 
 // ── 存储布局（v2.6.0 起：按群分文件夹）─────────────────────────────────
 //   <storeDir>/_全局.json                      ← 归档清扫记录 + 累计计数
-//   <storeDir>/group_2000000000/_会话.json       ← 本会话的短期记忆 / 标签 / 长期元数据
-//   <storeDir>/group_2000000000/长期记忆.json    ← 核心长期印象的**只读快照**
+//   <storeDir>/group_2000000003/_会话.json       ← 本会话的短期记忆 / 标签 / 长期元数据
+//   <storeDir>/group_2000000003/长期记忆.json    ← 核心长期印象的**只读快照**
 //
 // storeDir 默认 <DATA_DIR>/记忆（跟着宿主数据目录走，换机不用改），可用插件设置项 storeDir 改。
 // 为什么长期记忆只做快照：长期记忆的正文归核心 MemoryStore 独占
@@ -29,6 +29,8 @@ import { DATA_DIR } from '../../../src/config.js';
 const DEFAULT_STORE_DIR = path.join(DATA_DIR, '记忆');
 const CHAT_FILE = '_会话.json';
 const LONG_SNAPSHOT = '长期记忆.json';
+// 过期短期记忆不再直接丢弃：逐条追加到这个文件，留原文与来源会话。
+const EXPIRED_ARCHIVE = '_过期记忆留存.jsonl';
 // 老版本的单文件存储（v2.5.0 及以前），首次启动时自动拆分成上面的结构
 const LEGACY_DIR = path.join(DATA_DIR, 'memory-plus');
 const LEGACY_STATE = path.join(LEGACY_DIR, 'state.json');
@@ -530,6 +532,34 @@ function newId(prefix) {
   return `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 }
 
+/** 本地时区的日期键：用来数“不同天命中”，不用 UTC 避免跨时区偏一天。 */
+export function dayKeyOf(ts = Date.now()) {
+  const d = new Date(Number(ts) || Date.now());
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** 给一条短期/候选记录记一天；同一天重复命中只加 hits，不重复记日期。 */
+export function addHitDay(record, ts = Date.now()) {
+  if (!record || typeof record !== 'object') return [];
+  const key = dayKeyOf(ts);
+  const days = Array.isArray(record.hitDays) ? record.hitDays.map(String).filter(Boolean) : [];
+  if (!days.includes(key)) days.push(key);
+  record.hitDays = days.slice(-60);
+  return record.hitDays;
+}
+
+/** 不同天命中数；老条目没有 hitDays 时用 createdAt 兜底算 1 天。 */
+export function distinctHitDays(record) {
+  if (!record) return 0;
+  if (Array.isArray(record.hitDays) && record.hitDays.length) {
+    return new Set(record.hitDays.map(String).filter(Boolean)).size;
+  }
+  return Number(record.createdAt) ? 1 : 0;
+}
+
 // ── 约定类识别（长期印象里没有类型字段，只能按文本兜底识别）──────────────
 
 const APPOINTMENT_HINTS = [
@@ -644,7 +674,7 @@ export function parseDueAt(content, base = Date.now()) {
   if (hour === null && /中午/.test(text)) hour = 12;
   if (hour !== null) {
     // 12 小时制修正看整句：中文里"今晚十一点半"的时段词常被拆在别处，只看紧邻前缀会漏。
-    // 注意不能把单字"夜"当晚间标志 —— 群里有人就叫"某用户"，会把三点判成十五点。
+    // 注意不能把单字"夜"当晚间标志 —— 群里有人就叫"夜修"，会把三点判成十五点。
     if (/(下午|傍晚|晚上|夜里|今晚|明晚|夜晚|夜间|半夜)/.test(text) && hour < 12) hour += 12;
     else if (/(凌晨|早上|早晨|上午)/.test(text) && hour === 12) hour = 0;
     if (hour > 23) hour = null;
@@ -779,6 +809,7 @@ export function addShort(chatKey, userId, name, { content, kind = 'general', tag
     hit.hits = (Number(hit.hits) || 0) + 1;
     hit.lastHitAt = now;
     hit.updatedAt = now;
+    addHitDay(hit, now);
     // 类型一旦升级成"约定"就保持约定（约定比一般观察更硬）
     if (k === 'appointment') hit.kind = 'appointment';
     if (due.at) { hit.dueAt = due.at; hit.dueNote = due.note; }
@@ -803,6 +834,7 @@ export function addShort(chatKey, userId, name, { content, kind = 'general', tag
     updatedAt: now,
     hits: startHits,
     lastHitAt: now,
+    hitDays: [dayKeyOf(now)],
     source: src,
     note: note ? String(note).slice(0, 200) : ''
   };
@@ -985,32 +1017,62 @@ export function bumpLongMeta(chatKey, content, kind = '') {
 // ── 过期清理 ────────────────────────────────────────────────────────────
 
 /**
+ * 把过期短期记忆逐条追加到 <storeDir>/_过期记忆留存.jsonl。
+ * 先写档案再删内存，写失败时抛错、本轮不删除，避免记忆无声消失。
+ */
+function archiveExpiredShort(records) {
+  if (!records.length) return '';
+  const file = path.join(memRoot(), EXPIRED_ARCHIVE);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  return file;
+}
+
+/**
  * 删除超过 ttlDays 天、且没有被晋升的短期印象。
- * @returns {{ removed: number, chats: number }}
+ * 删除前把原文完整写入 _过期记忆留存.jsonl，供以后追溯/人工恢复。
+ * @returns {{ removed: number, chats: number, archive: string }}
  */
 export function expireShort(ttlDays, now = Date.now()) {
-  const ttl = Math.max(1, Number(ttlDays) || 14) * 86400000;
+  const ttlDaysValue = Math.max(1, Number(ttlDays) || 14);
+  const ttl = ttlDaysValue * 86400000;
   const state = load();
   let removed = 0;
   let chats = 0;
-  for (const chat of Object.values(state.chats || {})) {
+  const expired = [];
+  for (const [chatKey, chat] of Object.entries(state.chats || {})) {
     let touched = false;
-    for (const member of Object.values(chat.members || {})) {
-      const before = member.short.length;
-      member.short = member.short.filter((s) => {
+    for (const [uid, member] of Object.entries(chat.members || {})) {
+      const before = (member.short || []).length;
+      const keep = [];
+      for (const s of (member.short || [])) {
         const base = Number(s.createdAt) || 0;
-        return now - base < ttl;
-      });
+        if (now - base < ttl) {
+          keep.push(s);
+          continue;
+        }
+        expired.push({
+          ...s,
+          chatKey,
+          userId: String(uid),
+          name: String(member.name || ''),
+          expiredAt: now,
+          expiredReason: 'ttl',
+          ttlDays: ttlDaysValue
+        });
+      }
+      member.short = keep;
       if (member.short.length !== before) { removed += before - member.short.length; touched = true; }
     }
     if (touched) chats += 1;
   }
+  const archive = removed ? archiveExpiredShort(expired) : '';
   if (removed) {
     state.stats = state.stats || {};
     state.stats.expired = (Number(state.stats.expired) || 0) + removed;
     save();
   }
-  return { removed, chats };
+  return { removed, chats, archive };
 }
 
 // ── 待主人裁决的问题 ────────────────────────────────────────────────────

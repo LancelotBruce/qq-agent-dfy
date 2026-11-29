@@ -196,6 +196,10 @@ export function pruneRangeLocal(chatKey, { from = 0, to = Number.MAX_SAFE_INTEGE
   const removed = before - keep.length;
   if (!removed) return { ok: true, removed: 0, total: before };
   const backupPath = backup ? backupArchive(chatKey, { stamp: `prune-${Date.now()}` }) : '';
+  // 备份失败就不删。宁可下一轮再清一次，也不能出现"备份没成、原始记录也没了"。
+  if (backup && !backupPath) {
+    return { ok: false, removed: 0, total: before, error: '备份失败，这次清理已放弃（原始记录未动）' };
+  }
   state.messages = keep;
   writeArchive(chatKey, state);
   return { ok: true, removed, total: keep.length, backupPath };
