@@ -13,6 +13,8 @@ import { APP_ROOT, resolveDataDir } from '../../src/kernel/env.js';
 const SKILL = 'persona-detail';
 const ROUTES = [
   ['GET', '/api/persona-detail/ui'],
+  ['GET', '/api/persona-detail/bridge.js'],
+  ['GET', '/api/persona-detail/panel.js'],
   ['GET', '/api/persona-detail/entries'],
   ['POST', '/api/persona-detail/entries'],
   ['POST', '/api/persona-detail/delete'],

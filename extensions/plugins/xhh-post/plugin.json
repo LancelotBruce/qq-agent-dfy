@@ -35,11 +35,6 @@
       "label": "发送者白名单（QQ 号）",
       "description": "只有这些 QQ 号贴的小黑盒链接才会被转发，多个用逗号分隔；留空 = 谁贴都转。白名单外直接跳过，不抓取也不回复。"
     },
-    "shortTextChars": {
-      "type": "number",
-      "label": "短文门槛（字，已废弃）",
-      "description": "1.0.8 起不再直发原文，此项保留只为兼容旧配置，改了没有任何效果。"
-    },
     "maxTextChars": {
       "type": "number",
       "label": "长文压缩门槛（字）",

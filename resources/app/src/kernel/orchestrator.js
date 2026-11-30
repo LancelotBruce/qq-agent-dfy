@@ -7,7 +7,7 @@
 // - 会话重试硬前提 sent.length===0（R-08：群里不会出现两遍同样的话）
 // - 并发满 → 排队，名额释放立即调度；跟踪式 3s 检查兜底，stop 时全部回收
 import { resolveContextTier, triggerLabels, isAtMe } from './wake.js';
-import { buildSystemPrompt, buildUserPrompt, buildPastState, resolvePromptAnchor, resolveHistoryLimit, formatEntry, ownerIdsOf } from './prompt.js';
+import { buildSystemPrompt, buildUserPrompt, buildPastState, resolvePromptAnchor, resolveHistoryLimit, formatEntry, ownerIdsOf, selfSpeakerLabel } from './prompt.js';
 import { runAgent } from './agent-runner.js';
 import { isRetryableError } from './llm.js';
 import { mdToPlain, splitText, prepareTextBatch } from './send-text.js';
@@ -72,6 +72,7 @@ export function createOrchestrator({
   const wakeTimers = new Set();   // 全部排程定时器（重排/等待，stop 时全清）
   const active = new Map();       // chatKey -> { topic, until }
   const activeTimers = new Map(); // chatKey -> expiry timer (one timer per topic)
+  const wakeHold = new Map();     // chatKey -> { until, timer }：被叫醒后的跟聊窗口
   const banCache = new Map();     // chatKey -> { muted, checkedAt }
   const aborters = new Map();     // sessionId -> AbortController
   const mentionedDuringRun = new Set(); // sessionId：忙时已收到 @我，此后的消息留给下一批
@@ -167,6 +168,52 @@ export function createOrchestrator({
     }
     return state;
   };
+
+  // ---------- 唤醒保活窗口（wakeHold）----------
+  // 被 @/拍一拍叫醒后，N 分钟内该群的普通消息不再掷骰子，直接进批；
+  // 只在群聊、且只对 1~3 档生效（4 档本来每条都回，否则纯烧 token）。
+  function wakeHoldMs() {
+    const c = cfg();
+    if (c.wakeHold?.enabled !== true) return 0;
+    const minutes = Number(c.wakeHold.minutes);
+    return Math.max(1, Math.min(600, Number.isFinite(minutes) && minutes > 0 ? minutes : 10)) * 60_000;
+  }
+  function clearWakeHold(chatKey) {
+    const held = wakeHold.get(chatKey);
+    if (!held) return;
+    if (held.timer) { clearTimeout(held.timer); wakeTimers.delete(held.timer); }
+    wakeHold.delete(chatKey);
+  }
+  function extendWakeHold(chatKey) {
+    const ms = wakeHoldMs();
+    if (!ms) { clearWakeHold(chatKey); return; }
+    const old = wakeHold.get(chatKey);
+    if (old?.timer) { clearTimeout(old.timer); wakeTimers.delete(old.timer); }
+    const until = now() + ms;
+    const timer = setTimeout(() => {
+      if (wakeHold.get(chatKey)?.until === until) { wakeHold.delete(chatKey); wakeTimers.delete(timer); }
+    }, ms);
+    timer?.unref?.();
+    wakeTimers.add(timer);
+    wakeHold.set(chatKey, { until, timer });
+  }
+  function wakeHoldActive(chatKey) {
+    const held = wakeHold.get(chatKey);
+    if (!held) return false;
+    if (held.until <= now() || cfg().wakeHold?.enabled !== true || isChatQuiet(cfg().commandMute,chatKey,now())) {
+      clearWakeHold(chatKey);
+      return false;
+    }
+    return true;
+  }
+  // 是否属于"叫醒"（@我 / 拍我 / 命中关键词）：这些消息把窗口重新拉满，其余消息只消费窗口。
+  // 3 档随机命中不算叫醒——那是它自己撞上来的，不该换来十分钟跟聊。
+  function isSummon(entry, reason = '') {
+    if (entry?.atMe === true) return true;
+    if (entry?.isPoke && /拍了拍\s*我/.test(String(entry?.text ?? ''))) return true;
+    const r = String(reason ?? '');
+    return r.includes('@我') || r.includes('拍我') || r.includes('关键词');
+  }
 
   function retryDelay(ms, signal) {
     if (signal.aborted) return Promise.resolve(false);
@@ -300,6 +347,8 @@ export function createOrchestrator({
       // Keep the current batch frozen. All later private messages belong to the
       // next batch, including ordinary follow-ups which contain no mention.
       if (isPrivate) return;
+      // 保活窗口内：普通消息也算"要继续跟"，留给下一批，不要当已读丢掉。
+      if (wakeHoldActive(chatKey)) { mentionedDuringRun.add(runningSession.id); return; }
       // 本轮触发批已经固定；首次 @我（含别人拍机器人）及其后续消息，等本轮结束后统一处理。
       // 拍一拍准入已核实操作者与目标，机器人主动拍人和群友互拍不会走到这里。
       if (entry.atMe === true) mentionedDuringRun.add(runningSession.id);
@@ -314,6 +363,7 @@ export function createOrchestrator({
       return;
     }
     if (activeFor(chatKey)) { // 活跃期必响应
+      if (!isPrivate && isSummon(entry, entry.atMe === true ? '@我' : '')) extendWakeHold(chatKey);
       scheduleWake(chatKey, null, { verified: false, proactive: false });
       return;
     }
@@ -331,14 +381,20 @@ export function createOrchestrator({
       return;
     }
     const verdict = resolveWake({ entry, cfg: c, isPrivate, roll: null });
-    if (!verdict.shouldRespond) {
+    // 保活窗口：刚被叫醒过，1~3 档群不再掷骰子，普通消息直接进批（4 档本来全响应，跳过以免白算）
+    const held = !isPrivate && Number(c.contextTier) < 4 && wakeHoldActive(chatKey);
+    const effective = held && !verdict.shouldRespond
+      ? { shouldRespond: true, tier: Number(c.contextTier) || 4, reason: '唤醒保活' }
+      : verdict;
+    if (!effective.shouldRespond) {
       // 不触发 → 当场标已读（未读一闪即已读）
       store.markEntryRead(chatKey, entry.id);
       bus?.emit('chat.update', chatKey);
       return;
     }
-    entry._tier = verdict.tier;
-    entry._reason = verdict.reason;
+    if (!isPrivate && isSummon(entry, effective.reason)) extendWakeHold(chatKey);
+    entry._tier = effective.tier;
+    entry._reason = effective.reason;
     // 硬口令快速唤醒（2026-11-21）：@ 我并且说的是余额/用量，不等 wakeDelayMs 攒消息，
     // 立刻开跑——避免"查余额还要等下一个人的话"。
     const fastAt = entry?.atMe === true || (entry?.atMe == null && isAtMe(String(entry?.text ?? ''), { ...c.persona, selfId: transport?.selfId }));
@@ -839,17 +895,19 @@ export function createOrchestrator({
     const conversationMessages=all.filter(m=>projected.has(m.id)).map(m=>projected.get(m.id));
     const useContextPrefix=cacheStableTranscript && anchorCfg.enabled!==false;
     if(!useContextPrefix)contextPrefixes.delete(chatKey);
+    // 自己的发言带名字+号，避免群聊里多人自称"我"时把自己的话算到对方头上
+    const selfLabel = selfSpeakerLabel({ botName: chatPersona?.botName ?? c.persona?.botName, selfId: transport?.selfId });
     const userPrompt = await userPromptFor({
       lifecycle, chatPersona, triggerEntries: batch, pastState: pastForPrompt, memText, newMemberText, stickerListText, isPrivate,
       activeTopic: activeFor(chatKey)?.topic ?? null,
       anchorState, memberNotes: c.memberNotes ?? {}, speakerFormat: speakerFormatFn, now: new Date(now()), proactive,proactiveContext:activity?.context,
-      cacheStableTranscript,memoryRecords,
+      cacheStableTranscript,memoryRecords, selfLabel,
       conversationMessages,
       contextPrefix:useContextPrefix?contextPrefixes.forChat(chatKey,{memText,memoryRecords,stickerListText,windowStart:conversationMessages[0]?.id??null}):null,
     });
     const skillSections = await loader?.promptSections?.(callbackContext) ?? [];
     if (signal?.aborted) throw signal.reason ?? new Error('已中止');
-    const systemPrompt = await systemPromptFor({ lifecycle, cfg: { ...c, persona: chatPersona }, chatKey, isPrivate, skillSections, extraSections: ownerRules, ownerIds: ownerIdsOf(c) });
+    const systemPrompt = await systemPromptFor({ lifecycle, cfg: { ...c, persona: chatPersona }, chatKey, isPrivate, skillSections, extraSections: ownerRules, ownerIds: ownerIdsOf(c), selfLabel });
     session.promptChars = systemPrompt.length + userPrompt.length;
 
     // 工具集（唯一口径；excludedTools 可解释）
@@ -1304,7 +1362,7 @@ export function createOrchestrator({
     if (wasPaused) publishProactive();
     if (wasPaused && !skipBacklog) drainBacklogAfterResume();
   }
-  function stop() { offCapacityEnd?.();cancelDiscovery(); suspendedLoops = null; contextWatch?.(); contextWatch = null; contextPrefixes.clear(); abortAll(); stopProactiveLoop(); stopReminderLoop(); for(const timer of activeTimers.values()){clearTimeout(timer);wakeTimers.delete(timer);} activeTimers.clear(); active.clear(); }
+  function stop() { offCapacityEnd?.();cancelDiscovery(); suspendedLoops = null; contextWatch?.(); contextWatch = null; contextPrefixes.clear(); abortAll(); stopProactiveLoop(); stopReminderLoop(); for(const timer of activeTimers.values()){clearTimeout(timer);wakeTimers.delete(timer);} activeTimers.clear(); active.clear(); for(const key of [...wakeHold.keys()]) clearWakeHold(key); }
 
   function status() {
     for (const chatKey of active.keys()) activeFor(chatKey);

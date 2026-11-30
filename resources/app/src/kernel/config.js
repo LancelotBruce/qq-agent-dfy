@@ -81,6 +81,9 @@ export function buildDefaultConfig({ portOffset = 0, personaText = '' } = {}) {
       idleThresholdMs: 1800000,
     },
     chatActive: { enabled: false, ttlMinutes: 30 },
+    // 唤醒保活：被 @/拍一拍叫醒后，minutes 分钟内该群普通消息不再掷骰子直接进批。
+    // 只对 1~3 档的群生效；4 档每条都回，不用白烧 token。
+    wakeHold: { enabled: false, minutes: 10 },
     sticker: {
       enabled: true, promptMaxStickers: 10, collectEnabled: true, maxCollectPerHour: 10, encourage: 1,
     },

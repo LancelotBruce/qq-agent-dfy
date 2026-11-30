@@ -8,5 +8,31 @@
       "module": "routes.js",
       "export": "register"
     }
-  ]
+  ],
+  "ui": {
+    "panels": [
+      {
+        "id": "persona-detail",
+        "title": "档案",
+        "description": "人设细节档案：外形、家人、习惯、经历、外号等细节条目管理",
+        "entry": "index.html",
+        "assetRoot": "ui",
+        "permissions": [],
+        "api": [
+          { "method": "GET", "path": "/api/persona-detail/entries" },
+          { "method": "POST", "path": "/api/persona-detail/entries" },
+          { "method": "POST", "path": "/api/persona-detail/delete" },
+          { "method": "POST", "path": "/api/persona-detail/import" },
+          { "method": "GET", "path": "/api/persona-detail/staging" },
+          { "method": "POST", "path": "/api/persona-detail/staging" },
+          { "method": "GET", "path": "/api/persona-detail/export" },
+          { "method": "GET", "path": "/api/persona-detail/backups" },
+          { "method": "POST", "path": "/api/persona-detail/backups" },
+          { "method": "POST", "path": "/api/persona-detail/restore" },
+          { "method": "GET", "path": "/api/persona-detail/queries" },
+          { "method": "GET", "path": "/api/persona-detail/simulate" }
+        ]
+      }
+    ]
+  }
 }

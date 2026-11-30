@@ -29,7 +29,7 @@ let log = () => {};
 let warn = () => {};
 
 // 数据根探测：0.4 的装在 <根>\resources\app\skills\<名>（向上 4 级才到安装根，数据在 <根>\data）；
-// 0.5 挪到 <根>\extensions\skills\<名>（只 3 级，硬写 4 级会落到上一层的 <上一级>），数据也改名 data-v05。
+// 0.5 挪到 <根>\extensions\skills\<名>（只 3 级，硬写 4 级会落到上一层的 <工具目录>），数据也改名 data-v05。
 // 所以别数层数，直接从插件目录往上找带 data\config.json 或 data-v05\config.json 的那一级。
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 

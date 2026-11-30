@@ -624,6 +624,7 @@ function renderDetail() {
         </select>
         <button class="btn" id="chat-consolidate" type="button">整理这个会话</button>
         <button class="btn ghost" id="chat-keypoints" type="button">这次能捞到什么</button>
+        <button class="btn ghost" id="chat-backfill" type="button">回填整段历史</button>
         <button class="btn ghost" id="chat-status" type="button">看任务状态</button>
         <button class="btn ghost" id="chat-backups" type="button">看存档备份</button>
       </div>
@@ -659,6 +660,23 @@ function renderDetail() {
       el('note').textContent = items.length
         ? `存档 ${out.archived} 条 / 近 ${out.days} 天 ${out.inRange} 条 / 筛出 ${out.count} 条候选：` + items.slice(0, 8).map((i) => `[${i.aspect}] ${i.name}：${i.text}`).join(' ／ ')
         : `近 ${out.days} 天没有筛到候选句（存档 ${out.archived} 条，${out.inRange} 条在范围内）—— 这段确实没有生活事实类的话`;
+    } catch (error) {
+      toast(String(error?.message ?? error), true);
+    }
+  });
+  el('chat-backfill').addEventListener('click', async () => {
+    // 自动提取每次只看最近 120 条，老会话的历史永远进不了模型；这里把整段存档过一遍
+    if (!confirm(`把 ${chat.chatKey} 的整段存档都扫一遍（不只最近几天），会花 1~3 次小的模型调用。继续？`)) return;
+    try {
+      const out = await act('backfill', { chatKey: chat.chatKey, batch: 45, maxBatches: 3 }, { timeout: 240000 });
+      const head = out.scanned
+        ? `整段存档筛出 ${out.scanned} 句候选（可用 ${out.usable} 句），跑了 ${out.calls} 次调用`
+        : '存档里没有可用候选';
+      el('note').textContent = out.added
+        ? `${head}，新增 ${out.added} 条：` + (out.items || []).join(' ／ ')
+        : `${head}，模型判定这段没有新的可记事实（已经记过的不重复算）`;
+      await load();
+      renderDetail();
     } catch (error) {
       toast(String(error?.message ?? error), true);
     }

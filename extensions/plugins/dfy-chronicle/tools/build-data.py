@@ -15,9 +15,19 @@ IMG = Path(r"<工作目录>\记录\档案\调试编年史-长图.png")
 DATA = PLUGIN / "assets" / "chronicle.json"
 ASSET = PLUGIN / "assets" / "chronicle.png"
 
+# 发布版脱敏：源档保留真实群号/账号，插件资产只放示例值
+SANITIZE = {
+    "2000000000": "2000000003",
+    "1000000001": "1000000002",
+    "示例用户": "示例用户",
+}
+
 
 def clean(s):
-    return re.sub(r"\s+", " ", s or "").strip()
+    s = re.sub(r"\s+", " ", s or "").strip()
+    for k, v in SANITIZE.items():
+        s = s.replace(k, v)
+    return s
 
 
 def txt(el):
@@ -97,7 +107,7 @@ def main():
             "plans": r"<工作目录>\记录\02-方案与解析.md",
             "incidents": r"<工作目录>\记录\03-事故与修复.md",
             "monthly": r"<工作目录>\记录\台账与编年史\QQA-迭代历史-2026年11月.md",
-            "latest": r"<工作目录>\记录\2026-11-26-OneBot未连接排障.md"
+            "latest": r"<工作目录>\记录\排障\2026-11-26-OneBot未连接排障.md"
         },
         "builtAt": datetime.datetime.now().isoformat(timespec="seconds")
     }

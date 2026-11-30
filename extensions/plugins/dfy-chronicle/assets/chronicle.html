@@ -296,7 +296,7 @@
       <div class="stat"><div class="n">8<small>版</small></div><div class="l">0.4 → dfy.6 → 0.5.1</div></div>
       <div class="stat"><div class="n">10<small>起</small></div><div class="l">有档案的事故</div></div>
       <div class="stat"><div class="n">17<small>个</small></div><div class="l">插件与技能</div></div>
-      <div class="stat"><div class="n">32<small>条</small></div><div class="l">编年史入档条目</div></div>
+      <div class="stat"><div class="n">34<small>条</small></div><div class="l">编年史入档条目</div></div>
       <div class="stat"><div class="n">4<small>类</small></div><div class="l">文档/日志/备份/报表</div></div>
     </div>
   </header>
@@ -344,15 +344,17 @@
         <div class="node"></div>
         <div class="card">
           <h3>把每轮固定成本压下来</h3>
-          <p class="lede">起点账本：<b>cost = 调用次数 × 每次固定 ≈ 14,500 tokens</b>（system 3,712 + tools 10,800），缓存命中不足 50%。三天里只做一件事：把“每轮都变”的段从 system 里挪走。</p>
+          <p class="lede">起点账本：<b>cost = 调用次数 × 每次固定 ≈ 14,500 tokens</b>（system 3,712 + tools 10,800），缓存命中不足 50%。三天里先做一件事：把“每轮都变”的段从 system 里挪走；后面还补了两刀——<b>低频工具收纳</b>、<b>部分提示词移到最后</b>。</p>
           <ul>
             <li>表情候选段挪出 system，修 <code>priority</code>（sticker-steal 98→1），命中率出现 18.9%，但候选段仍是断点</li>
             <li>B 方案：<code>cache-stability</code> 把动态段切到 user —— 已搬段 48 会话加权 <b>69.8%</b>，未搬 7 会话仅 19.7%</li>
             <li>合批窗口 <code>wakeDelayMs</code> 2000 → 8000 → <b>20000</b>，更省，体感更像人打字</li>
             <li>11-07 复盘：全天 197 次调用、命中 <b>75.3%</b>（晚高峰 81.1%）；结论是“动态段的种类与频次”才是真变量，不是切割次数</li>
+            <li><b>11-07 提示词瘦身总账</b>：最终合计每轮少 <b>2,267 字符</b>——提示词段 <b>−823</b>（persona-self-edit 1,999→1,218 等）+ 工具描述 <b>−1,444</b>（63 个合计 8,513→7,069）；工具数不变，只删重复句与语气修饰，保留触发时机、必填参数、防错口径</li>
+            <li><b>补记 · 后两刀</b>：真正的“提示词瘦身”不只靠挪动态段——① <b>低频工具收纳</b>：<code>src\tool-search.js</code> 常驻 10 + 延迟 30，tools <b>57→11</b>，promptTokens <b>17,697→10,191（−42.4%）</b>（P5 dfy.6）；② <b>部分提示词移到最后</b>：<code>ai-flavor 1.0.1</code> 把风格指令从 system 尾部改挂 user 末尾，system 逐字节固定吃满前缀缓存（P9）</li>
           </ul>
           <div class="metrics"><span class="metric">缓存命中 <b>48% → 75.3%</b></span><span class="metric">探针 1,353 行 / 177 次 CUT</span><span class="metric">wakeDelay <b>20s</b></span></div>
-          <div class="src"><code>01-主线-0.4到0.5.1.md</code> §1 · <code>报表\缓存命中率对照报表-20261105至08.html</code></div>
+          <div class="src"><code>01-主线-0.4到0.5.1.md</code> §1 · <code>报表\缓存命中率对照报表-20261105至08.html</code> · <code>插件与技能验收台账_2026-11-07.html</code>「提示词瘦身总账」</div>
         </div>
       </article>
 
@@ -382,7 +384,7 @@
           <ul>
             <li><b>提示注入加固</b>：<code>sanitizeUserText</code> 三道处理（全角【】降半角、压平 U+2028/2029 与零宽/双向字符、群名片与引用同样净化），8 条用例 <b>8/8</b></li>
             <li><b>时间视图</b>：消息只带 <code>MM-DD HH:MM</code>，弱模型算不出新旧 → 新增 <code>describeAge</code>（Nm前 / Nh前 / Nd前），单测 <b>13/13</b></li>
-            <li><b>黑话入库</b>：群 2000000003 的 12,392 条语料离线挖掘，12 条进 <code>store.json</code>「群内黑话」分类；常驻段 13 条压到 <b>1 条（1,042 B）</b></li>
+            <li><b>黑话入库</b>：群 2000000000 的 12,392 条语料离线挖掘，12 条进 <code>store.json</code>「群内黑话」分类；常驻段 13 条压到 <b>1 条（1,042 B）</b></li>
             <li><b>版本号</b>定为 <code>0.4.1-dfy.1</code>，读 <code>compareSemver</code> 确认 <code>-dfy</code> 不会触发内建更新检查；脱敏包按 <code>.zcodeignore</code> 手写 8 目录 + 6 文件，复扫又抓出 19 个 <code>*.bak-*</code></li>
           </ul>
           <div class="metrics"><span class="metric">注入用例 <b>8/8</b></span><span class="metric">时间用例 <b>13/13</b></span><span class="metric">常驻黑话 13 → <b>1 条</b></span></div>
@@ -401,10 +403,10 @@
             <li><b>dfy.3</b> 健康探针三条线，诊断两级 → 四级，UI 加 <code>dot-degraded</code> 第四态 + ⚠️ 横幅；真机 14 次采样心跳精确 30s</li>
             <li><b>dfy.4</b> 控制台卡顿：QQ 进程查询缓存 3s→60s、用量统计双层缓存 —— <code>/api/status</code> 从 6.6s 降到 <b>0.035s</b>（110 次 0 慢）</li>
             <li><b>dfy.5</b> 识图失败不再静默：失败分支补“我没看清图，别猜”，治 11-09 的 234 次失败 / 112 次“降级后照聊”</li>
-            <li><b>dfy.6</b> 按需工具加载：新增 <code>src\tool-search.js</code>，常驻 10 + 延迟 30；tools <b>57→11</b>，promptTokens <b>17,697→10,191（−42.4%）</b></li>
+            <li><b>dfy.6</b> 低频工具收纳（按需工具加载）：新增 <code>src\tool-search.js</code>，常驻 10 + 延迟 30；tools <b>57→11</b>，promptTokens <b>17,697→10,191（−42.4%）</b>。这是“提示词瘦身”的主力一刀：不常驻的工具收进检索，常驻段只留 10 个</li>
           </ul>
           <div class="metrics"><span class="metric">status <b>6.6s → 0.035s</b></span><span class="metric">tokens <b>−42.4%</b></span><span class="metric">单次 <b>$0.0092 → $0.0038</b></span></div>
-          <div class="src"><code>01-主线</code> §4 · 各版 <code>src\*.bak-*</code> 回滚点</div>
+          <div class="src"><code>01-主线</code> §4 · <code>02-方案与解析.md</code> §1 · 各版 <code>src\*.bak-*</code> 回滚点</div>
         </div>
       </article>
 
@@ -467,7 +469,7 @@
           <p class="lede">迁移期丢掉的能力，在这三天逐条补回。每条都在真机上验过，不是“代码写完就算”。</p>
           <ul>
             <li><b>xhh-post 1.0.1 → 1.0.11</b>：<code>/bbs/app/link/tree/v2</code> 抓正文、<code>/bbs/app/link/tree</code> 抓评论，每请求 hkey 签名；短文直发原文+图，长文压缩总结+评论话题；纯图/视频帖、最多 4 张看图整理、评论按方向分类</li>
-            <li><b>bili-video 1.0.4</b>：发送者白名单 <code>allowSenders</code>，白名单外直接跳过；<b>impression-audit 1.0.2 退役</b>，记忆审计并入 memory-plus；<b>ai-flavor 1.0.1</b> 把风格指令从 system 尾部改挂 user 末尾，system 逐字节固定吃满前缀缓存</li>
+            <li><b>bili-video 1.0.4</b>：发送者白名单 <code>allowSenders</code>，白名单外直接跳过；<b>impression-audit 1.0.2 退役</b>，记忆审计并入 memory-plus；<b>ai-flavor 1.0.1</b> 部分提示词移到最后：把风格指令从 system 尾部改挂 user 末尾，system 逐字节固定吃满前缀缓存</li>
             <li><b>affinity 1.6.0</b>：主人口令打赏记账，金额档位自动加好感度，档位/分值/单日封顶可调；<b>topic-ledger 1.0.0</b> 首版：白名单事件链记账、静默收尾归档</li>
             <li>11-22 把 0.5.1 本体打成“无个人数据”完整包：195 MB / 1,153 项，SHA256 <code>5A044211…7103</code>，排除 <code>data-v05</code>、协议端 config、日志、<code>_patch-kit</code> 与全部 <code>*.bak</code></li>
           </ul>
@@ -544,7 +546,7 @@
             <li><b>开启做什么</b>：写 <code>HKCU\Software\Microsoft\Windows\CurrentVersion\Run\QQAgentQQAutoStart</code>，指向 <code>tools\start-qq.vbs</code>；脚本按设定延迟（5–300 秒，默认 45）用 <code>wscript</code> 拉起 <code>D:\PTencent\QQNT\QQ.exe</code>，窗口正常显示。</li>
             <li><b>关闭做什么</b>：删启动值和 VBS；状态同时检查“启动项在 + 脚本在”，脚本丢了会提示重新保存，避免留一个指向空文件的死启动项。</li>
             <li><b>边界</b>：不碰 <code>DaFeiYuWatchdog.lnk</code>/<code>start-watchdog.vbs</code>，不碰 SnowLuma 的 <code>autoStart</code>，不代填密码、不自动登录；QQ 本身没设自动登录时，开机后仍要扫码。</li>
-            <li><b>实测</b>：默认 <code>enabled=false</code>；开→关一次，Run 值和 VBS 都清干净；重启加载后接口 GET/POST 正常，设置页返回 200 且卡片已注入；OneBot 恢复 <code>ready</code>，<code>self=1000000002</code>。</li>
+            <li><b>实测</b>：默认 <code>enabled=false</code>；开→关一次，Run 值和 VBS 都清干净；重启加载后接口 GET/POST 正常，设置页返回 200 且卡片已注入；OneBot 恢复 <code>ready</code>，<code>self=1000000001</code>。</li>
           </ul>
           <div class="metrics"><span class="metric">默认 <b>关</b></span><span class="metric">延迟 <b>45s</b>（5–300）</span><span class="metric">只写 <b>HKCU Run</b></span></div>
           <div class="src"><code>resources\app\overrides\qq-autostart</code> · <code>GET/POST /api/qq-autostart</code> · 2026-11-27 22:20 实测</div>

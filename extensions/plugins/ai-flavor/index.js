@@ -67,7 +67,7 @@ function pickFew(list, count, used) {
 function buildDirective(cfg, rows, bannedOnly) {
   const perTag = Math.max(1, Math.min(4, Number(cfg?.samplePerTag) || 2));
   const used = new Set();
-  const lines = ['【说人话·硬约束】闲聊用短句，单句 1-15 字，一行一句；讨论、给观点、佐证或反驳时不受字数限制，可分多条讲清楚；不写括号注释，不堆句号，不用书面总结词。'];
+  const lines = ['【说人话·参考】字数照角色卡：闲聊一行一两句、1-15 字，讨论不受限；不写括号注释。下面是同类意思的现成说法，照着挑，别复述原句。'];
   const banned = [];
   const sampleLines = [];
 
@@ -157,7 +157,7 @@ function injectStyle(payload = {}) {
       const target = messages[userIndex];
       if (target.content && typeof target.content !== 'string') return; // 多模态内容，不动
       const content = typeof target.content === 'string' ? target.content : '';
-      if (content.includes('【说人话·硬约束】')) return; // 已经注过了，别叠加
+      if (content.includes('【说人话·参考】')) return; // 已经注过了，别叠加
       messages[userIndex] = { ...target, content: `${content.trimEnd()}\n\n${directive}` };
     } else {
       // 没有 user 消息（极少数路径）：退回 system 兜底，保证指令一定进得去
@@ -165,7 +165,7 @@ function injectStyle(payload = {}) {
       if (sysIndex >= 0) {
         const target = messages[sysIndex];
         const content = typeof target.content === 'string' ? target.content : '';
-        if (content.includes('【说人话·硬约束】')) return;
+        if (content.includes('【说人话·参考】')) return;
         messages[sysIndex] = { ...target, content: `${content}\n\n${directive}` };
       } else {
         messages.unshift({ role: 'system', content: directive });

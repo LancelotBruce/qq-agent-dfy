@@ -1383,17 +1383,22 @@ const KEY_PLAYFUL = /(传送门|屑|昏君|乐子|地狱笑话|抽象|离谱|笑
 const KEY_SECONDHAND = /(看小说|小说里|电视剧|动漫|番剧|漫画|刷到|听说|看视频)/;
 
 /** 从最近记录里挑"可能有信息量"的句子，带前后各一句上下文。纯规则，不花 token。 */
-function keyPointScan(chatKey, { days = 3, max = 40 } = {}) {
+function keyPointScan(chatKey, { days = 3, max = 40, scan = 1500 } = {}) {
   let rows = [];
   try {
-    rows = readRecentFromDisk(chatKey, 1500) || [];
+    rows = readRecentFromDisk(chatKey, Math.max(200, Number(scan) || 1500)) || [];
   } catch {
     return [];
   }
-    if (!rows.length) return [];
-  const dayN = Math.max(1, Number(days) || 3);
-  const since = Date.now() - dayN * 86400000;
-  rows = rows.filter((m) => m && Number(m.ts) >= since && !m.self && !m.isPoke && !m.recalled);
+  if (!rows.length) return [];
+  const dayN = Number(days);
+  // days <= 0 表示不限时间，只按条数（历史回填用，要看整段存档而不是最近三天）
+  if (dayN > 0) {
+    const since = Date.now() - dayN * 86400000;
+    rows = rows.filter((m) => m && Number(m.ts) >= since && !m.self && !m.isPoke && !m.recalled);
+  } else {
+    rows = rows.filter((m) => m && Number(m.ts) > 0 && !m.self && !m.isPoke && !m.recalled);
+  }
   const repeat = new Map();
   for (const m of rows) {
     const t = String(m.text || '').replace(/\s+/g, ' ').trim();
@@ -1486,16 +1491,16 @@ function keyPointMessages(points, known, focus = [], label = '') {
   const system = '你是聊天机器人的记忆整理模块。下面是从聊天记录里先用规则筛出来的"可能有信息量"的句子（每句带前后各一条上下文）。'
     + '群里绝大多数是玩梗、复读、互相起哄，这些句子是被挑出来的候选。任务：判断哪几条是真的关键事实，绝不联想补全。\n'
     + '判定规则：\n'
-    + '- 只收「本人自述」（第一人称说自己的事），或上下文能明确佐证的事；转述、玩笑、反讽、角色扮演、引用别人的话，一律不收。\n'
-    + '- 候选句里混着两类假信号：一是互怼（「你妈也没钱」「他说他下周…」），二是角色扮演腔（「孤」「朕」「本宫」「母后」）。只要不是在讲自己的真实处境，都不收。\n'
-    + '- 关键事实包括：身体与就医、家里的人和事、工作与钱、日程与变动（搬家/出差/考试/放假）、答应别人的具体事。这些是重点，别当成"一时的话题"丢掉。\n'
+    + '- 收两种：①「本人自述」（第一人称说自己的事）；② 别人明确说出、能指名到人、上下文能佐证的事实（谁几岁、在哪上班/上学、家里养了什么、答应过什么）。两种都必须落得到具体人身上。\n'
+    + '- 不收：互怼（「你妈也没钱」「他说他下周…」这种对呛）、反讽、角色扮演腔（「孤」「朕」「本宫」「母后」）、纯情绪与玩梗。判断标准是「这句是不是在陈述一件可核实的事」，不是在斗嘴。\n'
+    + '- 关键事实包括：身体与就医、家里的人和事、工作与钱、日程与变动（搬家/出差/考试/放假）、答应别人的具体事、养宠物/居住地/职业这类身份信息。这些是重点，别当成"一时的话题"丢掉。\n'
     + '- 不要写评价和推测，只写能核实的事实；不写具体金额、卡号、住址门牌、联系方式，密码、Token、密钥、证件号等凭证一律不输出。\n'
     + '- 每条 content 必须是「主语＋谓语」完整句，主语用昵称或 QQ 号，禁止用"他/她/对方/该用户"。同一件事只一条。\n'
     + '- 已经记过的不再重复输出（下面给了已记过的内容）。\n'
     + '- 约定类必须带具体时间（哪天/几号/几点/周几），没有时间的不要输出。\n'
     + '- 输出严格 JSON，不要解释、不要 markdown：\n'
     + '{"items":[{"userId":"123","name":"张三","content":"…","kind":"fact|appointment|preference|relation|general|correction","aspect":"health|money|family|work|plan|other","evidence":"原话不超过40字"}]}\n'
-    + '- 拿不准就不输出，宁缺勿错。';
+    + '- 事实清楚就输出，不要因为"只是闲聊里随口说的"就丢掉。';
   const user = `候选句（共 ${points.length} 条${label ? '，' + label : ''}）：\n${list}\n\n`
     + (known ? `**已经记过的（不要重复）**：\n${known}\n\n` : '')
     + (focus.length ? `**优先看这几个人**：${focus.map((f) => `${f.name || f.userId}(${f.userId})`).join('、')}\n` : '')
@@ -1535,15 +1540,15 @@ function actionabilityOf(it) {
 }
 
 /** 名额按类分配：事实类多留、性格类只留一条 —— 角落里的关键点不该被"性格"挤掉。 */
-function pickByQuota(raw, total = 10) {
+function pickByQuota(raw, total = 10, factCap = 8, otherCap = 2) {
   const factKinds = new Set(['fact', 'appointment', 'correction']);
   const facts = [];
   const others = [];
   for (const it of raw) {
     if (!it || !it.content) continue;
     if (factKinds.has(String(it.kind || 'general'))) {
-      if (facts.length < 8) facts.push(it);
-    } else if (others.length < 2) {
+      if (facts.length < Math.max(1, Number(factCap) || 8)) facts.push(it);
+    } else if (others.length < Math.max(0, Number(otherCap) === 0 ? 0 : (Number(otherCap) || 2))) {
       others.push(it);
     }
   }
@@ -1771,6 +1776,258 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
   } catch (error) {
     return { items: [], error: String(error?.message ?? error) };
   }
+}
+
+/**
+ * 历史回填：整段存档（不截 1500 条）先过本地预筛，把候选句分批交模型判定，每批最多写 10 条短期。
+ * 自动提取每次只看最近 120 条，老会话（几万条、几天才动一次）的历史永远进不了模型；
+ * 这个入口专治「一个月聊天只攒出十几条短期」。
+ */
+async function backfillChat(chatKey, { batch = 40, maxBatches = 6, scan = 30000, maxPoints = 400, dry = false } = {}) {
+  const c = cfg();
+  const points = keyPointScan(chatKey, { days: 0, max: maxPoints, scan });
+  // 回填是"补历史"，候选本来就少（一个月也就几十句），门槛放到 score>=1 全给模型，判定交给模型
+  const usable = points.filter((p) => p.self || p.score >= 1);
+  if (!usable.length) {
+    return { ok: true, scanned: points.length, usable: 0, batches: 0, added: 0, note: '全量扫完没有可用候选（整段都是玩梗、复读、问句）' };
+  }
+  if (dry) {
+    return {
+      ok: true, dry: true, scanned: points.length, usable: usable.length,
+      batches: Math.ceil(usable.length / Math.max(5, batch)),
+      preview: usable.slice(0, 25).map((p) => `[${p.aspect} s=${p.score}${p.self ? ' self' : ''}] ${p.name}: ${trimText(p.text, 44)}`)
+    };
+  }
+  const known = knownProfileLines(chatKey, 2500);
+  let added = 0; let batches = 0; let calls = 0; let note = ''; let stopped = '';
+  const addedList = [];
+  const trace = [];
+  for (let i = 0; i < usable.length; i += batch) {
+    if (batches >= maxBatches) { stopped = `已跑满 ${maxBatches} 批，还剩 ${usable.length - i} 句下次再跑`; break; }
+    const slice = usable.slice(i, i + batch);
+    batches += 1;
+    const label = `历史回填第 ${i + 1}–${i + slice.length} 句（${stampOf(slice[0].at)} 起）`;
+    const messages = keyPointMessages(slice, known, [], label);
+    const r = await askModel({ messages, temperature: 0.1, maxTokens: 2200, chatKey, settings: c });
+    calls += 1;
+    if (!r.ok) {
+      note = `第 ${batches} 批失败：${r.error}`;
+      if (r.rateLimited || /429|rate.?limit|rps|tpm|rpm/i.test(String(r.error || ''))) { stopped = '模型限流，先停'; break; }
+      continue;
+    }
+    let parsed = extractJson(r.text);
+    if (!parsed) {
+      const salvaged = salvageItems(r.text);
+      if (salvaged.length) parsed = { items: salvaged };
+    }
+    const raw = Array.isArray(parsed?.items) ? parsed.items : (Array.isArray(parsed) ? parsed : []);
+    const kept = pickByQuota(raw, 14, 12, 2).map((it) => ({
+      userId: String(it?.userId || '').replace(/\D/g, ''),
+      name: trimText(it?.name, 60),
+      content: trimText(it?.content, 300),
+      kind: String(it?.kind || 'general'),
+      actionable: actionabilityOf(it)
+    })).filter((it) => it.userId && it.content && it.actionable >= ACTIONABLE_WRITE)
+      .map((it) => {
+        const who = it.name || `QQ${it.userId}`;
+        const content = ensureSubject(it.content, who);
+        if (it.kind === 'appointment' && !hasClockTime(content)) return null;
+        return { ...it, content };
+      }).filter(Boolean);
+    trace.push({ batch: batches, sent: slice.length, raw: Array.isArray(raw) ? raw.length : 0, kept: kept.length });
+    for (const it of kept) {
+      try {
+        addShort(chatKey, it.userId, it.name || '', { content: it.content, kind: it.kind, source: 'backfill', noteHit: false });
+        added += 1;
+        addedList.push(`[${it.kind}] ${it.name}: ${trimText(it.content, 44)}`);
+      } catch (error) {
+        verbose(`回填写入失败：${error?.message ?? error}`);
+      }
+    }
+  }
+  // 回填过就记一笔，免得自动提取把同一段再翻一遍
+  try { chatFlags(chatKey, { lastAutoExtractAt: Date.now() }); } catch {}
+  return {
+    ok: true, scanned: points.length, usable: usable.length, batches, calls, added,
+    note: [note, stopped].filter(Boolean).join('；') || `跑完 ${batches} 批`,
+    items: addedList.slice(0, 40),
+    trace
+  };
+}
+
+// ── 全量深扫（整段存档原文逐页过模型）──────────────────────────────────
+// 与 backfillChat 的差别：回填只送规则筛出来的几十句候选，深扫送的是**原文**——
+// 被规则漏掉的长消息（>140 字）、没有任何关键词的平铺直叙（「我姐夫是开货车的，天天跑长途」）
+// 都能进模型。代价是 token 多、必须分页，所以做成断点续跑：
+// 游标 = 最后处理过的那条消息的 ts，存在 chatFlags(chatKey).deepScan.cursor。
+
+function deepScanState(chatKey) {
+  try {
+    const s = chatFlags(chatKey).deepScan || {};
+    return {
+      cursor: Math.max(0, Number(s.cursor) || 0),
+      total: Number(s.total) || 0,
+      updatedAt: Number(s.updatedAt) || 0,
+      doneAt: Number(s.doneAt) || 0
+    };
+  } catch {
+    return { cursor: 0, total: 0, updatedAt: 0, doneAt: 0 };
+  }
+}
+
+/** 深扫用的消息序列：去掉表情/撤回/空文本，按时间升序（id 兜底，同一毫秒不乱序）。 */
+function deepScanRows(chatKey) {
+  let rows = [];
+  try { rows = readRecentFromDisk(chatKey, 40000) || []; } catch { return []; }
+  return rows
+    .filter((m) => m && Number(m.ts) > 0 && !m.isPoke && !m.recalled && String(m.text || '').trim())
+    .sort((a, b) => (Number(a.ts) - Number(b.ts)) || ((Number(a.id) || 0) - (Number(b.id) || 0)));
+}
+
+function deepScanMessages(lines, fromAt, toAt, maxItems) {
+  const system = '你是聊天机器人的记忆整理模块。下面是一段真实群聊的**原文**（按时间顺序，一行一条；格式 `[时间] 昵称(QQ号)：内容`；"某机器人"是机器人自己）。\n'
+    + '任务：只从这段聊天里挑出**能落到具体 QQ 号的人身上的硬事实**。\n'
+    + '收（白名单，只有这些）：\n'
+    + '- 工作与学业：在哪上班/上学、做什么、几年级、什么专业、换工作、考试、放假安排\n'
+    + '- 个人信息：年龄、所在城市或老家、婚姻与家庭关系（谁是谁的家人）\n'
+    + '- 身体与就医：生病、住院、手术、吃药、体检\n'
+    + '- 家里的事：家人出了什么事、搬家、买房、养的宠物\n'
+    + '- 钱：欠债、发工资、大额支出（不写具体金额）\n'
+    + '- 明确答应别人的事（必须带具体时间）\n'
+    + '不收：\n'
+    + '- 玩什么游戏、看什么剧、吃什么、口头禅、梗、复读、表情、情绪、互怼、反讽、角色扮演腔（孤/朕/本宫/母后）\n'
+    + '- 群里聊机器人本身的话题（谁部署机器人、机器人怎么用、服务器、模型、插件、配置、记忆模块）—— 这些不是群成员的事实\n'
+    + '- 以「某机器人」为主语的任何陈述（群里聊机器人时说的都不是事实）\n'
+    + '- 假设与吹牛（"要是我""我以后肯定"）\n'
+    + '- 指不到具体 QQ 号的人（"有人""他们""群里那个"）\n'
+    + '硬规则：\n'
+    + '- name 必须**原样复制**该行括号前面的昵称，一个字都不能改、不能拼接、不能加冒号和解释。\n'
+    + '- 每条 content 是「主语＋谓语」完整句，主语用该昵称，禁止"他/她/对方/该用户"。\n'
+    + '- 不写金额数字、卡号、住址门牌、联系方式、密码/密钥/证件号。\n'
+    + `- 这一页最多 ${maxItems} 条；没有值得记的就输出空数组。宁缺毋滥。\n`
+    + '- 输出严格 JSON，不要解释、不要 markdown：\n'
+    + '{"items":[{"userId":"123","name":"张三","content":"…","kind":"fact|preference|relation|appointment","evidence":"原话不超过30字"}]}';
+  const user = `聊天原文（${fromAt} → ${toAt}，共 ${lines.length} 行）：\n${lines.join('\n')}\n\n`
+    + `输出：最多 ${maxItems} 条；没有就 {"items":[]}。`;
+  return [{ role: 'system', content: system }, { role: 'user', content: user }];
+}
+
+async function deepScanChat(chatKey, { chunk = 500, maxChunks = 4, maxItems = 6, from = null, reset = false, dry = false } = {}) {
+  const c = cfg();
+  const rows = deepScanRows(chatKey);
+  const total = rows.length;
+  if (!total) return { ok: true, total: 0, scanned: 0, done: true, added: 0, note: '这个会话没有可扫的消息' };
+  const prev = deepScanState(chatKey);
+  let cursor = reset ? 0 : (from === null ? (prev.cursor || 0) : (Number(from) || 0));
+  // 游标是"最后处理过的 ts"，从第一条 ts 更大的消息接着跑
+  let start = 0;
+  if (cursor > 0) {
+    start = rows.findIndex((m) => Number(m.ts) > cursor);
+    if (start < 0) start = total;
+  }
+  if (start >= total) {
+    return { ok: true, total, scanned: 0, done: true, cursor, added: 0, note: '已经扫到最新一条了（上次跑完）' };
+  }
+  const pageCount = Math.ceil((total - start) / Math.max(50, chunk));
+  const pages = Math.min(Math.max(1, Number(maxChunks) || 4), pageCount);
+  const cap = Math.max(1, Math.min(20, Number(maxItems) || 6));
+  const plan = [];
+  for (let i = 0; i < pages; i += 1) {
+    const begin = start + i * chunk;
+    if (begin >= total) break;
+    plan.push(rows.slice(begin, begin + chunk));
+  }
+  if (dry) {
+    return {
+      ok: true, dry: true, total, start, chunks: plan.length,
+      preview: plan.map((p) => `${stampOf(p[0].ts)} → ${stampOf(p[p.length - 1].ts)}（${p.length} 条）`)
+    };
+  }
+  let added = 0; let calls = 0; let note = ''; let stopped = false;
+  const addedList = []; const trace = [];
+  for (let i = 0; i < plan.length; i += 1) {
+    const slice = plan[i];
+    const lines = slice.map((m) => {
+      const uid = String(m.senderId || '').replace(/\D/g, '');
+      const body = trimText(String(m.text || '').replace(/\s+/g, ' '), 220);
+      return `[${stampOf(m.ts)}] ${m.self ? '某机器人(1000000001)' : `${String(m.senderName || '').slice(0, 16)}(${uid})`}：${body}`;
+    });
+    const messages = deepScanMessages(lines, stampOf(slice[0].ts), stampOf(slice[slice.length - 1].ts), cap);
+    const r = await askModel({ messages, temperature: 0.1, maxTokens: 1400, chatKey, settings: c });
+    calls += 1;
+    if (!r.ok) {
+      note = `第 ${i + 1} 页失败：${r.error}`;
+      if (r.rateLimited || /429|rate.?limit|rps|tpm|rpm/i.test(String(r.error || ''))) { stopped = true; break; }
+      continue;
+    }
+    let parsed = extractJson(r.text);
+    if (!parsed) {
+      const salvaged = salvageItems(r.text);
+      if (salvaged.length) parsed = { items: salvaged };
+    }
+    const raw = Array.isArray(parsed?.items) ? parsed.items : (Array.isArray(parsed) ? parsed : []);
+    // 昵称一律以原文为准：模型抄名字经常变形/拼接（"某用户￥"写成"无￥"、"无￥：有白丝"），
+    // 用它给的 userId 回查本页原文里的 senderName 覆盖掉。
+    const nameMap = new Map();
+    for (const m of slice) {
+      const u = String(m.senderId || '').replace(/\D/g, '');
+      const nm = String(m.senderName || '').trim();
+      if (u && nm && !m.self) nameMap.set(u, nm.slice(0, 20));
+    }
+    const picked = raw.map((it) => {
+      const uid = String(it?.userId || '').replace(/\D/g, '');
+      return {
+        userId: uid,
+        name: nameMap.get(uid) || trimText(it?.name, 60),
+        content: trimText(it?.content, 300),
+        kind: String(it?.kind || 'fact')
+      };
+    }).filter((it) => it.userId && it.content)
+      .filter((it) => !/某机器人|1000000001/.test(it.content))          // 以机器人为对象的陈述一律丢弃
+      .filter((it) => !/机器人|部署|插件|服务器|记忆模块|模型配置/.test(it.content))  // 运维话题不是群成员的事实
+      .slice(0, cap)
+      .map((it) => {
+        const who = it.name || `QQ${it.userId}`;
+        const content = ensureSubject(it.content, who);
+        if (it.kind === 'appointment' && !hasClockTime(content)) return null;
+        return { ...it, content };
+      }).filter(Boolean);
+    trace.push({
+      page: i + 1, from: stampOf(slice[0].ts), to: stampOf(slice[slice.length - 1].ts),
+      sent: slice.length, raw: Array.isArray(raw) ? raw.length : 0, kept: picked.length
+    });
+    for (const it of picked) {
+      try {
+        addShort(chatKey, it.userId, it.name || '', { content: it.content, kind: it.kind, source: 'deepscan', noteHit: false });
+        added += 1;
+        addedList.push(`[${it.kind}] ${it.name || it.userId}：${trimText(it.content, 44)}`);
+      } catch (error) {
+        verbose(`深扫写入失败：${error?.message ?? error}`);
+      }
+    }
+    // 每页跑完就落一次游标：中途被打断/限流，下回从这一页之后接着来
+    const lastTs = Number(slice[slice.length - 1].ts) || 0;
+    try {
+      chatFlags(chatKey, {
+        deepScan: { cursor: lastTs, total, updatedAt: Date.now(), doneAt: 0 }
+      });
+    } catch {}
+  }
+  // 收尾判断：最后一页的末尾已经越过全量末尾 → done
+  const lastSlice = plan[plan.length - 1];
+  const endIdx = start + plan.length * chunk;
+  const done = !stopped && endIdx >= total;
+  if (done) {
+    try { chatFlags(chatKey, { deepScan: { cursor: Number(lastSlice[lastSlice.length - 1].ts) || 0, total, updatedAt: Date.now(), doneAt: Date.now() } }); } catch {}
+  }
+  return {
+    ok: true, total, start, pages: plan.length, calls, added, done,
+    scanned: plan.reduce((n, p) => n + p.length, 0),
+    from: stampOf(plan[0][0].ts), to: stampOf(lastSlice[lastSlice.length - 1].ts),
+    note: [note, stopped ? '模型限流，先停，下次从游标接着跑' : ''].filter(Boolean).join('；') || `跑完 ${plan.length} 页`,
+    items: addedList.slice(0, 60),
+    trace
+  };
 }
 
 /** 提取结果 JSON 半截、夹说明或被截断时，把已经完整的 item 对象捞出来（半截的丢掉，别整批作废）。 */
@@ -2819,9 +3076,30 @@ async function handleAction(key, body, ctx) {
           failed.push(String(error?.message ?? error));
         }
       }
+      // 档案层的同一份结论也要删：核心里删掉、profiles 里还留着，注入时照样会带出来。
+      let profileRemoved = 0;
+      try {
+        const dir = profileDirResolved(cfg());
+        const profile = readProfile(dir, userId);
+        const lt = Array.isArray(profile?.longTerm) ? profile.longTerm : [];
+        if (lt.length) {
+          const keep = [];
+          for (const it of lt) {
+            const text = String(it?.text || it?.content || '');
+            const hit = contents.some((c) => text === c || profileSim(text, c) >= 0.6);
+            if (hit) profileRemoved += 1; else keep.push(it);
+          }
+          if (profileRemoved) {
+            profile.longTerm = keep;
+            writeProfile(dir, profile);
+          }
+        }
+      } catch (error) {
+        failed.push(`档案层删除失败：${String(error?.message ?? error)}`);
+      }
       refreshSnapshotSoon();
-      if (!removed && failed.length) throw new Error(`一条也没删掉：${failed[0]}`);
-      return { body: { ok: true, removed, failed } };
+      if (!removed && !profileRemoved && failed.length) throw new Error(`一条也没删掉：${failed[0]}`);
+      return { body: { ok: true, removed, profileRemoved, failed } };
     }
 
     case 'questions': {
@@ -2965,6 +3243,36 @@ async function handleAction(key, body, ctx) {
     }
 
     /** 跳过"够久/够多"的检查，立刻跑一次自动提取（面板按钮 + 核实用）。 */
+    /** 全量深扫：把整段存档原文分页过模型，断点续跑（每次跑 maxChunks 页）。 */
+    case 'deepscan': {
+      const chatKey = String(body.chatKey || '');
+      if (!chatKey) return { body: { ok: false, note: '缺少 chatKey' } };
+      const before = stats();
+      const r = await deepScanChat(chatKey, {
+        chunk: Math.max(100, Number(body.chunk) || 500),
+        maxChunks: Math.max(1, Math.min(12, Number(body.maxChunks) || 4)),
+        maxItems: Math.max(1, Math.min(20, Number(body.maxItems) || 6)),
+        from: body.from === undefined ? null : body.from,
+        reset: !!body.reset,
+        dry: !!body.dry
+      });
+      const after = stats();
+      if (!r.dry && r.added) noteOperation(true, `全量深扫 ${chatKey}：新增 ${r.added} 条`);
+      return { body: { ...r, before, after } };
+    }
+    case 'backfill': {
+      const chatKey = String(body.chatKey || '');
+      if (!chatKey) return { body: { ok: false, note: '缺少 chatKey' } };
+      const before = stats();
+      const r = await backfillChat(chatKey, {
+        batch: Math.max(10, Number(body.batch) || 40),
+        maxBatches: Math.max(1, Number(body.maxBatches) || 6),
+        dry: !!body.dry
+      });
+      const after = stats();
+      if (!r.dry) noteOperation(true, `历史回填 ${chatKey}：新增 ${r.added} 条`);
+      return { body: { ...r, before, after } };
+    }
     case 'extract-now': {
       const before = stats();
       const probe = archivedChats().map(({ chatKey }) => {

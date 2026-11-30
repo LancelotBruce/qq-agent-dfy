@@ -241,7 +241,9 @@ export function readRecentFromDisk(chatKey, limit = 120) {
   const state = readArchive(chatKey);
   if (!state) return [];
   const all = state.messages || [];
-  return all.slice(-Math.max(1, Math.min(5000, Number(limit) || 120)));
+  // 上限 40000（原来是 5000 → 20000）：全量深扫要把整段一个月的存档都过一遍，
+  // 主群一个月能到 3 万条；默认调用都传 120/400/1500，不受影响。
+  return all.slice(-Math.max(1, Math.min(40000, Number(limit) || 120)));
 }
 
 /**

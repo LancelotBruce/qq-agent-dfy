@@ -384,7 +384,7 @@ export function chatMembers(chatKey) {
 /** 会话级的待办标记（整理排队 / 上次整理时间）。patch 为空时**不创建**会话条目。 */
 export function chatFlags(chatKey, patch = null) {
   const chat = chatState(chatKey, { create: !!patch });
-  if (!chat) return { lastConsolidatedAt: 0, pendingConsolidateAt: 0, lastAutoExtractAt: 0, lastRosterAt: 0, pendingPrune: [] };
+  if (!chat) return { lastConsolidatedAt: 0, pendingConsolidateAt: 0, lastAutoExtractAt: 0, lastRosterAt: 0, pendingPrune: [], deepScan: null };
   if (patch) {
     Object.assign(chat, patch);
     save();
@@ -396,7 +396,9 @@ export function chatFlags(chatKey, patch = null) {
     pendingConsolidateAt: Number(chat.pendingConsolidateAt) || 0,
     lastAutoExtractAt: Number(chat.lastAutoExtractAt) || 0,
     lastRosterAt: Number(chat.lastRosterAt) || 0,
-    pendingPrune: (chat.pendingPrune || []).map((p) => ({ ...p }))
+    pendingPrune: (chat.pendingPrune || []).map((p) => ({ ...p })),
+    // 全量深扫的断点：{ cursor(最后处理到的消息 ts), total, updatedAt, doneAt }
+    deepScan: chat.deepScan && typeof chat.deepScan === 'object' ? { ...chat.deepScan } : null
   };
 }
 
@@ -483,14 +485,29 @@ export function normalizeContent(raw) {
     .toLowerCase();
 }
 
-/** 两条印象是不是"同一件事"。宁可判松一点：漏合并会让人物档案越来越碎。 */
+/**
+ * 两条印象是不是"同一件事"。宁可判松一点：漏合并会让人物档案越来越碎。
+ * 但有一个必须躲开的坑：句子开头是同一个人（昵称/QQ 号），长昵称本身就贡献一堆 3-gram，
+ * 会把"某某是会计"和"某某下午没有课"判成同一件事。所以先剥掉公共前缀（≥3 字）再比谓词。
+ */
 export function sameImpression(a, b) {
-  const x = normalizeContent(a);
-  const y = normalizeContent(b);
+  let x = normalizeContent(a);
+  let y = normalizeContent(b);
   if (!x || !y) return false;
   if (x === y) return true;
   if (x.length >= 4 && y.length >= 4 && (x.includes(y) || y.includes(x))) return true;
   if (x.length < 4 || y.length < 4) return false;
+  let px = 0;
+  while (px < x.length && px < y.length && x[px] === y[px]) px += 1;
+  if (px >= 3) {
+    const sx = x.slice(px);
+    const sy = y.slice(px);
+    // 剥完只剩"是会计"这种残句：不再靠 3-gram 硬凑，直接判不是同一件事
+    if (sx.length < 4 || sy.length < 4) return false;
+    if (sx === sy || sx.includes(sy) || sy.includes(sx)) return true;
+    x = sx;
+    y = sy;
+  }
 
   // ① 3-gram 核心短语匹配：处理"加了不同细节但核心意思一样"的情况
   //    比如"说话自称孤，爱用古风"和"说话自称孤，常提父皇母后"——共享"说话自称孤"这个核心短语
@@ -781,7 +798,7 @@ export function backfillDueAt({ now = Date.now() } = {}) {
  *   · 模型记的（source='tool'/'archive'）从 **1** 开始 —— 它已经是一次真实观察了。
  * @returns {{ item: object, merged: boolean }}
  */
-export function addShort(chatKey, userId, name, { content, kind = 'general', tags = [], source = 'tool', note = '', hits = null } = {}) {
+export function addShort(chatKey, userId, name, { content, kind = 'general', tags = [], source = 'tool', note = '', hits = null, noteHit = true } = {}) {
   const text = String(content || '').trim();
   if (!text) throw new Error('记忆内容为空');
   const chat = chatState(chatKey);
@@ -806,10 +823,14 @@ export function addShort(chatKey, userId, name, { content, kind = 'general', tag
     : null;
   const hit = nearDue || member.short.find((s) => sameImpression(s.content, text));
   if (hit) {
-    hit.hits = (Number(hit.hits) || 0) + 1;
+    // noteHit=false：批量扫描（回填/深扫）命中同一件事时只刷新时间，不累加 hits、不记新的一天。
+    // 否则一次重扫就把"只说过一次"刷成"说过三次"，直接触发自动晋升。
+    if (noteHit) {
+      hit.hits = (Number(hit.hits) || 0) + 1;
+      addHitDay(hit, now);
+    }
     hit.lastHitAt = now;
     hit.updatedAt = now;
-    addHitDay(hit, now);
     // 类型一旦升级成"约定"就保持约定（约定比一般观察更硬）
     if (k === 'appointment') hit.kind = 'appointment';
     if (due.at) { hit.dueAt = due.at; hit.dueNote = due.note; }

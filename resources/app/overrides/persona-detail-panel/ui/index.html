@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>档案 · QQ Agent</title>
+<style>
+  html,body{margin:0;height:100%;background:#14161a}
+  #persona-frame{width:100%;height:100%;border:0;display:block}
+</style>
+</head>
+<body data-panel="persona-detail">
+<div id="pd-diag" style="position:fixed;left:8px;top:8px;z-index:9999;font:11px/1.5 monospace;background:#000d;color:#7ff;border:1px solid #355;padding:6px 8px;border-radius:6px;white-space:pre-wrap;max-width:60%"></div>
+<iframe id="persona-frame" title="人设细节档案" src="/api/persona-detail/ui"></iframe>
+<script>
+/* 壳页桥：宿主直挂的一层 opaque iframe。
+ * 1) 与宿主握手（panel.init → panel.ready）；
+ * 2) 内嵌页的 api.request 经本层转发给宿主 api，宿主回复再回送内嵌页；
+ * 3) 转发 leave/flush 生命周期。
+ */
+(function () {
+  var host = { nonce: '', panel: 'persona-detail', ready: false };
+  var inner = document.getElementById('persona-frame');
+  var innerReady = false;
+  var cachedInit = null;
+  var diag = { hostInit: 0, innerReady: 0, fwdReq: 0, fwdReply: 0 };
+  function diagRender() {
+    var el = document.getElementById('pd-diag');
+    if (!el) return;
+    el.textContent = 'PD 诊断  宿主init=' + diag.hostInit + ' 内嵌ready=' + diag.innerReady +
+      ' 转发请求=' + diag.fwdReq + ' 回包=' + diag.fwdReply + '  nonce=' + (host.nonce ? host.nonce.slice(0, 6) : '—');
+  }
+
+  function postHost(message) {
+    message.meta = Object.assign({ nonce: host.nonce, panel: host.panel }, message.meta || {});
+    try { parent.postMessage(message, '*'); } catch (e) { /* 宿主未就绪 */ }
+  }
+  function postInner(message) {
+    try { inner.contentWindow && inner.contentWindow.postMessage(message, '*'); } catch (e) {}
+  }
+
+  window.addEventListener('message', function (event) {
+    var m = event && event.data;
+    if (!m || m.jsonrpc !== '2.0') return;
+
+    // —— 来自宿主 ——
+    if (event.source === parent) {
+      if (m.method === 'panel.init') {
+        host.nonce = String((m.params && m.params.nonce) || '');
+        if (m.params && m.params.panel) host.panel = String(m.params.panel);
+        host.ready = true;
+        cachedInit = m; diag.hostInit++; diagRender();
+        postHost({ jsonrpc: '2.0', method: 'panel.ready' });
+        // 把宿主 init（含 nonce）透传给内嵌页；内嵌脚本若尚未挂载，load 后会补发。
+        postInner(m);
+        return;
+      }
+      // 宿主对本层 api.request 的回复：按 id 转回内嵌页
+      if (m.id) { diag.fwdReply++; diagRender(); postInner(m); return; }
+      // leave / leaveCancelled：转给内嵌页，要求其回 panel.flushed
+      if (m.method === 'panel.leave') {
+        postInner(m); return;
+      }
+      return;
+    }
+
+    // —— 来自内嵌页 ——
+    if (event.source === inner.contentWindow) {
+      if (m.method === 'panel.ready') { innerReady = true; diag.innerReady++; diagRender(); return; }
+      if (m.method === 'panel.contentReady') {
+        // 内嵌页就绪后，壳页代发宿主的 contentReady
+        if (host.ready) postHost({ jsonrpc: '2.0', method: 'panel.contentReady' });
+        return;
+      }
+      if (m.method === 'panel.flushed') { postHost(m); return; }
+      if (m.method === 'api.request') { diag.fwdReq++; diagRender(); postHost(m); return; }
+    }
+  });
+
+  // 内嵌页 load 后补发缓存的 init，弥补“宿主先发、内嵌脚本晚挂”的时序窗口。
+  inner.addEventListener('load', function () {
+    if (cachedInit) {
+      setTimeout(function () { postInner(cachedInit); }, 30);
+    }
+    setTimeout(function () { if (host.ready) postHost({ jsonrpc: '2.0', method: 'panel.contentReady' }); }, 100);
+  });
+})();
+</script>
+</body>
+</html>

@@ -892,6 +892,15 @@ async function bootstrapDetail(ctx) {
 }
 
 // ─────────────────────────────────────────────── 主人调试面板（自带 HTTP 路由）
+function readPanelAsset(fileName, contentType) {
+  try {
+    const text = fs.readFileSync(new URL('./' + fileName, import.meta.url), 'utf8');
+    return { text, contentType };
+  } catch (error) {
+    return { text: `读取失败：${String(error?.message || error)}`, contentType: 'text/plain; charset=utf-8' };
+  }
+}
+
 function uiHtml() {
   try {
     return fs.readFileSync(new URL('./admin.html', import.meta.url), 'utf8');
@@ -910,6 +919,24 @@ function registerHttpRoutes() {
       handler: ({ res }) => {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
         res.end(uiHtml());
+      },
+    },
+    {
+      method: 'GET',
+      pattern: '/api/persona-detail/bridge.js',
+      handler: ({ res }) => {
+        const asset = readPanelAsset('bridge.js', 'text/javascript; charset=utf-8');
+        res.writeHead(200, { 'content-type': asset.contentType, 'cache-control': 'no-cache' });
+        res.end(asset.text);
+      },
+    },
+    {
+      method: 'GET',
+      pattern: '/api/persona-detail/panel.js',
+      handler: ({ res }) => {
+        const asset = readPanelAsset('panel.js', 'text/javascript; charset=utf-8');
+        res.writeHead(200, { 'content-type': asset.contentType, 'cache-control': 'no-cache' });
+        res.end(asset.text);
       },
     },
     {
