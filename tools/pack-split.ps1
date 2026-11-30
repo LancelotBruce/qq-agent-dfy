@@ -14,7 +14,8 @@ param(
   [string]$CoreSrc = '',
   [string]$PlugSrc = '',
   [string]$OutDir  = '',
-  [string]$Version = '0.5.1-dfy'
+  [string]$Version = '0.5.1-dfy',
+  [switch]$SplitCore
 )
 
 $RepoRoot = Split-Path $PSScriptRoot -Parent
@@ -56,6 +57,23 @@ if ($Only -in @('all','core')) {
     $_.FullName -notmatch '\\data(-v\d)?\\'
   }
   $zip = Join-Path $OutDir "QQAgent-$Version-win64-core-$stamp.zip"
+  if ($SplitCore) {
+    # 拆成运行时 + 应用两层：内核/界面/依赖更新只需要重传几 MB 的 core-app 包，
+    # 几十 MB 的 core-runtime（Electron 本体、locales）只在换 Electron 版本时才重打。
+    $runtime = $all | Where-Object { $_.FullName -notmatch '\\resources\\app\\' }
+    $app     = $all | Where-Object { $_.FullName -match '\\resources\\app\\' -or $_.Name -eq '快速开始.md' }
+    $zipRt = Join-Path $OutDir "QQAgent-$Version-core-runtime-$stamp.zip"
+    $zipApp = Join-Path $OutDir "QQAgent-$Version-core-app-$stamp.zip"
+    New-ZipFromFiles $zipRt $CoreSrc $runtime.FullName
+    New-ZipFromFiles $zipApp $CoreSrc $app.FullName
+    foreach ($z in @(@{p=$zipRt;n='运行时';c=$runtime}, @{p=$zipApp;n='应用';c=$app})) {
+      $mb = [math]::Round((Get-Item $z.p).Length/1MB,1)
+      $sha = (Get-FileHash $z.p -Algorithm SHA256).Hash.ToLower()
+      "$($z.n)包 $($z.p)  $mb MB  $($z.c.Count) 个文件  sha256=$sha"
+    }
+    "合计 $([math]::Round(((Get-Item $zipRt).Length + (Get-Item $zipApp).Length)/1MB,1)) MB"
+    return
+  }
   New-ZipFromFiles $zip $CoreSrc $all.FullName
   $mb = [math]::Round((Get-Item $zip).Length/1MB,1)
   $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()

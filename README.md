@@ -158,14 +158,15 @@ resources/app/
 
 ## 发布包（核心 / 插件分包）
 
-便携包拆成三类附件：核心包、插件合集包、每个插件的单独小包。插件迭代时只重传小的那些，150 MB 的核心包不用动：
+便携包拆成四类附件：核心运行时包、核心应用包、插件合集包、每个插件的单独小包。插件迭代只重传插件包；内核与界面改动只重传几 MB 的应用包，一百多 MB 的运行时包基本不用动：
 
 | 附件 | 大小（约） | 装什么 | 什么时候需要更新 |
 |---|---|---|---|
-| `QQAgent-0.5.1-dfy-win64-core-YYYYMMDD.zip` | 158 MB | Electron 运行时 + `resources/`（内核与内置能力），不含 `extensions/plugins`、`extensions/skills` | 只有换内核版本、换运行时才重打 |
-| `QQAgent-0.5.1-dfy-extensions-YYYYMMDD.zip` | 4~5 MB | `extensions/plugins`（16 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
+| `QQAgent-0.5.1-dfy-core-runtime-YYYYMMDD.zip` | 155 MB | `QQ Agent.exe` + Electron 运行时（`*.dll`、`*.pak`、`locales`、`icudtl.dat` 等），不含 `resources/app` | 只有换 Electron / 换程序本体时才重打 |
+| `QQAgent-0.5.1-dfy-core-app-YYYYMMDD.zip` | 3~6 MB | `resources/app`（内核源码 `src`/`ui`/`bundled`/`overrides` 与 `node_modules`），不含 `extensions/` | 每次改内核、界面就重打这一个 |
+| `QQAgent-0.5.1-dfy-extensions-YYYYMMDD.zip` | 4 MB | `extensions/plugins`（16 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
 
-安装顺序：先解压核心包到一个目录，再把插件包解压到**同一目录**（包内已保留 `extensions/` 层级，直接覆盖即可）。两者都不含协议端、账号、聊天记录与任何个人数据。
+安装顺序：先把运行时包解压到一个目录，再把应用包解压到**同一目录**（覆盖 `resources/app`），最后把插件包解压到**同一目录**（包内已保留 `extensions/` 层级）。三者都不含协议端、账号、聊天记录与任何个人数据。
 
 ### 单插件包
 
@@ -181,8 +182,9 @@ resources/app/
 
 ```powershell
 pwsh tools/pack-split.ps1 -Only plugins   # 日常：只重打插件合集包
-pwsh tools/pack-split.ps1 -Only single    # 只重打 15 个单插件小包（输出到 release-split/plugins/）
-pwsh tools/pack-split.ps1 -Only core      # 换内核时才用（需 -CoreSrc 指向解包好的客户端目录）
+pwsh tools/pack-split.ps1 -Only single    # 只重打 16 个单插件小包（输出到 release-split/plugins/）
+pwsh tools/pack-split.ps1 -Only core -SplitCore -CoreSrc <解包好的客户端目录>   # 换内核/界面：只重打 core-app
+pwsh tools/pack-split.ps1 -Only core -CoreSrc <解包好的客户端目录>              # 换运行时：整包重打（155+ MB）
 pwsh tools/pack-split.ps1                 # 三样都打
 ```
 
@@ -209,3 +211,4 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-11-28：核心包按本机运行体重建并替换 Release 附件——`QQAgent-0.5.1-dfy-win64-core-20261127.zip`，166,023,038 字节，SHA256 `1d1d76ee147b555310c551e8bc1e2c6fc9c2fc62a6dbd0347501525c7787d5ae`；同时把 `resources/app` 内核（`src/kernel` 的 orchestrator / prompt / store、`ui/shell/app.js`、`ui/panels/memory/panel.js`、`bundled/query-tools` 等 23 个文件）对齐本机版，并补一轮脱敏（真实群号、账号与本地路径残留清零）。
 - 2026-11-29：新增插件 `dfy-state` 0.1.0（状态灯）——精力 / 心情 / 不适 / 困意四项惰性结算、重启保留；`/状态 累|困|难受|好了` 手动调，工具 `state_get` / `state_set`，非主人拒绝；默认只记账不注入提示词，设置页可开（末条 user 消息后最多追加 40 字）。插件数由 15 增至 16。
 - 2026-11-29：`memory-plus` 升到 2.13.13——面板「自检」入口（长期/画像/候选/短期/成员/标签/待裁决七项计数与提取状态）、「待清理」徽章改为按队列长度判断（空数组不再常亮）、设置项说明与默认值对齐（短期 30 天 / 存档 45 天 / 清理间隔 7 天）；`affinity` 1.7.3、`dfy-chronicle` 1.0.5（补第 13 段「QQ 开机自启」，统计 32 条）。各插件补齐 `CHANGELOG.md`。
+- 2026-11-30：发布包再拆一层——核心包拆成 **`core-runtime`（155 MB，程序本体与 Electron 运行时）+ `core-app`（3.2 MB，`resources/app`）**，内核/界面更新只需重传几 MB 的应用包；`tools/pack-split.ps1` 新增 `-SplitCore`。同批同步 `memory-plus` 2.13.16（计数层修正：公共前缀剥离、批量扫描不累加命中、`long-delete` 连档案层一起删）、`dfy-chronicle` 1.0.7（补 11-07 提示词瘦身总账，统计 34 条），新增 `persona-detail` 面板桥接（`bridge.js`/`panel.js`/`overrides/persona-detail-panel`）与 `memory-plus` 面板握手兜底（`ui/handshake.js`）。
