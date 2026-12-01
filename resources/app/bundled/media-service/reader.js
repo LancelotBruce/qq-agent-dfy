@@ -7,10 +7,49 @@ import { spawn } from 'node:child_process';
 import { safeFetch, downloadImageAsDataUrl, detectMime, validateMediaUrl } from '../../src/kernel/safe-fetch.js';
 
 const MB = 1024 * 1024;
+// 模型网关的硬上限：单边超过 8192 像素整轮请求会被 400 打回（实测长截图 522×8758 踩过）。
+const MAX_SIDE = 8192;
 const http = (value) => /^https?:\/\//i.test(String(value ?? ''));
 const clamp = (value, fallback, max) => Math.max(1, Math.min(max, Math.floor(value !== undefined && Number.isFinite(Number(value)) ? Number(value) : Number(fallback) || 3)));
 const message = (err) => String(err?.message ?? err);
 const localPath = (value) => String(value ?? '').startsWith('file:') ? fileURLToPath(value) : String(value ?? '');
+/** 从文件头读图片像素尺寸（png/jpeg/gif/webp）；读不出来返回 null，不猜。 */
+function imageSize(buffer) {
+  try {
+    if (!Buffer.isBuffer(buffer) || buffer.length < 24) return null;
+    if (buffer.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+      return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) };
+    }
+    if (buffer.toString('ascii', 0, 3) === 'GIF') {
+      return { width: buffer.readUInt16LE(6), height: buffer.readUInt16LE(8) };
+    }
+    if (buffer[0] === 0xff && buffer[1] === 0xd8) {
+      let p = 2;
+      while (p + 9 < buffer.length) {
+        if (buffer[p] !== 0xff) { p += 1; continue; }
+        const marker = buffer[p + 1];
+        if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { p += 2; continue; }
+        const len = buffer.readUInt16BE(p + 2);
+        if (len < 2) break;
+        const isSof = (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7)
+          || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf);
+        if (isSof) return { height: buffer.readUInt16BE(p + 5), width: buffer.readUInt16BE(p + 7) };
+        p += 2 + len;
+      }
+      return null;
+    }
+    if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') {
+      const chunk = buffer.toString('ascii', 12, 16);
+      if (chunk === 'VP8X') return { width: 1 + buffer.readUIntLE(24, 3), height: 1 + buffer.readUIntLE(27, 3) };
+      if (chunk === 'VP8 ') return { width: buffer.readUInt16LE(26) & 0x3fff, height: buffer.readUInt16LE(28) & 0x3fff };
+      if (chunk === 'VP8L') {
+        const bits = buffer.readUInt32LE(21);
+        return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+      }
+    }
+    return null;
+  } catch { return null; }
+}
 // Re-encoding is not a reason to enlarge the source. Video encoders need even
 // dimensions, with a two-pixel floor for one-pixel GIFs and very thin images.
 function downscaleFilter(max, even = false) {
@@ -105,7 +144,7 @@ export function createMediaReader({ cfg, transport, capability, log = console, f
     if (buffer.length > maxBytes) throw new Error('图片超过下载上限');
     const mime = detectMime(buffer);
     if (!mime) throw new Error('文件不是 png/jpg/gif/webp 图片');
-    return { buffer, mime, bytes: buffer.length, dataUrl: `data:${mime};base64,${buffer.toString('base64')}` };
+    return { buffer, mime, bytes: buffer.length, size: imageSize(buffer), dataUrl: `data:${mime};base64,${buffer.toString('base64')}` };
   }
   async function readImage(media, { signal, maxBytes = 5 * MB, localRoots = [] } = {}) {
     const errors = []; const tried = new Set();
@@ -147,7 +186,12 @@ export function createMediaReader({ cfg, transport, capability, log = console, f
         catch (err) { if (signal.aborted) throw err; }
       }
     }
-    if (!(data.mime === 'image/gif' && api.vision === true && (api.video === true || gifUnsupported)) && (data.mime === 'image/gif' || data.bytes <= 512 * 1024)) {
+    const side = Math.max(Number(data.size?.width) || 0, Number(data.size?.height) || 0);
+    const tooBig = side > MAX_SIDE;
+    if (tooBig && !await available(ffmpegPath, signal)) {
+      throw new Error(`图片 ${data.size?.width ?? '?'}×${data.size?.height ?? '?'} 单边超过模型上限 ${MAX_SIDE} 像素，本机没有 ffmpeg 压不下来，已跳过这张`);
+    }
+    if (!tooBig && !(data.mime === 'image/gif' && api.vision === true && (api.video === true || gifUnsupported)) && (data.mime === 'image/gif' || data.bytes <= 512 * 1024)) {
       return { ...data, parts: [{ type: 'image_url', image_url: { url: data.dataUrl } }] };
     }
     if (!await available(ffmpegPath, signal)) return { ...data, parts: [{ type: 'image_url', image_url: { url: data.dataUrl } }] };
@@ -178,13 +222,19 @@ export function createMediaReader({ cfg, transport, capability, log = console, f
           return { ...frame, parts: [{ type: 'image_url', image_url: { url: frame.dataUrl } }], converted: 'gif-first-frame' };
         } catch (err) { if (signal.aborted) throw err; }
       }
-      if (data.mime !== 'image/gif' && data.bytes > 512 * 1024) {
+      if (data.mime !== 'image/gif' && (data.bytes > 512 * 1024 || tooBig)) {
         try {
           const output = path.join(dir, 'image.jpg');
           await runProcess(ffmpegPath, ['-y', '-v', 'error', '-i', input, '-vf', downscaleFilter(1568), '-frames:v', '1', '-q:v', '4', output], { signal });
           const smaller = await fs.promises.readFile(output);
-          if (smaller.length < data.bytes) { const compressed = imageBytes(smaller, data.bytes); return { ...compressed, parts: [{ type: 'image_url', image_url: { url: compressed.dataUrl } }] }; }
-        } catch (err) { if (signal.aborted) throw err; }
+          const compressed = imageBytes(smaller, Math.max(data.bytes, 4 * MB));
+          const stillBig = Math.max(compressed.size?.width || 0, compressed.size?.height || 0) > MAX_SIDE;
+          if (tooBig && stillBig) throw new Error('压缩后仍超过尺寸上限');
+          if (tooBig || smaller.length < data.bytes) { return { ...compressed, parts: [{ type: 'image_url', image_url: { url: compressed.dataUrl } }] }; }
+        } catch (err) {
+          if (signal.aborted) throw err;
+          if (tooBig) throw new Error(`图片 ${data.size?.width ?? '?'}×${data.size?.height ?? '?'} 单边超过模型上限 ${MAX_SIDE} 像素，压缩失败，已跳过这张`);
+        }
       }
       return { ...data, parts: [{ type: 'image_url', image_url: { url: data.dataUrl } }] };
     });

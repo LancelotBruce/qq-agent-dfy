@@ -1,0 +1,16 @@
+{
+  "enabled": true,
+  "engines": [
+    "saucenao",
+    "lens"
+  ],
+  "timeoutMs": 45000,
+  "maxAccounts": 3,
+  "strictConsensus": true,
+  "proxy": "",
+  "browserExe": "",
+  "foundImage": "",
+  "sendOnMiss": true,
+  "cooldownSec": 30,
+  "localPathRoot": ""
+}

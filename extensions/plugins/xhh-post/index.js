@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { DATA_DIR } from '../../src/config.js';
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -904,6 +905,50 @@ async function handlePost({ chatKey, id, url, signal }) {
   return { segments: [{ type: 'text', text: caption }] };
 }
 
+// ── 插件工作进度上报（供「插件工作进度」面板聚合）─────────────────────────
+// 约定：每个插件把状态写到 data-v05/plugin-progress/<插件id>.json，
+// 面板只读这个目录，跨插件不用互相调用，也不会因为某个插件挂了就整块空白。
+const PROGRESS_FILE = path.join(DATA_DIR, 'plugin-progress', 'xhh-post.json');
+const PROGRESS_ID = 'xhh-post';
+const PROGRESS_NAME = '小黑盒转发';
+
+/** 插件一加载就把状态文件建出来，面板上这一行才不会是空白。 */
+function initProgressFile() {
+  try {
+    fs.mkdirSync(path.dirname(PROGRESS_FILE), { recursive: true });
+    if (!fs.existsSync(PROGRESS_FILE)) {
+      fs.writeFileSync(
+        PROGRESS_FILE,
+        JSON.stringify({ id: PROGRESS_ID, name: PROGRESS_NAME, updatedAt: Date.now(), running: [], history: [] }),
+        'utf8'
+      );
+    }
+  } catch { /* 忽略 */ }
+}
+
+function reportProgress(chatKey, startedAt, stage, done = false) {
+  if (!startedAt) return;
+  try {
+    fs.mkdirSync(path.dirname(PROGRESS_FILE), { recursive: true });
+    let cur = {};
+    try { cur = JSON.parse(fs.readFileSync(PROGRESS_FILE, 'utf8')); } catch { /* 首次写 */ }
+    const now = Date.now();
+    const key = String(startedAt);
+    const other = (Array.isArray(cur.running) ? cur.running : []).filter((x) => x.key !== key);
+    const history = Array.isArray(cur.history) ? cur.history : [];
+    if (done) {
+      history.unshift({ chatKey, startedAt, elapsedMs: now - startedAt, outcome: stage });
+    } else {
+      other.push({ key, chatKey, startedAt, stage });
+    }
+    fs.writeFileSync(
+      PROGRESS_FILE,
+      JSON.stringify({ id: PROGRESS_ID, name: PROGRESS_NAME, updatedAt: now, running: other, history: history.slice(0, 20) }),
+      'utf8'
+    );
+  } catch { /* 进度写不进去不影响转发 */ }
+}
+
 async function claimFor05({ chatKey, text, signal, entry } = {}) {
   if (!senderAllowed({ entry }, { strict: true })) {
     log(`链接来自白名单外的 ${senderIdOf({ entry }) || '未知发送者'}，跳过`);
@@ -917,20 +962,33 @@ async function claimFor05({ chatKey, text, signal, entry } = {}) {
     return { status: 'skip' };
   }
 
-  return serialize(async () => {
-    try {
-      const r = await handlePost({ chatKey, id: first.id, url: first.url, signal });
-      if (r?.skip) return { status: 'skip' };
-      return r;
-    } catch (e) {
-      const msg = String(e?.message ?? e);
-      warn(`转发失败：${msg}`);
-      if (e?.friendly) {
-        return { segments: [{ type: 'text', text: `${msg}，链接给你：${first.url}` }] };
+  const t0 = Date.now();
+  let outcome = '已结束';
+  reportProgress(chatKey, t0, '抓取帖子');
+  try {
+    const result = await serialize(async () => {
+      try {
+        const r = await handlePost({ chatKey, id: first.id, url: first.url, signal });
+        if (r?.skip) return { status: 'skip' };
+        outcome = '已转发';
+        return r;
+      } catch (e) {
+        const msg = String(e?.message ?? e);
+        warn(`转发失败：${msg}`);
+        reportProgress(chatKey, t0, '转发失败');
+        if (e?.friendly) {
+          outcome = '转发失败';
+          return { segments: [{ type: 'text', text: `${msg}，链接给你：${first.url}` }] };
+        }
+        outcome = '转发失败';
+        return { segments: [{ type: 'text', text: `这条小黑盒帖子我没打开成功（${msg.slice(0, 60)}），链接：${first.url}` }] };
       }
-      return { segments: [{ type: 'text', text: `这条小黑盒帖子我没打开成功（${msg.slice(0, 60)}），链接：${first.url}` }] };
-    }
-  });
+    });
+    if (result?.status === 'skip') outcome = '已跳过';
+    return result;
+  } finally {
+    reportProgress(chatKey, t0, outcome, true);
+  }
 }
 
 // ── 能力提供者 ──────────────────────────────────────────────────────────
@@ -1004,6 +1062,7 @@ export function setup(api) {
   }
   let ver = '?';
   try { ver = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'plugin.json'), 'utf8')).version || '?'; } catch { /* ignore */ }
+  initProgressFile();
   log(`小黑盒帖子转发已加载（${ver}）`);
 }
 

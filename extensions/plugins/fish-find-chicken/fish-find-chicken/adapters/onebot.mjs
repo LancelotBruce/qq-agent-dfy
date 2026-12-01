@@ -1,0 +1,243 @@
+// OneBot 11 适配层：把「引用一张图 + /某群友找鸡」接进任何 OneBot 实现。
+//
+// 跟漫画下载一样，只跟你换一个函数：`onebot(action, params)`。
+//
+// 用法：
+//
+//   import { handleFishCommand } from './adapters/onebot.mjs';
+//   const onebot = (action, params) => fetch(`http://127.0.0.1:3000/${action}`, {
+//     method: 'POST',
+//     headers: { 'content-type': 'application/json', authorization: 'Bearer 你的token' },
+//     body: JSON.stringify(params)
+//   }).then((r) => r.json());
+//
+//   onMessage(async (event) => {
+//     const key = event.group_id ? `group:${event.group_id}` : `private:${event.user_id}`;
+//     const done = await handleFishCommand({ text: event.raw_message, key, event, onebot });
+//     if (done.handled) return;
+//   });
+//
+// 它做的事：取被引用的那张图 → 反查 → 把账号用人话发回去（有账号时顺带发一张「已找到」图）。
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  reverseSearch,
+  extractAccounts,
+  formatReply,
+  engineLabels,
+  uploadPublicImage
+} from '../src/fish-find-chicken.js';
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+/** 按 URL 搜的引擎（yandex 等）需要公网可访问的图片直链：
+ *  QQ 的 rkey 链接只对本机和短时有效，搜索引擎抓不到。
+ *  ① litterbox（1 小时自动过期）；② 失败退 tmpfiles.org（抓页面里的签名直链，约 1 小时）。 */
+async function publicImageUrl(bytes, mimeType) {
+  try {
+    return await uploadPublicImage(bytes, mimeType, { timeoutMs: 20000 });
+  } catch (error) {
+    console.warn('[某群友找鸡] litterbox 不可用，改走 tmpfiles：', error?.message ?? error);
+  }
+  const form = new FormData();
+  form.append('file', new Blob([bytes], { type: mimeType || 'image/jpeg' }), mimeType === 'image/png' ? 'fish-find.png' : 'fish-find.jpg');
+  const res = await fetch('https://tmpfiles.org/api/v1/upload', {
+    method: 'POST', body: form, headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(20000)
+  });
+  const json = await res.json().catch(() => null);
+  const page = String(json?.data?.url ?? '');
+  if (!/^https?:\/\//.test(page)) throw new Error('tmpfiles 没有返回地址');
+  const html = await (await fetch(page, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(15000) })).text();
+  const direct = (html.match(/<img id="img_preview" src="([^"]+)"/) ?? html.match(/<a class="download" href="([^"]+)"/) ?? [])[1] ?? '';
+  if (!/^https?:\/\//.test(direct)) throw new Error('tmpfiles 直链解析失败');
+  return direct;
+}
+
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+const DEFAULTS = {
+  enabled: true,
+  engines: ['lens', 'saucenao', 'tracemoe'],
+  timeoutMs: 45000,
+  maxAccounts: 3,
+  strictConsensus: true,
+  proxy: '',
+  browserExe: '',
+  foundImage: '',
+  sendOnMiss: false,
+  cooldownSec: 30,
+  // 安全加固：本机文件读取白名单根目录。留空 = 完全禁止从消息参数读本地文件。
+  // 原版允许「/某群友找鸡 <任意本地路径>」——群成员可借此把机器人所在机器的任意文件
+  // 上传到搜索引擎（任意文件读取+外传、文件存在性探针），故默认关闭，仅管理员
+  // 可自行在 config.json 里指定一个白名单目录放开。
+  localPathRoot: ''
+};
+
+function loadConfig(overrides = {}) {
+  let saved = {};
+  const file = path.join(PLUGIN_ROOT, 'config.json');
+  if (fs.existsSync(file)) {
+    try { saved = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+  }
+  return { ...DEFAULTS, ...saved, ...overrides };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function sendText(onebot, key, text) {
+  const [kind, id] = String(key).split(':');
+  const action = kind === 'group' ? 'send_group_msg' : 'send_private_msg';
+  const params = kind === 'group' ? { group_id: Number(id), message: text } : { user_id: Number(id), message: text };
+  try { await onebot(action, params); } catch (error) { console.warn('[某群友找鸡] 发文字失败：', error?.message ?? error); }
+}
+
+/** 从被引用/当前消息里取图。OneBot 的图是 url 或 file，直接抓它的 url 最省事。 */
+async function imageFromSegments(segments) {
+  const seg = (segments ?? []).find((s) => s?.type === 'image');
+  if (!seg) return null;
+  const url = seg.data?.url || seg.data?.file || '';
+  if (!/^https?:\/\//i.test(url)) {
+    // file 字段有时是 base64:// 或本机路径
+    if (String(url).startsWith('base64://')) {
+      return { bytes: Buffer.from(String(url).slice(9), 'base64'), mimeType: 'image/jpeg' };
+    }
+    return null;
+  }
+  const res = await fetch(url, { signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined });
+  if (!res.ok) throw new Error(`取图失败 HTTP ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  const mimeType = res.headers.get('content-type')?.split(';')[0] || 'image/jpeg';
+  if (!/^image\//.test(mimeType)) throw new Error(`那个地址不是图片（${mimeType}）`);
+  return { bytes: buf, mimeType };
+}
+
+/** 拿被引用的那条消息里的图；没有引用就看本条消息自己有没有图。 */
+async function quotedImage(event, onebot) {
+  const replyId = event?.reply?.id ?? event?.message?.[0]?.data?.id ?? 0;
+  if (replyId) {
+    // 协议端重启会换端口，第一次 get_msg 可能打在老端口（fetch failed）；
+    // onebot() 失败后会作废端口缓存，隔半秒再试一次基本就自愈了。
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const got = await onebot('get_msg', { message_id: Number(replyId) });
+        const data = got?.data ?? got;
+        const segs = data?.message ?? [];
+        const img = await imageFromSegments(segs);
+        if (img) return img;
+        break; // 消息拿到了只是里面没图，重试也没意义
+      } catch (error) {
+        console.warn(`[某群友找鸡] 取被引用的消息失败（第${attempt}次）：`, error?.message ?? error);
+        if (attempt === 1) await sleep(500);
+      }
+    }
+  }
+  return imageFromSegments(event?.message);
+}
+
+const lastUse = new Map();
+
+/**
+ * 处理一条消息里的 /某群友找鸡。
+ * @returns {Promise<{handled: boolean}>} handled=false 表示不归我管。
+ */
+export async function handleFishCommand({ text, key, event = null, onebot, config = {} }) {
+  const cfg = loadConfig(config);
+  const raw = String(text ?? '').trim();
+  // 命令可能带「[引用 xx：…]」前缀（QQ 引用渲染），所以不锚定开头；
+  // 斜杠可省（用户习惯直接发「某群友找鸡」），「某群友找鸡」四字足够独特。
+  const m = raw.match(/某群友找鸡(?:\s+(.+))?$/);
+  if (!m) return { handled: false };
+  if (!cfg.enabled) {
+    await sendText(onebot, key, '某群友找鸡现在是关的（config.json 的 enabled）');
+    return { handled: true };
+  }
+
+  // 冷却：同一个人 30 秒内别刷 —— 反查引擎有免费额度，刷爆了大家都不能用。
+  const who = `${key}|${event?.user_id ?? ''}`;
+  const now = Date.now();
+  const gap = Math.max(0, Number(cfg.cooldownSec) || 0) * 1000;
+  const last = lastUse.get(who) ?? 0;
+  if (gap && now - last < gap) {
+    await sendText(onebot, key, `刚查过，${Math.ceil((gap - (now - last)) / 1000)} 秒后再试`);
+    return { handled: true };
+  }
+  lastUse.set(who, now);
+
+  const arg = String(m[1] ?? '').trim();
+  let image = null;
+  // 安全加固后的本地文件分支：只有配置了 localPathRoot 白名单目录，
+  // 且参数解析出的路径落在该目录内，才允许读取；否则一律只走引用图。
+  if (arg && !/^[1-3]$/.test(arg)) {
+    const root = String(cfg.localPathRoot || '').trim();
+    if (root) {
+      try {
+        const base = path.resolve(root);
+        const file = path.resolve(base, arg);
+        if ((file === base || file.startsWith(base + path.sep)) && fs.existsSync(file) && fs.statSync(file).isFile()) {
+          image = { bytes: fs.readFileSync(file), mimeType: file.endsWith('.png') ? 'image/png' : 'image/jpeg' };
+        }
+      } catch { /* 路径解析异常：忽略，走引用图 */ }
+    }
+  }
+  if (!image) {
+    image = await quotedImage(event, onebot);
+  }
+  if (!image) {
+    await sendText(onebot, key, '要引用有图的那条再发 /某群友找鸡');
+    return { handled: true };
+  }
+
+  if (cfg.ackText !== false) await sendText(onebot, key, typeof cfg.ackText === 'string' && cfg.ackText.trim() ? cfg.ackText : '收到，开始找鸡');
+
+  // yandex 这类「按 URL 搜」的引擎要先拿到公网直链；上传失败不影响直连引擎。
+  let publicUrl = '';
+  const urlEngines = ['yandex', 'bing', 'baidu', 'google'];
+  if (Array.isArray(cfg.engines) && cfg.engines.some((id) => urlEngines.includes(id))) {
+    try {
+      publicUrl = await publicImageUrl(image.bytes, image.mimeType);
+    } catch (error) {
+      console.warn('[某群友找鸡] 图床上传失败，按 URL 的引擎本次跳过：', error?.message ?? error);
+    }
+  }
+
+  const result = await reverseSearch(image.bytes, image.mimeType, {
+    engines: cfg.engines,
+    timeoutMs: cfg.timeoutMs,
+    proxy: cfg.proxy || '',
+    browserExe: cfg.browserExe || '',
+    publicUrl,
+    onLog: (line) => console.warn(String(line)) // 落进宿主日志，方便看清每个引擎的耗时与命中
+  });
+  const accounts = extractAccounts(result.candidates, { max: cfg.maxAccounts, strictNames: cfg.strictConsensus !== false });
+  const text2 = formatReply({
+    accounts,
+    candidates: result.candidates,
+    enginesUsed: result.enginesUsed,
+    failures: result.failures
+  });
+
+  // 有账号、又有「已找到」图：图+文一条发出去（一条比两条稳）。
+  if (accounts.length && cfg.foundImage && fs.existsSync(cfg.foundImage)) {
+    const base64 = 'base64://' + fs.readFileSync(cfg.foundImage).toString('base64');
+    const [kind, id] = String(key).split(':');
+    const message = [
+      { type: 'image', data: { file: base64 } },
+      { type: 'text', data: { text: text2 } }
+    ];
+    const action = kind === 'group' ? 'send_group_msg' : 'send_private_msg';
+    const params = kind === 'group' ? { group_id: Number(id), message } : { user_id: Number(id), message };
+    try {
+      await onebot(action, params);
+      return { handled: true };
+    } catch (error) {
+      console.warn('[某群友找鸡] 图文混排被拒，改成两条：', error?.message ?? error);
+      try { await onebot(action, { ...params, message: [message[0]] }); } catch {}
+      await sleep(400);
+    }
+  }
+  await sendText(onebot, key, text2);
+  return { handled: true };
+}
+
+export default { handleFishCommand, engineLabels };

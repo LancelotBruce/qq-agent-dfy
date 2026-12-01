@@ -20,8 +20,10 @@ const $refineAll = document.querySelector('#refine-all');
 const $merge = document.querySelector('#merge-selected');
 const $edit = document.querySelector('#edit');
 const $tabs = document.querySelector('#tabs');
+const $chats = document.querySelector('#chats');
 
 let filter = 'all';
+let chatFilter = '';
 let payload = null;
 let allArmed = false;
 let refineArmed = false;
@@ -95,7 +97,7 @@ function renderCard(chain) {
   row.append(el('span', 'when', `${chain.start}–${chain.end}`));
   card.append(row);
 
-  let metaText = `${chain.chatLabel}｜${chain.count} 条消息${chain.drafted ? '' : '｜还未整理'}`;
+  let metaText = `${chain.count} 条消息${chain.drafted ? '' : '｜还未整理'}`;
   if (chain.status === 'closed') {
     if (chain.refining) metaText += '｜精修中';
     else if (!chain.finalized) metaText += '｜待终稿';
@@ -214,6 +216,122 @@ function renderCard(chain) {
   return card;
 }
 
+/** 按会话（群 / 私聊）分组：每组一列，最近有动静的排前面。 */
+function chatGroups(rows) {
+  const map = new Map();
+  for (const c of rows) {
+    const key = c.chatKey || '';
+    let group = map.get(key);
+    if (!group) {
+      group = {
+        key,
+        label: c.chatLabel || key,
+        name: c.chatName || '',
+        id: c.chatId || '',
+        chains: [],
+        latest: 0,
+        open: 0,
+      };
+      map.set(key, group);
+    }
+    group.chains.push(c);
+    if (c.startTs > group.latest) group.latest = c.startTs;
+    if (c.status === 'open') group.open += 1;
+  }
+  return [...map.values()].sort((a, b) => b.latest - a.latest);
+}
+
+/** 列头的小按钮：两次点击确认，避免误触。 */
+function columnAction(label, run) {
+  const btn = el('button', 'btn col-btn', label);
+  btn.type = 'button';
+  let timer = 0;
+  const disarm = () => {
+    delete btn.dataset.armed;
+    btn.classList.remove('is-armed');
+    btn.textContent = label;
+  };
+  btn.addEventListener('click', async () => {
+    if (!btn.dataset.armed) {
+      btn.dataset.armed = '1';
+      btn.classList.add('is-armed');
+      btn.textContent = '再点确认';
+      timer = setTimeout(disarm, 3000);
+      return;
+    }
+    clearTimeout(timer);
+    btn.disabled = true;
+    btn.textContent = '处理中…';
+    try {
+      await run(btn);
+    } catch (error) {
+      btn.disabled = false;
+      disarm();
+      $sub.textContent = `${label}失败：${error?.message ?? error}`;
+    }
+  });
+  return btn;
+}
+
+function renderColumn(group) {
+  const col = el('section', 'col');
+  const head = el('div', 'col-head');
+  head.append(el('span', 'col-title', group.name || group.label));
+  if (group.name && group.id) head.append(el('span', 'col-id', group.id));
+  const closed = group.chains.length - group.open;
+  head.append(el('span', 'col-count', group.open ? `进行中 ${group.open}｜已收尾 ${closed}` : `已收尾 ${closed}`));
+
+  const acts = el('div', 'col-acts');
+  if (group.open > 0) {
+    acts.append(
+      columnAction(`精修（${group.open}）`, async (btn) => {
+        const raw = await ctx.call(TOOL_CLOSE, { chatKey: group.key, refine: true });
+        const data = parseToolContent(raw);
+        if (!data || data.error || data.ok === false) throw new Error(data?.error || '精修收尾失败');
+        btn.textContent = `已排入精修 ${data.count || 0} 条`;
+        pollRefine();
+        setTimeout(() => load(false), 1200);
+      }),
+      columnAction(`收尾（${group.open}）`, async (btn) => {
+        const raw = await ctx.call(TOOL_CLOSE, { chatKey: group.key });
+        const data = parseToolContent(raw);
+        if (!data || data.error || data.ok === false) throw new Error(data?.error || '收尾失败');
+        btn.textContent = `已收尾 ${data.count || 0} 条`;
+        setTimeout(() => load(false), 600);
+      })
+    );
+  }
+  head.append(acts);
+  col.append(head);
+
+  const stack = el('div', 'stack');
+  if (group.chains.length) stack.append(...group.chains.map(renderCard));
+  else stack.append(el('p', 'col-empty', '这个会话今天没有条目。'));
+  col.append(stack);
+  return col;
+}
+
+/** 会话筛选：超过两个会话才出现，点一下只看这个群。 */
+function renderChatChips(groups) {
+  if (groups.length <= 2) {
+    $chats.hidden = true;
+    $chats.replaceChildren();
+    return;
+  }
+  $chats.hidden = false;
+  const make = (text, key) => {
+    const btn = el('button', `tab${key === chatFilter ? ' is-on' : ''}`, text);
+    btn.type = 'button';
+    btn.addEventListener('click', () => {
+      chatFilter = chatFilter === key ? '' : key;
+      render();
+    });
+    return btn;
+  };
+  const all = payload?.chains?.length ?? 0;
+  $chats.replaceChildren(make(`全部（${all}）`, ''), ...groups.map((g) => make(g.name || g.label, g.key)));
+}
+
 function render() {
   if (!payload || !Array.isArray(payload.chains)) { updateEditUI(); return; }
   $label.textContent = `今日台账 · ${payload.label}`;
@@ -224,8 +342,16 @@ function render() {
   $refineAll.hidden = editMode || open === 0;
   if (!refineArmed) $refineAll.textContent = `全部精修（${open}）`;
 
-  const rows = payload.chains.filter((c) => filter === 'all' || c.status === filter);
-  $list.replaceChildren(...rows.map(renderCard));
+  const baseRows = payload.chains.filter((c) => filter === 'all' || c.status === filter);
+  const groups = chatGroups(baseRows);
+  if (chatFilter && !groups.some((g) => g.key === chatFilter)) chatFilter = '';
+  renderChatChips(groups);
+  const rows = chatFilter ? baseRows.filter((c) => c.chatKey === chatFilter) : baseRows;
+  const shownGroups = chatFilter ? chatGroups(rows) : groups;
+
+  const board = el('div', 'board');
+  board.append(...shownGroups.map(renderColumn));
+  $list.replaceChildren(board);
   $empty.hidden = rows.length > 0;
   $empty.textContent = payload.chains.length ? '这个筛选下没有条目。' : '今天还没有记下任何事。';
   updateEditUI();

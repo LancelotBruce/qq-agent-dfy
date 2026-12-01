@@ -1,0 +1,57 @@
+{
+  "id": "fish-find-chicken",
+  "name": "某群友找鸡",
+  "version": "1.2.0",
+  "apiVersion": 1,
+  "category": "media",
+  "description": "群友引用一张图、再发 /某群友找鸡，机器人直接把「这人是谁、账号在哪」发进群。全程不经过模型，不花 token。常用 SauceNAO 和谷歌 Lens 两个引擎反查，一般 40–90 秒出结果。",
+  "author": "小鲸鱼原作 · 本地适配加固",
+  "enabledByDefault": true,
+  "capabilities": [],
+  "permissions": ["qq.send", "ui.panel"],
+  "requires": [],
+  "settings": {
+    "enabled": true,
+    "useSaucenao": true,
+    "useLens": true,
+    "slowNotice": true,
+    "sendOnMiss": true
+  },
+  "configSchema": {
+    "enabled": {
+      "type": "boolean",
+      "label": "启用 /某群友找鸡",
+      "description": "关掉后指令不再响应，其余功能不受影响。"
+    },
+    "useLens": {
+      "type": "boolean",
+      "label": "谷歌 Lens（找人主力）",
+      "description": "认人最有用，但慢，单次约 20–60 秒，需要机器能上外网。"
+    },
+    "useSaucenao": {
+      "type": "boolean",
+      "label": "SauceNAO（查原图）",
+      "description": "约 2 秒返回，对插画、原图有效，真人照命中率低。"
+    },
+    "slowNotice": {
+      "type": "boolean",
+      "label": "超过 30 秒补一句进度",
+      "description": "搜索偏慢时在群里再回一句「还在跑」，免得群友以为机器人没反应。"
+    },
+    "sendOnMiss": {
+      "type": "boolean",
+      "label": "查不到也回一句",
+      "description": "没有可确认账号时也说明一句，而不是完全不吭声。"
+    }
+  },
+  "prompt": {
+    "sections": [
+      {
+        "id": "fish-find-chicken-note",
+        "title": "某群友找鸡",
+        "priority": 44,
+        "content": "「/某群友找鸡」由插件自动反查并发群，你别动手、别追问、别假装会；别人用别的话问这图是谁，你正常答。"
+      }
+    ]
+  }
+}

@@ -1,7 +1,20 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// DeepSeek 余额 / 当日用量查询 · v1.9.0
+// 余额 / 当日用量查询 · v1.10.0
 //
-// v1.9.0（本版）：
+// v1.10.0（本版）：做成多平台通用。余额分三路走：
+//   ① 有公开余额接口的直接查（DeepSeek /user/balance、硅基流动 /user/info、
+//      OpenRouter /credits、Kimi /users/me/balance，路径各带候选）；
+//   ② 已知没有接口的（星辰 MaaS、智谱、百炼、火山、混元、OpenAI、Anthropic、
+//      Gemini、本地 Ollama）走本地账本，按供应商统计 token；
+//   ③ 没登记过的平台自动按常见路径探测一次，命中就记进
+//      data-v05\deepseek-balance-endpoints.json，下次直接用。
+//
+// v1.9.2：主用换成「免费额度型」供应商（电信星辰 MaaS）后，那类平台
+//   没有余额接口（实测 /v1 下十几个路径全 404，只开放 models 与 chat），
+//   所以余额分支按当前主用 provider 分流：DeepSeek 走官方 /user/balance，
+//   星辰走本地账本（按供应商统计已用 token / 额度剩余），并附一行 DeepSeek 备用余额。
+//
+// v1.9.0：
 //   · 修「主人被判成不是主人」：一批触发消息里可能混进别人的发言（比如你 @ 我
 //     问余额，同一批里还有别人发的图片），旧逻辑取「最后一条」的发送者，会取到
 //     别人。现在改成「谁 @ 我，谁才是提问的人」——只拿 @ 我的那几条的发送者比。
@@ -15,6 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBalanceClient } from './balance-api.js';
+import { resolveAdapter, fetchAdapter, probeAdapter, formatApiResult, genericLines } from './providers.js';
 
 const TOOL_MAIN = 'deepseek_balance_query';
 const DEFAULT_OWNER = '1000000000';
@@ -67,7 +81,7 @@ export function setup(api) {
 
   api.registerTool({
     id: TOOL_MAIN,
-    name: 'DeepSeek余额/用量',
+    name: '余额/用量',
     description: '查 DeepSeek 余额（人民币，充值+赠送）或当日用量（花费、token、次数、缓存命中）。有人说「余额」「还剩多少钱」「用量」「今天花了多少」就直接调，别自行判断对方是不是主人——工具内部按 QQ 判定并把结果发到当前会话。群里这条 @ 的不是我（@ 的是别的机器人）时保持沉默是预期。',
     category: 'utility',
     icon: '💰',
@@ -95,17 +109,16 @@ export function setup(api) {
       try {
         if (wantsUsage) {
           const usage = await getTodayUsage();
-          const text = fmtUsage(usage);
+          const text = fmtUsage(usage, { free: isFreeLedgerProvider(currentProvider()) });
           await say(ctx, chatKey, text);
           return { content: `${text}\n（以上已直接发到当前会话，不要再重复发一遍。）`, _cardSent: true };
         }
 
-        const client = clientOf();
-        const info = await client.getBalance(false);
-        const text = client.format(info);
+        const prov = currentProvider();
+        const { text, info } = await balanceText(prov);
         await say(ctx, chatKey, text);
 
-        const low = lowBalanceHit(info);
+        const low = info ? lowBalanceHit(info) : null;
         if (low) {
           const coolMs = (Number((cfg() || {}).beggarCooldownMin) || 120) * 60000;
           if (Date.now() - readBeggarAt() >= coolMs) {
@@ -270,12 +283,202 @@ async function say(ctx, chatKey, text) {
   throw new Error('当前核心没有可用的发送接口（既无 ctx.send 也无 ctx.sender）');
 }
 
+// ── 余额总入口：有接口的直接查，没接口的给账本，没登记过的探一次 ────────────
+
+const ENDPOINT_CACHE_PATH = path.join(DATA_DIR, 'deepseek-balance-endpoints.json');
+
+function providerKeyOf(prov) {
+  return `${String(prov.id || '')}|${String(prov.baseUrl || '')}`;
+}
+
+function readEndpointCache() {
+  try { return JSON.parse(fs.readFileSync(ENDPOINT_CACHE_PATH, 'utf8')) || {}; } catch { return {}; }
+}
+
+function writeEndpointCache(obj) {
+  try { fs.writeFileSync(ENDPOINT_CACHE_PATH, JSON.stringify(obj), 'utf8'); } catch (error) {
+    warn(`写接口探测缓存失败：${error?.message ?? error}`);
+  }
+}
+
+function keyOf(prov) {
+  const keys = coreCfg()?.dshProviderKeys || {};
+  const byId = String(keys[prov.id] || '').trim();
+  if (byId) return byId;
+  const settingsKey = String((cfg() || {}).apiKey || '').trim();
+  if (settingsKey && /deepseek/i.test(`${prov.id} ${prov.baseUrl}`)) return settingsKey;
+  return String(coreCfg()?.api?.apiKey || '').trim();
+}
+
+export async function balanceText(prov) {
+  const resolved = resolveAdapter(prov);
+  const display = providerDisplayName(prov) || resolved.name || prov.id || '当前平台';
+  const key = keyOf(prov);
+
+  // ① 有公开余额接口的平台
+  if (resolved.kind === 'api') {
+    try {
+      const { data } = await fetchAdapter(prov, resolved.adapter, key);
+      const body = formatApiResult(resolved.adapter, data);
+      return {
+        text: [`${display} 余额：`, ...body].join('\n'),
+        info: resolved.adapter.id === 'deepseek' ? data : null,
+      };
+    } catch (error) {
+      warn(`${display} 余额接口没查通：${error?.message ?? error}`);
+      return {
+        text: await freeProviderText(prov, { headNote: `余额接口没查通（${error?.message ?? error}），先给本地账本：` }),
+        info: null,
+      };
+    }
+  }
+
+  // ② 已知没有公开接口 → 账本
+  if (resolved.kind === 'ledger') return { text: await freeProviderText(prov), info: null };
+
+  // ③ 没登记过的平台 → 探一次，命中的路径记到本地缓存
+  const cache = readEndpointCache();
+  const ck = providerKeyOf(prov);
+  const cached = cache[ck];
+  if (cached?.kind === 'api' && cached.path) {
+    try {
+      const { data } = await fetchAdapter(prov, { paths: [cached.path], baseUrl: cached.origin }, key);
+      return {
+        text: [`${display} 余额（用之前探测到的接口 ${cached.path}）：`, ...formatApiResult({ format: genericLines }, data)].join('\n'),
+        info: null,
+      };
+    } catch { /* 缓存失效，下面重新探 */ }
+  }
+
+  const probed = await probeAdapter(prov, key);
+  if (probed) {
+    cache[ck] = { kind: 'api', origin: probed.baseUrl, path: probed.paths?.[0] || '', at: Date.now() };
+    writeEndpointCache(cache);
+    try {
+      const { data } = await fetchAdapter(prov, probed, key);
+      return {
+        text: [`${display} 余额（探测到 ${probed.paths?.[0] || '接口'}）：`, ...formatApiResult(probed, data)].join('\n'),
+        info: null,
+      };
+    } catch { /* 探到了但复读失败，落到账本 */ }
+  } else {
+    cache[ck] = { kind: 'ledger', at: Date.now() };
+    writeEndpointCache(cache);
+  }
+  return {
+    text: await freeProviderText(prov, { headNote: '这家平台没有可用的余额接口（已自动探测过一轮），只能按本地消耗记账：' }),
+    info: null,
+  };
+}
+
+// ── 当前主用供应商 & 「免费额度型」平台的本地账本 ──────────────────────────
+
+function currentProvider() {
+  const core = coreCfg();
+  return {
+    id: String(core?.api?.provider || '').trim(),
+    baseUrl: String(core?.api?.baseUrl || '').trim(),
+  };
+}
+
+/** 这家平台没有余额接口，只能按本地统计记账（电信星辰 MaaS 一类）。 */
+function isFreeLedgerProvider(prov) {
+  const mode = String((cfg() || {}).freeProviderMode || '').trim();
+  if (mode === 'off') return false;
+  if (mode === 'on') return true;
+  return resolveAdapter(prov).kind !== 'api';
+}
+
+function providerDisplayName(prov) {
+  const core = coreCfg();
+  const list = Array.isArray(core?.providers) ? core.providers : [];
+  const hit = list.find((x) => String(x?.id || '').toLowerCase() === prov.id.toLowerCase());
+  return String(hit?.displayName || hit?.id || prov.id || '当前模型');
+}
+
+async function coreGet(pathQuery) {
+  const core = coreCfg();
+  const port = Number(core?.server?.port) || 3210;
+  const token = String(core?.server?.token || '').trim();
+  const url = `http://127.0.0.1:${port}${pathQuery}`
+    + (token ? `${pathQuery.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}` : '');
+  const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  if (data && data.ok === false) throw new Error(String(data.error || '接口返回异常'));
+  return data;
+}
+
+async function providerUsageRows(range) {
+  const data = await coreGet(`/api/usage/breakdown?by=provider&range=${encodeURIComponent(range)}`);
+  return Array.isArray(data?.rows) ? data.rows : [];
+}
+
+function pickProviderRow(rows, prov) {
+  const id = String(prov.id || '').toLowerCase();
+  if (!id) return null;
+  const hit = rows.find((r) => String(r?.key || '').toLowerCase() === id);
+  if (hit) return hit;
+  return rows.find((r) => String(r?.label || '').toLowerCase().includes(id)) || null;
+}
+
+export async function freeProviderText(prov, opts = {}) {
+  const name = providerDisplayName(prov);
+  const model = String(coreCfg()?.api?.model || '').trim();
+  const quota = Math.max(0, Number((cfg() || {}).freeQuotaTokens) || 0);
+  const isCurrent = String(coreCfg()?.api?.provider || '').toLowerCase() === String(prov.id || '').toLowerCase();
+  const title = isCurrent && model && !name.toLowerCase().includes(model.toLowerCase()) ? `${name}（${model}）` : name;
+
+  const lines = [`${title} 余额：`];
+  lines.push(opts.headNote || '这家平台没开放余额接口，页面上的额度只能到控制台看，我这边按实际消耗给你记账：');
+
+  let all = null;
+  try { all = pickProviderRow(await providerUsageRows('all'), prov); } catch (error) { warn(`读累计用量失败：${error?.message ?? error}`); }
+  const used = Number(all?.totalTokens) || 0;
+
+  if (all) {
+    let line = `累计已用 ${fmtWan(used)} tokens`;
+    if (quota > 0) {
+      const left = Math.max(0, quota - used);
+      const pct = (left / quota) * 100;
+      line += ` · 额度 ${fmtWan(quota)}（约剩 ${fmtWan(left)}，${pct >= 99.9 ? pct.toFixed(2) : pct >= 10 ? String(Math.round(pct)) : pct.toFixed(1)}%）`;
+    }
+    lines.push(line);
+    lines.push(`累计调用 ${Math.round(Number(all.exactCalls) || 0)} 次`);
+  } else {
+    lines.push('累计用量暂时读不到（统计接口没返回这家供应商）。');
+  }
+
+  let today = null;
+  try {
+    today = pickProviderRow(await providerUsageRows('today'), prov);
+    if (!today) today = pickProviderRow(await providerUsageRows('24h'), prov);
+  } catch { /* 今日读不到就跳过 */ }
+  if (today) {
+    const t = Number(today.totalTokens) || 0;
+    const c = Number(today.completionTokens) || 0;
+    lines.push(`今天 ${fmtWan(t)} tokens（输出 ${fmtWan(c)}）· ${Math.round(Number(today.exactCalls) || 0)} 次调用`);
+  }
+
+  // 备用号（DeepSeek 官方余额）顺带报一行，省得再问一次
+  try {
+    const client = clientOf();
+    const info = await client.getBalance(false);
+    const infos = Array.isArray(info?.balance_infos) ? info.balance_infos : [];
+    const cny = infos.find((b) => String(b?.currency || '').toUpperCase() === 'CNY') || infos[0];
+    if (cny) lines.push(`DeepSeek 备用号余额：¥${cny.total_balance ?? '--'}`);
+  } catch (error) { warn(`备用号余额查询失败（不影响主结果）：${error?.message ?? error}`); }
+
+  return lines.join('\n');
+}
+
 // ── 客户端构建：Key 优先取插件设置，空则读核心 config.json ────────────────
 
 function clientOf() {
   const settings = cfg() || {};
   let key = String(settings.apiKey || '').trim();
-  if (!key) key = String(coreCfg()?.api?.apiKey || '').trim();
+  if (!key) key = String(coreCfg()?.dshProviderKeys?.['deepseek-cloud'] || '').trim();
+  if (!key && /deepseek/i.test(currentProvider().id)) key = String(coreCfg()?.api?.apiKey || '').trim();
   return createBalanceClient({
     apiKey: key,
     baseUrl: String(settings.baseUrl || ''),
@@ -351,9 +554,10 @@ function todayKeyOf(d = new Date()) {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 
-export function fmtUsage(data) {
+export function fmtUsage(data, opts = {}) {
   const t = data?.totals || {};
   const day = String(data?.days?.[0]?.day || todayKeyOf());
+  const free = opts.free === true;
   const lines = [`今日用量（${day}）：`];
 
   const cost = Number(t.cost) || 0;
@@ -361,18 +565,28 @@ export function fmtUsage(data) {
   const off = Number(t.offPeakCost) || 0;
   let money = `花费 ¥${cost.toFixed(2)}`;
   if (Number(t.peakTokens) > 0 && peak > 0) money += `（高峰 ¥${peak.toFixed(2)} / 闲时 ¥${off.toFixed(2)}）`;
-  lines.push(money);
 
   const hit = Number(t.cacheHitRate) || 0;
-  lines.push(`Token 输入 ${fmtWan(t.promptTokens)} / 输出 ${fmtWan(t.completionTokens)} · 缓存命中 ${(hit * 100).toFixed(0)}%`);
-  lines.push(`调用 ${Math.round(Number(t.runs) || 0)} 次 · 联网搜索 ${Math.round(Number(data?.searchCount ?? data?.totals?.webSearchCount ?? 0))} 次`);
+  const tokenLine = `Token 输入 ${fmtWan(t.promptTokens)} / 输出 ${fmtWan(t.completionTokens)} · 缓存命中 ${(hit * 100).toFixed(0)}%`;
+  const callLine = `调用 ${Math.round(Number(t.runs) || 0)} 次 · 联网搜索 ${Math.round(Number(data?.searchCount ?? data?.totals?.webSearchCount ?? 0))} 次`;
+
+  if (free) {
+    // 免费额度平台不计费，token 与调用数先行，折算金额只作参考放最后
+    lines.push(tokenLine);
+    lines.push(callLine);
+  } else {
+    lines.push(money);
+    lines.push(tokenLine);
+    lines.push(callLine);
+  }
 
   const chats = (Array.isArray(data?.chats) ? data.chats : [])
     .filter((c) => (Number(c?.cost) || 0) > 0)
     .slice(0, 3);
-  if (chats.length) {
+  if (chats.length && !free) {
     lines.push('花费分布：' + chats.map((c) => `${chatLabel(c.key)} ¥${(Number(c.cost) || 0).toFixed(2)}`).join(' · '));
   }
+  if (free) lines.push(`免费额度不计费，按官方价折算约 ¥${cost.toFixed(2)}，仅供参考。`);
   return lines.join('\n');
 }
 

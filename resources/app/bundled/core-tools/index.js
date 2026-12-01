@@ -141,7 +141,7 @@ export default {
         properties: {
           summary: { type: 'string', description: '本轮小结（≤300 字，可省）' },
           reason: { type: 'string', description: '结束原因（如"说完了""话题结束"）' },
-          activeTopic: { type: 'string', description: '想继续深聊的话题（≤60 字）' },
+          activeTopic: { type: 'string', description: '想继续深聊的话题（≤60 字，写清主角和对象，例如“和示例用户聊毒大米，梗指向天翼AI”）' },
         },
         required: [],
       },

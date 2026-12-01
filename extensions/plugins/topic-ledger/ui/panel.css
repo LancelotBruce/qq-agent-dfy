@@ -41,6 +41,47 @@ main { padding: 16px 18px 28px; }
 
 .list { display: flex; flex-direction: column; gap: 8px; }
 
+/* 两群并列：按会话分列，列宽自适应（2 个正好左右、3 个宽屏排三列、窄屏自动换行） */
+.board {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  gap: 10px;
+  align-items: start;
+}
+.col {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md, 10px);
+  background: color-mix(in srgb, var(--surface2, var(--surface)) 45%, transparent);
+  padding: 8px 9px 10px;
+  min-width: 0;
+}
+.col-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 2px 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.col-title { font-size: 13px; font-weight: 600; }
+.col-id { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.col-count { font-size: 11px; color: var(--muted); }
+.col-acts { margin-left: auto; display: flex; gap: 6px; }
+.btn.col-btn { padding: 2px 9px; font-size: 11px; border-radius: 999px; }
+.btn.col-btn.refine { color: var(--accent); border-color: var(--accent); background: transparent; }
+.btn.col-btn.refine:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.btn.col-btn.refine.is-armed { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.btn.col-btn.force { color: var(--muted); }
+.btn.col-btn.force:hover { color: var(--bad, #c0392b); border-color: var(--bad, #c0392b); }
+.btn.col-btn.force.is-armed { color: var(--bad, #c0392b); border-color: var(--bad, #c0392b); }
+.stack { display: flex; flex-direction: column; gap: 8px; }
+.col-empty { margin: 6px 2px 2px; font-size: 12px; color: var(--muted); }
+
+.chats { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 10px; }
+.chats .tab { border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; }
+.chats .tab.is-on { border-color: var(--accent); }
+
 .card {
   border: 1px solid var(--line);
   border-radius: var(--r-md, 10px);
@@ -50,7 +91,7 @@ main { padding: 16px 18px 28px; }
 .card.open { border-left: 3px solid var(--accent); }
 .card.closed { border-left: 3px solid var(--line); }
 
-.row { display: flex; align-items: baseline; gap: 8px; }
+.row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .seq { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .title { font-size: 14px; font-weight: 600; }
 .when { margin-left: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }

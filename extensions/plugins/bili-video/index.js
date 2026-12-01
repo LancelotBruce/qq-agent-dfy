@@ -87,6 +87,7 @@ export function setup(api) {
   log = (m) => { api.log(m); writeFileLog('INFO', m); };
   warn = (m) => { api.warn(m); writeFileLog('WARN', m); };
   registerTools(api);
+  initProgressFile();
 }
 
 /**
@@ -578,6 +579,50 @@ function senderAllowed(payload = {}, { strict = false } = {}) {
  * 再把文案作为 segments 交回内核 —— provider 的 await 都在内核发送之前完成，
  * 顺序天然是"视频 → 文案"。
  */
+// ── 插件工作进度上报（供「插件工作进度」面板聚合）─────────────────────────
+// 约定：每个插件把状态写到 data-v05/plugin-progress/<插件id>.json，
+// 面板只读这个目录，跨插件不用互相调用，也不会因为某个插件挂了就整块空白。
+const PROGRESS_FILE = path.join(DATA_DIR, 'plugin-progress', 'bili-video.json');
+const PROGRESS_ID = 'bili-video';
+const PROGRESS_NAME = 'B站视频转发';
+
+/** 插件一加载就把状态文件建出来，面板上这一行才不会是空白。 */
+function initProgressFile() {
+  try {
+    fs.mkdirSync(path.dirname(PROGRESS_FILE), { recursive: true });
+    if (!fs.existsSync(PROGRESS_FILE)) {
+      fs.writeFileSync(
+        PROGRESS_FILE,
+        JSON.stringify({ id: PROGRESS_ID, name: PROGRESS_NAME, updatedAt: Date.now(), running: [], history: [] }),
+        'utf8'
+      );
+    }
+  } catch { /* 忽略 */ }
+}
+
+function reportProgress(chatKey, startedAt, stage, done = false) {
+  if (!startedAt) return;
+  try {
+    fs.mkdirSync(path.dirname(PROGRESS_FILE), { recursive: true });
+    let cur = {};
+    try { cur = JSON.parse(fs.readFileSync(PROGRESS_FILE, 'utf8')); } catch { /* 首次写 */ }
+    const now = Date.now();
+    const key = String(startedAt);
+    const other = (Array.isArray(cur.running) ? cur.running : []).filter((x) => x.key !== key);
+    const history = Array.isArray(cur.history) ? cur.history : [];
+    if (done) {
+      history.unshift({ chatKey, startedAt, elapsedMs: now - startedAt, outcome: stage });
+    } else {
+      other.push({ key, chatKey, startedAt, stage });
+    }
+    fs.writeFileSync(
+      PROGRESS_FILE,
+      JSON.stringify({ id: PROGRESS_ID, name: PROGRESS_NAME, updatedAt: now, running: other, history: history.slice(0, 20) }),
+      'utf8'
+    );
+  } catch { /* 进度写不进去不影响转发 */ }
+}
+
 async function claimFor05({ chatKey, text, signal, entry } = {}) {
   if (!senderAllowed({ entry }, { strict: true })) {
     log(`链接来自白名单外的 ${senderIdOf({ entry }) || '未知发送者'}，跳过转发`);
@@ -588,22 +633,33 @@ async function claimFor05({ chatKey, text, signal, entry } = {}) {
   const url = (body.match(/https?:\/\/(?:www\.)?(?:bilibili\.com|b23\.tv)\/[^\s"'<>]+/i) || [])[0];
   if (!url) return { status: 'skip' };
 
-  return serializeShare(async () => {
+  const t0 = Date.now();
+  let outcome = '已结束';
+  reportProgress(chatKey, t0, '解析并下载视频');
+  try {
+    const result = await serializeShare(async () => {
     try {
       const prep = await prepareVideo(url);
       if (prep.skip) return { status: 'skip' };
       if (!prep.ok) {
+        outcome = '视频不可用';
         return { segments: [{ type: 'text', text: prep.text || `${prep.friendly || '这个 B 站视频我没转发成功'} ${url}` }] };
       }
-      if (prep.degraded) return { segments: [{ type: 'text', text: prep.text }] };
+      if (prep.degraded) {
+        outcome = '降级为只发文案';
+        return { segments: [{ type: 'text', text: prep.text }] };
+      }
+      reportProgress(chatKey, t0, '上传视频到群');
 
       const send = typeof apiRef?.send === 'function' ? apiRef.send.bind(apiRef) : null;
       if (!send) {
         warn('0.5 发送通道不可用，降级为只发文案');
+        outcome = '降级为只发文案';
         return { segments: [{ type: 'text', text: `${prep.caption}\n（视频没发出去：拿不到 0.5 发送通道）` }] };
       }
       await send(chatKey, [{ type: 'video', file: prep.filePath }], { signal });
       log(`已转发《${prep.title}》（${prep.quality}，${(prep.bytes / 1048576).toFixed(1)}MB）`);
+      outcome = '已转发';
       return { segments: [{ type: 'text', text: `${prep.caption}\n\n（本鲸转发的~ 视频在这↑）` }] };
     } catch (error) {
       const msg = String(error?.message ?? error);
@@ -613,9 +669,15 @@ async function claimFor05({ chatKey, text, signal, entry } = {}) {
         warn(`发送失败：${msg}`);
       }
       // 认领了就得给群友一个交代：视频发不出去至少把链接发出去，不静默失败
+      outcome = '转发失败';
       return { segments: [{ type: 'text', text: `这个 B 站视频我没转发成功，链接给你：${url}` }] };
     }
-  });
+    });
+    if (result?.status === 'skip') outcome = '已跳过';
+    return result;
+  } finally {
+    reportProgress(chatKey, t0, outcome, true);
+  }
 }
 
 // ── 能力提供者 ────────────────────────────────────────────────────────────

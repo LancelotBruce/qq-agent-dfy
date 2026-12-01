@@ -1,11 +1,11 @@
 {
   "id": "deepseek-balance",
-  "name": "DeepSeek余额查询",
-  "version": "1.9.1",
+  "name": "余额查询（多平台）",
+  "version": "1.10.0",
   "apiVersion": 1,
   "category": "utility",
   "author": "本地自建",
-  "description": "【功能】\n查 DeepSeek API 账户余额与当日用量，只有一个工具 deepseek_balance_query：主人问「余额 / 还剩多少钱 / 钱够不够 / 话费」→ 报余额（CNY 总额、充值、赠送三行）；主人问「用量 / 今天花了多少 / 用了多少 token」→ 报当天花费、token、调用次数、缓存命中。意图按触发消息原文自动分流，查完直接把结果发到当前会话。群里只认 @ 自己：这条消息 @ 的不是我（@ 的是群里另一个机器人）就彻底沉默。主人按「谁 @ 我谁才是提问的人」判定，同批混进别人的消息也不会顶替。余额见底时按冷却给模型一句卖萌讨饭许可，群里仍然只发余额本身。\n\n【怎么用】\n① 群里 @ 机器人 发「查余额」或「今日用量」；② 私聊直接发同样的话；③ 只有主人 QQ（默认 1000000000）能拿到数据，其他人一律拒答。API Key 留空时自动读核心 config.json 的 api.apiKey；余额带 10 分钟缓存（refreshMs）。乞讨相关：lowThreshold 填了就生效（默认 10 元），beggarCooldownMin 控制冷却，beggarTone 改撒娇语气。\n\n【更新记录】\nv1.9.1（2026-11-24）：求情不再塞固定句式。余额见底时只给「可以顺势讨一句」的许可（一句、不报数字），说什么由模型按人设自己发挥；beggarTone 只作风格倾向，留空即完全自由。\nv1.9.0（2026-11-21）：修「主人查余额被反问是不是主人」。触发一批消息里可能混进别人的发言（现场：id3385 主人「查余额@机器人」+ id3386 某用户「[图片]」），旧逻辑同批取最后一条发送者，被某用户顶替 → 现在只拿「@ 我」的那几条比 QQ 号；触发文本也优先取 @ 我的那条，避免别人的话把「余额/用量」意图串错。\nv1.8.0：0.5 接口适配（ctx.send 改 sendTextBatch 能力对象、触发消息从 store.recent + triggerEntryIds 取）、群里只认 @ 自己、余额见底给卖萌讨饭许可。\nv1.6.1：拒答文案细化，明确指出只有主人本人能查。\nv1.5.0：把 api-beggar 的乞讨行为并入，只在主动查余额那一刻判一次。\nv1.4.0：合并 api-beggar，本机唯一的余额入口。",
+  "description": "【功能】\n查 API 账户余额与当日用量，跨平台通用，只有一个工具 deepseek_balance_query：主人问「余额 / 还剩多少钱 / 钱够不够 / 话费」→ 报余额（CNY 总额、充值、赠送三行）；主人问「用量 / 今天花了多少 / 用了多少 token」→ 报当天花费、token、调用次数、缓存命中。意图按触发消息原文自动分流，查完直接把结果发到当前会话。群里只认 @ 自己：这条消息 @ 的不是我（@ 的是群里另一个机器人）就彻底沉默。主人按「谁 @ 我谁才是提问的人」判定，同批混进别人的消息也不会顶替。余额见底时按冷却给模型一句卖萌讨饭许可，群里仍然只发余额本身。\n\n【怎么用】\n① 群里 @ 机器人 发「查余额」或「今日用量」；② 私聊直接发同样的话；③ 只有主人 QQ（默认 1000000000）能拿到数据，其他人一律拒答。API Key 留空时自动读核心 config.json 的 api.apiKey；余额带 10 分钟缓存（refreshMs）。乞讨相关：lowThreshold 填了就生效（默认 10 元），beggarCooldownMin 控制冷却，beggarTone 改撒娇语气。\n换平台不用改配置：自动识别当前主用供应商——有公开余额接口的直接查金额，没有接口的按本地消耗记账，没登记过的平台会自动探测一次并记住（缓存 data-v05\\deepseek-balance-endpoints.json）。\n\n【更新记录】\nv1.10.0（2026-12-01）：做成多平台通用。余额分三路：①有公开接口的直接查（DeepSeek /user/balance、硅基流动 /user/info、OpenRouter /credits、Kimi /users/me/balance，每家带多个候选路径）；②已知没接口的走本地账本（电信星辰 MaaS、智谱 GLM、阿里百炼、火山方舟、腾讯混元、OpenAI、Anthropic、Gemini、本地 Ollama）；③没登记过的平台按常见余额路径自动探一轮，命中就记进 deepseek-balance-endpoints.json（按供应商+接口地址缓存），不命中才退账本。接口失败也会自动退账本并说明原因，不会一声不吭。\nv1.9.2（2026-12-01）：主用换成免费额度型供应商（电信星辰 MaaS / Xing4.1-Preview）后，余额按当前 provider 分流——DeepSeek 仍走官方 /user/balance；星辰这类平台实测没有余额接口（/v1 下十几个路径全 404，只开放 models 与 chat/completions），改为本地账本：按供应商统计累计/今日 token 与调用次数，用 freeQuotaTokens 算额度剩余，末行顺带报 DeepSeek 备用号余额。新增设置 freeProviderMode（auto/on/off）与 freeQuotaTokens。\nv1.9.1（2026-11-24）：求情不再塞固定句式。余额见底时只给「可以顺势讨一句」的许可（一句、不报数字），说什么由模型按人设自己发挥；beggarTone 只作风格倾向，留空即完全自由。\nv1.9.0（2026-11-21）：修「主人查余额被反问是不是主人」。触发一批消息里可能混进别人的发言（现场：id3385 主人「查余额@机器人」+ id3386 某用户「[图片]」），旧逻辑同批取最后一条发送者，被某用户顶替 → 现在只拿「@ 我」的那几条比 QQ 号；触发文本也优先取 @ 我的那条，避免别人的话把「余额/用量」意图串错。\nv1.8.0：0.5 接口适配（ctx.send 改 sendTextBatch 能力对象、触发消息从 store.recent + triggerEntryIds 取）、群里只认 @ 自己、余额见底给卖萌讨饭许可。\nv1.6.1：拒答文案细化，明确指出只有主人本人能查。\nv1.5.0：把 api-beggar 的乞讨行为并入，只在主动查余额那一刻判一次。\nv1.4.0：合并 api-beggar，本机唯一的余额入口。",
   "enabledByDefault": true,
   "permissions": [
     "qq.send",
@@ -19,7 +19,9 @@
     "ownerQQ": "1000000000",
     "lowThreshold": 0,
     "beggarCooldownMin": 120,
-    "beggarTone": ""
+    "beggarTone": "",
+    "freeProviderMode": "auto",
+    "freeQuotaTokens": 1000000000
   },
   "configSchema": {
     "apiKey": {
@@ -56,13 +58,23 @@
       "type": "string",
       "label": "乞讨语气",
       "description": "留空 = 完全自由发挥，模型按人设自己组织求情的话（默认如此，不套固定句式）。填了只作为风格倾向参考，不照抄。"
+    },
+    "freeProviderMode": {
+      "type": "string",
+      "label": "免费额度平台识别",
+      "description": "auto = 按当前主用供应商自动判断：有公开余额接口就直连查，没有就走本地账本；on = 一律按本地账本报；off = 只查 DeepSeek 官方余额。"
+    },
+    "freeQuotaTokens": {
+      "type": "number",
+      "label": "免费额度（tokens）",
+      "description": "平台活动给的总额度，用来算「约剩多少」。默认 1000000000（10 亿，2026-11-27~12-15 的 Xing4.1-Preview 免费活动）。填 0 = 只报已用、不算剩余。"
     }
   },
   "tools": [
     {
       "id": "deepseek_balance_query",
-      "name": "DeepSeek余额/用量",
-      "description": "查 DeepSeek 余额（人民币，充值+赠送）或当日用量（花费、token、次数、缓存命中）。有人问「余额 / 话费 / 鲸币 / 还剩多少钱 / 用量 / 今天花了多少 / 用了多少 token」就直接调用，不要自己判断对方是不是主人——工具内部按 QQ 号判定并直接发送结果。群里这条消息 @ 的不是我时，工具会保持沉默，这是预期行为。成功不要重发、不要改数字。"
+      "name": "余额/用量",
+      "description": "查当前主用模型的余额与用量，支持多平台。有人问「余额 / 还剩多少钱 / 额度 / 用量 / 今天花了多少 / token」就直接调用，不要自己判断对方是不是主人——工具内部按 QQ 号判定并直接发送结果。有公开余额接口的平台（DeepSeek、硅基流动、OpenRouter、Kimi）直接报金额；电信星辰这类免费额度平台没有接口，按本地统计报已用 token 与额度剩余；没登记的平台会自动探测一次。群里这条消息 @ 的不是我时保持沉默，是预期行为。"
     }
   ],
   "commandRoute": [

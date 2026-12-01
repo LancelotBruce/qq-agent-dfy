@@ -1,0 +1,75 @@
+/* 插件工作进度 · 控制台面板（某群友找鸡上报，汇总 B站视频转发 / 小黑盒转发） */
+:root {
+  --bg: #14161a;
+  --card: #1c1f25;
+  --line: #2a2f38;
+  --text: #e8eaee;
+  --muted: #9aa1ae;
+  --accent: #7ad1a0;
+  --warn: #e2b04a;
+  --bad: #e0796f;
+  color-scheme: dark light;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); }
+body { font: 14px/1.5 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }
+main { padding: 18px 20px 26px; max-width: 980px; margin: 0 auto; }
+
+.head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
+.eyebrow { font-size: 11px; letter-spacing: .14em; color: var(--muted); margin-bottom: 4px; }
+h2 { margin: 0; font-size: 20px; font-weight: 650; }
+h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.muted { color: var(--muted); font-size: 12px; margin-top: 4px; }
+.head-actions { display: flex; align-items: center; gap: 8px; }
+
+.badge { font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); }
+.badge.idle { color: var(--muted); }
+.badge.hot { color: #10130f; background: var(--accent); border-color: var(--accent); font-weight: 600; }
+
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }
+.card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+
+.btn { font: inherit; font-size: 12px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--text); cursor: pointer; }
+.btn.ghost:hover { border-color: var(--accent); color: var(--accent); }
+
+.sources { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.src { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.src-busy { border-color: #3a5d4a; background: linear-gradient(180deg, #1d2620, #1c1f25); }
+.src-name { font-size: 13px; font-weight: 600; }
+.src-state { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.src-busy .src-state { color: var(--accent); }
+.src-hint { font-size: 11px; color: var(--muted); margin-top: 6px; opacity: .8; }
+
+.running { border-color: #33513f; background: linear-gradient(180deg, #1d2620, #1c1f25); }
+.hidden { display: none !important; }
+.run-top { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; }
+.run-label { font-size: 11px; letter-spacing: .1em; color: var(--accent); }
+.run-chat { font-size: 15px; font-weight: 600; margin-top: 2px; }
+.run-clock { font-size: 26px; font-weight: 650; color: var(--accent); }
+.run-clock small { font-size: 12px; color: var(--muted); margin-left: 2px; }
+
+.bar { height: 8px; border-radius: 999px; background: #23272e; overflow: hidden; margin: 12px 0 8px; }
+.bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #4b9f76, var(--accent)); transition: width .4s ease; }
+
+.run-bottom { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--muted); }
+.engines { display: flex; gap: 8px; }
+.eng { padding: 1px 8px; border-radius: 6px; border: 1px solid var(--line); font-size: 11px; }
+.eng.done { color: var(--accent); border-color: #3a5d4a; }
+.eng.fail { color: var(--bad); border-color: #5d3a38; }
+.eng.run { color: var(--warn); border-color: #5d4d38; }
+
+.history { display: flex; flex-direction: column; }
+.empty { color: var(--muted); font-size: 13px; padding: 18px 4px; }
+.empty code { background: #23272e; padding: 1px 6px; border-radius: 5px; }
+
+.row { display: grid; grid-template-columns: 92px 1fr 70px 96px; gap: 10px; align-items: center; padding: 9px 2px; border-top: 1px solid var(--line); font-size: 13px; }
+.row:first-child { border-top: none; }
+.row .t { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.row .chat { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .dur { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.row .out { font-size: 12px; }
+.out.ok { color: var(--accent); }
+.out.miss { color: var(--muted); }
+.out.bad { color: var(--bad); }
+
+.foot { margin-top: 6px; }

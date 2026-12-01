@@ -17,6 +17,7 @@ import * as S from './lib/state.js';
 import { draftChain, patchChain, refineChain, dbg } from './lib/model.js';
 import { writeMemory } from './lib/memory.js';
 import { runBackfill, backfillStatus } from './lib/backfill.js';
+import * as N from './lib/names.js';
 
 const DEFAULTS = {
   enabled: true,
@@ -441,9 +442,18 @@ async function tick(why = 'timer') {
 // ── 视图 ────────────────────────────────────────────────────────────
 const STATUS_CN = { open: '进行中', closed: '已收尾', frozen: '已封版' };
 
+function chatName(chatKey) {
+  const kind = chatKindOf(chatKey);
+  const id = chatIdOf(chatKey);
+  return (kind === 'private' ? N.friendName(id) : N.groupName(id)) || '';
+}
+
 function chatLabel(chatKey) {
   const kind = chatKindOf(chatKey);
-  return kind === 'private' ? `私聊 ${chatIdOf(chatKey)}` : `群 ${chatIdOf(chatKey)}`;
+  const id = chatIdOf(chatKey);
+  const base = kind === 'private' ? '私聊' : '群';
+  const name = chatName(chatKey);
+  return name ? `${name}（${base} ${id}）` : `${base} ${id}`;
 }
 
 function listLine(c) {
@@ -528,6 +538,8 @@ function panelPayload() {
         statusText: STATUS_CN[c.status] || c.status,
         chatKey: c.chatKey,
         chatLabel: chatLabel(c.chatKey),
+        chatName: chatName(c.chatKey),
+        chatId: chatIdOf(c.chatKey),
         start: S.clockOf(c.startTs),
         end: S.clockOf(c.lastTs),
         startTs: c.startTs,
@@ -879,6 +891,7 @@ function registerCommand(a) {
 export function setup(a) {
   api = a;
   try { fs.mkdirSync(LEDGER_ROOT, { recursive: true }); } catch { /* ignore */ }
+  try { N.init(log, warn); } catch (error) { warn('会话名字初始化失败：', error?.message ?? error); }
   ensureState();
   try { registerTools(a); } catch (error) {
     warn('注册台账工具失败：', error?.message ?? error);
@@ -901,6 +914,7 @@ export function activate() {
 export function deactivate() {
   if (timer) { clearInterval(timer); timer = null; }
   if (bootTimer) { clearTimeout(bootTimer); bootTimer = null; }
+  try { N.stop(); } catch { /* ignore */ }
 }
 
 export const hooks = {

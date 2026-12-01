@@ -33,6 +33,25 @@ function untilAborted(run, signal) {
   });
 }
 
+// ---------- 超大图片降级：摘掉媒体再重试一次 ----------
+// 网关对单边 >8192 像素的图直接 400（实测群里一张 522×8758 的长截图把整轮打成哑火）。
+// 这里只做保命：把 image_url / video_url 部件摘掉、留一句说明，让文字这轮能正常聊完。
+function stripMediaParts(body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : null;
+  if (!messages) return null;
+  let removed = 0;
+  const next = messages.map((m) => {
+    if (!m || !Array.isArray(m.content)) return m;
+    const kept = m.content.filter((p) => {
+      if (p?.type === 'image_url' || p?.type === 'video_url') { removed += 1; return false; }
+      return true;
+    });
+    if (kept.length === m.content.length) return m;
+    return { ...m, content: kept.length ? kept : [{ type: 'text', text: '（有图片超过尺寸上限，本轮已略过）' }] };
+  });
+  return removed ? { ...body, messages: next } : null;
+}
+
 // ---------- isRetryableError（06c §3.4）----------
 const NOT_RETRY_HTTP = new Set([401, 400, 403, 404, 405, 409, 413, 422, 421]);
 export function isRetryableError(error) {
@@ -345,6 +364,7 @@ export async function chatCompletion(args) {
   const doFetch = fetchFn;
   let degraded = false;
   let degradeNote = null;
+  let mediaFallback = false;
   let receivedResult = null;
   let streamFallback=false,streamOptionsFallback=false,cacheKeyFallback=false;
   const progress=value=>{if(controller.signal.aborted)return;try{args.onDelta?.(value);}catch{/* Display observers cannot replay or fail a paid model request. */}};
@@ -383,6 +403,15 @@ export async function chatCompletion(args) {
           streamOptionsFallback=true;const next={...reqBody};delete next.stream_options;return attemptOnce(next);
         }
         if(!streamFallback){streamFallback=true;const next={...reqBody,stream:false};delete next.stream_options;return attemptOnce(next);}
+      }
+      // 图片超尺寸：整轮 400，先摘媒体重试，别让一张长图把话憋回去。
+      if (!mediaFallback && res.status === 400 && /image is too large|too large to process|image.*dimension|at most \d+ pixels/i.test(text)) {
+        const stripped = stripMediaParts(reqBody);
+        if (stripped) {
+          mediaFallback = true; degraded = true; degradeNote = '图片超出模型尺寸上限，已摘掉媒体重试';
+          log.warn?.('[llm] 图片超出尺寸上限，摘掉媒体重试一次');
+          return attemptOnce(stripped);
+        }
       }
       // 400/422 参数被拒的一次性降级重试（06c §3.7）
       if ((res.status === 400 || res.status === 422) && !degraded) {
