@@ -485,6 +485,14 @@ export function normalizeContent(raw) {
     .toLowerCase();
 }
 
+// ── 合并阈值（要改口径只动这两个数；sameImpression 与 explainSame 共用）──
+// TRI_RATIO  ：3-gram 共享 ≥2 个，且重合占较短句的比例
+// JACCARD_MIN：2-gram Jaccard。0.72 → 0.6 → 0.30（2026-12-01 用本机 155 条真实短期印象
+//              两两比对定档：同一件事换措辞的 Jaccard 集中在 0.28~0.34，0.20 以下开始
+//              把「被称作母后，常发图互动」和「被称作母后，与鱼鱼是母子关系」这类不同事实并掉）
+const TRI_RATIO = 0.4;
+const JACCARD_MIN = 0.30;
+
 /**
  * 两条印象是不是"同一件事"。宁可判松一点：漏合并会让人物档案越来越碎。
  * 但有一个必须躲开的坑：句子开头是同一个人（昵称/QQ 号），长昵称本身就贡献一堆 3-gram，
@@ -523,11 +531,11 @@ export function sameImpression(a, b) {
   if (inter3 >= 2) {
     const minSize = Math.min(A3.size, B3.size);
     // 共享至少 2 个 3-gram，且重合度占较短句子的 40% 以上
-    if (minSize > 0 && inter3 / minSize >= 0.4) return true;
+    if (minSize > 0 && inter3 / minSize >= TRI_RATIO) return true;
   }
 
   // ② 2-gram Jaccard 相似度：处理"换了语序/加了个形容词"的同一件事
-  //    阈值从 0.72 降到 0.6，合并更积极
+  //    阈值 0.72 → 0.6 → 0.30，合并更积极（见文件上方 JACCARD_MIN 的定档说明）
   const grams = (s) => {
     const out = new Set();
     for (let i = 0; i < s.length - 1; i += 1) out.add(s.slice(i, i + 2));
@@ -538,7 +546,7 @@ export function sameImpression(a, b) {
   let inter = 0;
   for (const g of A) if (B.has(g)) inter += 1;
   const union = A.size + B.size - inter;
-  return union > 0 && inter / union >= 0.6;
+  return union > 0 && inter / union >= JACCARD_MIN;
 }
 
 /**
@@ -594,7 +602,7 @@ export function explainSame(a, b) {
   for (const g of A3) if (B3.has(g)) i3 += 1;
   const min3 = Math.min(A3.size, B3.size);
   const ratio3 = min3 ? i3 / min3 : 0;
-  out.tri = { inter: i3, ratio: Number(ratio3.toFixed(3)), need: 'inter>=2 且 ratio>=0.4', hit: i3 >= 2 && ratio3 >= 0.4 };
+  out.tri = { inter: i3, ratio: Number(ratio3.toFixed(3)), need: `inter>=2 且 ratio>=${TRI_RATIO}`, hit: i3 >= 2 && ratio3 >= TRI_RATIO };
   if (out.tri.hit) { out.same = true; out.rule = 'trigram'; return out; }
 
   const bi = (s) => {
@@ -608,7 +616,7 @@ export function explainSame(a, b) {
   for (const g of A) if (B.has(g)) i2 += 1;
   const uni = A.size + B.size - i2;
   const jac = uni ? i2 / uni : 0;
-  out.bigram = { inter: i2, jaccard: Number(jac.toFixed(3)), need: 'jaccard>=0.6', hit: jac >= 0.6 };
+  out.bigram = { inter: i2, jaccard: Number(jac.toFixed(3)), need: `jaccard>=${JACCARD_MIN}`, hit: jac >= JACCARD_MIN };
   if (out.bigram.hit) { out.same = true; out.rule = 'bigram-jaccard'; return out; }
 
   out.rule = 'no-match';
