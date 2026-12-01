@@ -902,8 +902,11 @@ export function addShort(chatKey, userId, name, { content, kind = 'general', tag
     if (noteHit) {
       hit.hits = (Number(hit.hits) || 0) + 1;
       addHitDay(hit, now);
+      // 只有"真又提了一次"才续命。批量重扫/回填扫到同一句老话时只刷新 updatedAt
+      // （表示这条最近被确认过），不动 lastHitAt —— 否则一次 deepscan 就能让半年前
+      // 的记忆再活 60 天，过期清理等于失效。
+      hit.lastHitAt = now;
     }
-    hit.lastHitAt = now;
     hit.updatedAt = now;
     // 类型一旦升级成"约定"就保持约定（约定比一般观察更硬）
     if (k === 'appointment') hit.kind = 'appointment';
@@ -1143,9 +1146,11 @@ export function expireShort(ttlDays, now = Date.now()) {
       const before = (member.short || []).length;
       const keep = [];
       for (const s of (member.short || [])) {
-        // 到期基准取"最近一次命中"：被反复提起的记忆不该因为创建得早而被清掉，
+        // 到期基准取"最近一次真实命中"：被反复提起的记忆不该因为创建得早而被清掉，
         // 活跃条目自然续命，60 天窗口才真的给了它等第二次提及的机会。
-        const base = Number(s.lastHitAt) || Number(s.updatedAt) || Number(s.createdAt) || 0;
+        // updatedAt 只当兜底（老数据可能没有 lastHitAt）——它是"被写/被确认"的时间，
+        // 批量重扫也会刷新它，拿它当基准等于给重扫开后门。
+        const base = Number(s.lastHitAt) || Number(s.createdAt) || Number(s.updatedAt) || 0;
         if (now - base < ttl) {
           keep.push(s);
           continue;

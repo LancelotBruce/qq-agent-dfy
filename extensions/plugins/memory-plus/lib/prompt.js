@@ -197,7 +197,7 @@ export function buildMemoryBlock({
   }
 
   const manyPeople = people.length > Math.max(1, Number(cfg.injectCompactThreshold) || 6);
-  const promoteMin = Math.max(1, Number(cfg.promoteMinHits) || 3);
+  const promoteMin = Math.max(1, Number(cfg.promoteMinHits) || 2);
   const lines = [HEADER];
 
   // 成员身份一律以 QQ 号为准：昵称随时会改、也可能解析成一句聊天内容。

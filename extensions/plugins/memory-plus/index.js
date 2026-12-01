@@ -72,7 +72,7 @@ function ttlOf(c) {
   return {
     long: Number(c.longTtlDays) || 0,
     short: Math.max(1, Number(c.shortTtlDays) || 60),
-    minHits: Math.max(2, Number(c.promoteMinHits) || 3),
+    minHits: Math.max(2, Number(c.promoteMinHits) || 2),
     demoteLong: Number(c.demoteLongDays) || 0,
     demoteTrait: Number(c.demoteTraitDays) || 0
   };
@@ -192,7 +192,7 @@ function autoPromoteIfReady(ctx, userId, item) {
   try {
     if (!ctx || !item || !item.id) return null;
     const c = cfg();
-    const minHits = Math.max(1, Number(c.promoteMinHits) || 3);
+    const minHits = Math.max(1, Number(c.promoteMinHits) || 2);
     const hits = Math.max(0, Number(item.hits) || 0);
     // 光次数够不算稳：必须跨天（同一天一批消息重复刷出来的次数不算"复现"）
     const days = distinctHitDays(item);
@@ -281,7 +281,7 @@ function registerTools(api) {
           };
         }
         const ttl = Math.max(1, Number(cfg().shortTtlDays) || 60);
-        const minHits = Math.max(1, Number(cfg().promoteMinHits) || 3);
+        const minHits = Math.max(1, Number(cfg().promoteMinHits) || 2);
         const head = r.merged
           ? `已累加：这件事你之前记过，现在 ${days} 个不同天、共 ${item.hits} 次`
           : '已记成短期记忆';
@@ -398,7 +398,7 @@ function registerTools(api) {
         if (!userId) return { content: '缺少 userId（QQ 号）', isError: true };
         const reason = trimText(args?.reason, 200);
         if (!reason) return { content: '缺少 reason：为什么它够稳？', isError: true };
-        const minHits = Math.max(1, Number(cfg().promoteMinHits) || 3);
+        const minHits = Math.max(1, Number(cfg().promoteMinHits) || 2);
         const entry = getMember(ctx.chatKey, userId);
         let item = null;
         if (args?.shortId) item = (entry?.short || []).find((s) => s.id === String(args.shortId)) || null;
@@ -1024,7 +1024,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
         try {
           ingestObservation(pdir, it.userId, chatKey, {
             content: it.content, kind, confidence: Number(it.confidence) || (kind === 'appointment' ? 85 : 65),
-            name: it.name || '', minHits: Number(c.promoteMinHits) || 3, evidence: it.evidence || '',
+            name: it.name || '', minHits: Number(c.promoteMinHits) || 2, evidence: it.evidence || '',
             longCap: longCapOf(c), shortTtlDays: Number(c.shortTtlDays) || 60
           });
         } catch (error2) { verbose(`档案候选写入失败：${error2?.message ?? error2}`); }
@@ -1122,7 +1122,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
         if (!s) continue;
         const hits = Math.max(0, Number(s.hits) || 0);
         const days = distinctHitDays(s);
-        const minHits = Math.max(1, Number(c.promoteMinHits) || 3);
+        const minHits = Math.max(1, Number(c.promoteMinHits) || 2);
         const manual = s.source === 'manual';
         // 手工记的（人工确认过）可以直接晋升；模型记的看命中次数或不同天数，或模型自己的把握
         if (!manual && days < minHits && hits < minHits && Number(p.confidence) < 75) continue;
@@ -2714,7 +2714,7 @@ export function promptSections(ctx) {
     const chatKey = ctx?.chatKey;
     if (!chatKey) return [];
     const c = cfg();
-    const minHits = Math.max(1, Number(c.promoteMinHits) || 3);
+    const minHits = Math.max(1, Number(c.promoteMinHits) || 2);
     const map = chatMembers(chatKey);
     let n = 0;
     for (const entry of Object.values(map)) {
@@ -2797,7 +2797,7 @@ async function handleAction(key, body, ctx) {
       const pdir = profileDirResolved(cfg());
       const list = listProfiles(pdir).map((p) => profileSummary(pdir, p.userId)).filter(Boolean);
       list.sort((a, b) => (b.long + b.portrait) - (a.long + a.portrait));
-      return { body: { ok: true, dir: pdir, count: list.length, items: list, ttl: { long: Number(cfg().longTtlDays) || 0, short: Math.max(1, Number(cfg().shortTtlDays) || 60), minHits: Math.max(2, Number(cfg().promoteMinHits) || 3), demoteLong: Number(cfg().demoteLongDays) || 0, inject: Math.max(1, Number(cfg().longPerMember) || 5) } } };
+      return { body: { ok: true, dir: pdir, count: list.length, items: list, ttl: { long: Number(cfg().longTtlDays) || 0, short: Math.max(1, Number(cfg().shortTtlDays) || 60), minHits: Math.max(2, Number(cfg().promoteMinHits) || 2), demoteLong: Number(cfg().demoteLongDays) || 0, inject: Math.max(1, Number(cfg().longPerMember) || 5) } } };
     }
 
     case 'profile-detail': {
@@ -3278,14 +3278,17 @@ async function handleAction(key, body, ctx) {
         const members = chatMembers(chatKey) || {};
         let short = 0;
         for (const [userId, m] of Object.entries(members)) {
-          for (const s of m.short || []) {
+          if (!m || typeof m !== 'object') continue;
+          const list = Array.isArray(m.short) ? m.short : [];
+          for (const s of list) {
+            if (!s || typeof s !== 'object') continue;
             shortTotal += 1;
             short += 1;
             const hits = Math.max(0, Number(s.hits) || 0);
             const bucket = hits >= 3 ? '3+' : String(hits);
             hist[bucket] = (hist[bucket] || 0) + 1;
             const days = distinctHitDays(s);
-            const stamp = Number(s.lastHitAt) || Number(s.updatedAt) || Number(s.createdAt) || now;
+            const stamp = Number(s.lastHitAt) || Number(s.createdAt) || Number(s.updatedAt) || now;
             const age = Math.max(0, Math.round((now - stamp) / 86400000));
             ageSum += age;
             const kind = String(s.kind || 'general');

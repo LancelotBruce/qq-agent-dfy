@@ -1,3 +1,20 @@
+## 2.13.17 · 2026-12-01
+
+晋升机制落地后的第一轮收口：把「2.13.16 之后调门槛、拉长窗口」这一串改动连同三处隐患一起定版，并补上一条能看清「为什么升不上去」的调试入口。
+
+- **晋升口径定版**：一律**至少 2 次且跨 2 天**（`hits>=minHits && days>=2`，或 `days>=minHits`），不再有「单次即升」；唯一例外是人工标注 `redline=true`。原先给 correction / appointment 的豁免已删除。短期保留 **60 天**，到期按**真实最近命中**续命；每人短期上限 60 → **120** 条。
+- **修：重扫能刷续命**（`lib/store.js` `addShort`）：`hit.lastHitAt = now` 原来写在 `if (noteHit)` 外面，`deepscan` / `backfill` 扫到同一句老话也会推进到期时间——一次全量重扫就能让半年前的记忆再活 60 天，过期清理对这批等于失效。现在只有真实提及时才更新 `lastHitAt`，批量扫描只刷 `updatedAt`。
+- **修：过期基准曾被 `updatedAt` 开后门**（`expireShort`）：基准顺序改为 `lastHitAt || createdAt || updatedAt`，`updatedAt` 降为纯兜底（老数据可能没有 `lastHitAt`）。提示词与诊断里「X 天后过期 / 已存几天」的展示同步对齐，不再出现「界面上刚活过、实际快到期」。
+- **修：门槛兜底还是 3**：代码里 9 处 `promoteMinHits || 3`（index.js 8 处、prompt.js 1 处）在配置被清空时会退回「满 3 次」，已统一为 `|| 2`。
+- **新增 `diag-promote` 动作**：按「次数 / 跨天 / 类型 / 正文长度」四条逐项归因，返回 `hits` 直方图、卡点计数、已达标待晋升清单（≤50 条）、逐会话短期条数。传 `{a,b}` 时附带两条文本的相似度明细。
+- **新增 `explainSame`**（`lib/store.js`，不改变判定本身）：把 `sameImpression` 的四层规则走一遍并给出明细——命中哪条、公共前缀几个字、3-gram 重合数与占比、2-gram Jaccard。调合并阈值时看「差多少」，不再靠改代码反复试。
+- **新增命令行入口 `tools/mp-diag.ps1`**：一条命令取面板 generation 并调 `diag-promote`，支持 `-A/-B` 测同条判定、`-Only ready|hist|chats|pair`、`-Raw` 出原始 JSON。
+- **配置改法记一笔**：只改磁盘 `config.json` 会被运行态回写覆盖（实测 45→30、2→3），必须走 `POST /api/config`（`skills.memory-plus.settings`，深合并），内存与磁盘同时改完才算生效。同理，插件重载/重启后面板 generation 会换，旧页面必然 403（表现是 Failed to fetch），刷一下即可。
+- **清理**：`记忆/profiles/.json` —— 一个 `userId` 为空的残缺档案（11-26 00:30 写入，aliases 里是 `""` 与 `_n_群事件`，与正常 `_n_群事件.json` 重复），一直被 `readProfile` 过滤，仅让统计差 1。已归档到 `备份归档\记忆脏档_20261201\`，未删。
+- **定版实测**（8 个会话、73 个成员档）：短期 65 条，`hits=1` 61 条、`=2` 4 条、`≥3` 0 条；其中 3 条已达标（2 条 2000000005、1 条 2000000000，均 `hits=2 / days=2`），等该成员下一次 `note_impression` 时由 `autoPromoteIfReady` 升入长期。长期 8 条未动。
+- **待观察**：`sameImpression` 的合并率。实测「雪在上海生活，认为上海烟火气不足」与「雪说上海烟火气太少，出门玩太贵」为 `3-gram 0.25 / Jaccard 0.182`，远低于阈值（0.4 / 0.6）——换措辞基本合不上，这是 `hits` 长期停在 1 的机制原因，窗口长度不是瓶颈。等一两周用 `mp-diag.ps1` 看 `hits≥2` 是否起来，再决定是否下调 Jaccard 阈值。
+- 其余：`plugin.json` 的 `shortTtlDays` 默认 30 → 60、文案同步；`ui/panel.js` 过期清理提示「默认 21 天」→「默认 60 天」。
+
 ## 2.13.16 · 2026-11-29
 
 2.13.15 全量深扫暴露两个计数层面的坑，都是"把人越描越像同一件事"：一条被误合并，两条被误晋升成长期。修完重跑，短期 35 条全部 `hits=1`，长期一条没多。
@@ -167,12 +184,12 @@
 - `plugin.json`：版本升到 2.13.0，默认值与设置文案改为 21/3/5/7，长期上限说明从“提示词条数”改成“档案硬上限”。
 
 
-- **通用性收口：不再写死任何一台机器的路径。** 之前长期把记忆根、档案目录硬编码成 `<工作目录>\记忆` / `<安装目录>\记忆\profiles`，本机自己跑没问题，换电脑或把 storeDir 留空就会静默落到旧机路径。
+- **通用性收口：不再写死任何一台机器的路径。** 之前长期把记忆根、档案目录硬编码成 `E:\Desktop\<工作目录>\记忆` / `D:\QQAgent\记忆\profiles`，本机自己跑没问题，换电脑或把 storeDir 留空就会静默落到旧机路径。
 - `lib/store.js`：`DEFAULT_STORE_DIR` 改为 `path.join(DATA_DIR, '记忆')`，跟宿主数据目录走（`DATA_DIR` 由宿主兼容层按 `QQ_AGENT_DATA_DIR` 解析）。
 - `lib/profile.js`：新增 `defaultDir()`，读 `QQ_AGENT_DATA_DIR`，拿不到才回落到进程目录；`DEFAULT_DIR` 改为调用它。
 - `index.js`：`profileDirResolved()` 兜底从「写死的默认目录」改为 `记忆根/profiles`；`memRoot` 加入 store 解构。
 - `plugin.json`：`settings.storeDir` 默认值改为空串（空即走 `<数据目录>/记忆`）；`profileDir` / `storeDir` 的说明去掉具体盘符示例。
-- 本机行为不变：配置里 `storeDir` 已显式设为 `<工作目录>\记忆`，档案仍在 `<工作目录>\记忆\profiles`。
+- 本机行为不变：配置里 `storeDir` 已显式设为 `D:\<工作目录>\记忆`，档案仍在 `D:\<工作目录>\记忆\profiles`。
 
 ## 2.11.0 · 2026-11-25
 
@@ -587,7 +604,7 @@
 ## 2.6.1（2026-11-09）
 
 ### 记忆文件夹改为可配置，默认放到「<工作目录>」
-- 新增设置项 `storeDir`，默认 `<工作目录>\记忆`（此前硬编码在应用目录 `data/记忆`）
+- 新增设置项 `storeDir`，默认 `E:\Desktop\<工作目录>\记忆`（此前硬编码在应用目录 `data/记忆`）
 - 上一版放在 `data/记忆` 的分片会在首次启动时整目录搬到新位置（`_全局.json` 不存在才触发）
 - 长期记忆快照的读取源仍指向核心 `data/memory`，与 `storeDir` 无关（`dataDirRoot()` 改为按核心路径推算，避免退一级退到 E 盘后读不到）
 
