@@ -178,7 +178,7 @@ function relationsText(cfg = {}) {
     const titles = r.titles.length ? `，可叫：${r.titles.join('/')}` : '';
     lines.push(`- ${r.id ? `QQ:${r.id} ` : ''}${r.label}${titles}${r.note ? `；${r.note}` : ''}`);
   }
-  lines.push('称呼要看视角：示例用户说“姐姐”指的是我（某机器人）自己；我喊“父皇”是在喊爸爸，不是在自称。别人怎么称呼谁，先分清谁在叫、叫的是谁，别把称呼当成某个 QQ 的身份，也别把自己叫成别人的称呼。');
+  lines.push('称呼要看视角：先分清谁在叫、叫的是谁，按上面对号；表里没有的称呼就按字面理解，拿不准就问一句，别把称呼当成某个 QQ 的身份，也别把别人的称呼安到自己头上。');
   return lines.join('\n');
 }
 
