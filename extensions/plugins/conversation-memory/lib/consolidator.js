@@ -7,6 +7,7 @@ import { LongTermStore, hourChunkId, hourKeyOf, timeOfDayOf } from './longterm.j
 import { Hippocampus, buildHit } from './hippocampus.js';
 import { tokenize } from './tokenize.js';
 import { ingestSemanticFromChunk } from './arch.js';
+import { clipText } from './textsafe.js';
 
 function messagesFile(messagesDir, chatKey) {
   const safe = String(chatKey).replace(/[^a-z0-9_]/gi, '_');
@@ -118,7 +119,7 @@ export class Consolidator {
               localId: m.id ?? null,
               who: m.self ? '我' : (m.senderName || m.senderId || '?'),
               self: !!m.self,
-              text: String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 180),
+              text: clipText(m.text, 180),
               w: weightOf(m)
             });
           }
@@ -182,7 +183,7 @@ export class Consolidator {
     const lines = [];
     for (const m of msgs) {
       const who = m.self ? '我' : (m.senderName || m.senderId || '?');
-      const text = String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+      const text = clipText(m.text, 180);
       if (!text) continue;
       lines.push({
         ts: Number(m.ts) || 0,

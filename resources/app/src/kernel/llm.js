@@ -13,6 +13,49 @@ const DEFAULT_TIMEOUT_MS = 180_000;
 const MIN_TIMEOUT_MS = 5_000;
 const RETRY_BACKOFF = [1000, 2000]; // 1000 * 2^attempt，无抖动无上限封顶（仅 2 次）
 
+// 线上兜底：请求体里任何孤立代理字符（emoji 被按码元截断切成半对是常见来源）
+// 都会被序列化成 "\ud83c" 这种半截转义，部分网关直接 400
+//（unexpected end of hex escape / invalid unicode）。发送前统一清掉，成对的保持原样。
+function stripLoneSurrogates(text) {
+  const s = String(text ?? '');
+  if (!/[\uD800-\uDFFF]/.test(s)) return s;
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) { out += s[i] + s[i + 1]; i += 1; }
+      continue;
+    }
+    if (code >= 0xDC00 && code <= 0xDFFF) continue;
+    out += s[i];
+  }
+  return out;
+}
+
+/** 深拷贝式清洗：只有真的改到字符串才重建容器，没问题的子树原样返回。 */
+function safeWireValue(value, depth = 0) {
+  if (typeof value === 'string') return stripLoneSurrogates(value);
+  if (depth > 6 || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map((item) => {
+      const next = safeWireValue(item, depth + 1);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? out : value;
+  }
+  let changed = false;
+  const out = {};
+  for (const key of Object.keys(value)) {
+    const next = safeWireValue(value[key], depth + 1);
+    if (next !== value[key]) changed = true;
+    out[key] = next;
+  }
+  return changed ? out : value;
+}
+
 function reportProgress(args, progress) {
   try { args.onProgress?.(progress); } catch { /* Observers cannot fail or replay a paid request. */ }
 }
@@ -376,7 +419,7 @@ export async function chatCompletion(args) {
       args.onRequest?.({ api: { ...api }, model: reqBody.model });
       reportProgress(args, {phase:'request', model:reqBody.model, requestStartedAt:Date.now(), timeoutMs});
       if(reqBody.stream)progress({reset:true,content:'',reasoning:''});
-      requestJson = JSON.stringify(reqBody);
+      requestJson = JSON.stringify(safeWireValue(reqBody));
       res = await untilAborted(() => doFetch(url, { method: 'POST', headers, body: requestJson, signal: controller.signal }), controller.signal);
     } catch (err) {
       if (signal?.aborted) throw signal.reason ?? err; // 外部中止原样上抛

@@ -1,10 +1,10 @@
 {
   "id": "conversation-memory",
   "name": "分层会话记忆",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "apiVersion": 1,
   "category": "knowledge",
-  "description": "把聊天压缩成日块索引，让模型能回忆很久以前的事。平常不进提示词、不花 token，问旧事才检索。检索带准入门槛：至少 2 个不同词命中，单 token 须为长词/字母数字强信号，防高频双字词碰瓷。",
+  "description": "把聊天压缩成日块索引，让模型能回忆很久以前的事。平常不进提示词、不花 token，问旧事才检索。检索带准入门槛：至少 2 个不同词命中，单 token 须为长词/字母数字强信号，防高频双字词碰瓷。\n更新记录：1.1.2（2026-12-01）小时块写盘和送审都改成按码点截断，emoji 不再被切成半个代理对；分析请求体在发出前统一清掉孤立代理字符，修掉网关 400（unexpected end of hex escape）。",
   "author": "QQ Agent",
   "enabledByDefault": true,
   "capabilities": [

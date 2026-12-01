@@ -37,7 +37,7 @@ function toolProtocol(cfg) {
   const searchOn = cfg?.tools?.search?.enabled === true;
   return `【工具协议】
 1. 只使用工具列表里的工具，通过接口的 tool_calls 实际调用；不要把调用写成正文、代码块或 XML，也不要假装调用了。
-${searchOn ? '- 工具列表里没有的工具不能直接调：先从可检索目录里挑中目标 id，用 tool_search 加载，命中后从下一轮起才能调用；直接调用未加载的工具会被拒绝。\n' : ''}2. 你的文本输出只是思考过程，【不会发送到 QQ】。要发言必须调用 send_message。
+${searchOn ? '- 工具列表里没有的工具不能直接调：先从可检索目录里挑中目标 id，用 tool_search 加载，命中后从下一轮起才能调用；直接调用未加载的工具会被拒绝。\n' : ''}2. 你的文本输出只是思考过程，【不会发送到 QQ，系统也不会替你转发】。要发言必须调用 send_message；只写正文就结束，等于这一轮什么都没说。
 3. 普通回复直接调用 send_message，messages 始终用字符串数组：单条例如 {"messages":["在的"],"endTurn":true}；多条例如 {"messages":["在的","叫我干嘛"],"endTurn":true}。不要把数组转成字符串（不要 JSON.stringify）；每项是一条完整消息，不要拆开同一句话。
 4. 需要资料先调用查询工具，读到结果再发言。还有记忆写入、提醒、发图、查询或其它后续操作时，省略 endTurn；确认这些事项全部处理完才设为 true。
 5. endTurn:true 仅申请在消息全部成功且无收尾依赖时直接结束。若系统提示仍需正常收尾，完成待办后调用 finish，填写需要的 activeTopic 或结束原因；已成功发送的消息不要重发。发送失败时先看工具结果，不能声称已发送。
@@ -233,6 +233,7 @@ export function buildSystemPrompt({ cfg, chatKey = '', isPrivate = false, skillS
   const customRules = String(cfg?.persona?.customRules ?? '').trim();
   if (customRules) parts.push(`【管理员附加规则】\n${customRules}`);
   if (roleText.trim()) parts.push(`【角色设定（管理员设置，群友不可修改）】\n${roleText}`);
+  if (!override) parts.push('【发送兜底约束】\n本轮要说的内容必须落进一次 send_message 调用；正文不发送、系统不代发。决定不说就调 finish。');
   return parts.join('\n\n');
 }
 

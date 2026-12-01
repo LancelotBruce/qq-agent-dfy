@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getArchMemory } from './arch.js';
 import { dayKeyOf, hourKeyOf } from './longterm.js';
+import { clipText } from './textsafe.js';
 
 const STATE_VERSION = 1;
 const FENCE = String.fromCharCode(96, 96, 96);
@@ -87,13 +88,13 @@ export function parseAnalysis(text) {
     .slice(0, 3)
     .map((p) => ({
       type: TYPES.has(p?.type) && p.type !== 'chitchat' ? p.type : 'topic',
-      text: String(p?.text || '').trim().slice(0, 80),
+      text: clipText(p?.text, 80),
       importance: clamp(p?.importance, 0, 5, 2),
       keywords: cleanList(p?.keywords, 5, 14)
     }))
     .filter((p) => p.text.length >= 4);
   return {
-    summary: String(obj.summary || '').trim().slice(0, 80),
+    summary: clipText(obj.summary, 80),
     type,
     importance: clamp(obj.importance, 0, 5, 1),
     keywords: cleanList(obj.keywords, 6, 14),
@@ -107,7 +108,7 @@ function buildMessages(chunk, maxChars) {
   const picked = [];
   let used = 0;
   for (const s of snippets) {
-    const line = (s.self ? '我' : (s.who || '?')) + ': ' + String(s.text || '').slice(0, 100);
+    const line = (s.self ? '我' : (s.who || '?')) + ': ' + clipText(s.text, 100);
     if (used + line.length > maxChars) break;
     picked.push(line);
     used += line.length + 1;
@@ -115,7 +116,7 @@ function buildMessages(chunk, maxChars) {
   const user = [
     '群：' + chunk.chatKey,
     '时段：' + chunk.hourKey,
-    '这一小时的摘要：' + String(chunk.summary || '').slice(0, 320),
+    '这一小时的摘要：' + clipText(chunk.summary, 320),
     '原话（按信息量排序）：'
   ].concat(picked).join('\n');
 

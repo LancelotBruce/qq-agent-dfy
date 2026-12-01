@@ -10,11 +10,13 @@ import { LEDGER_ROOT, CONFIG_FILE, DATA_DIR } from './paths.js';
 const NAMES_FILE = path.join(LEDGER_ROOT, 'chat-names.json');
 const REFRESH_MS = 60 * 60 * 1000;   // 1 小时刷一遍，群改名能跟上
 const RETRY_MS = 5 * 60 * 1000;      // 没连上或失败，5 分钟后再试
+const FIRST_RETRY_MS = 60 * 1000;    // 刚启动时协议端还没起来：1 分钟一次，别等 5 分钟
 const REQUEST_TIMEOUT_MS = 6000;
 
 let cache = { at: 0, groups: {}, private: {} };
 let inflight = null;
 let timer = null;
+let failCount = 0;   // 连续失败次数：前两次只记 info，避免启动期刷 warn
 let logger = () => {};
 let warner = () => {};
 
@@ -52,6 +54,11 @@ async function call(action, body = {}) {
       headers: { 'Content-Type': 'application/json', ...(ep.token ? { Authorization: `Bearer ${ep.token}` } : {}) },
       body: JSON.stringify(body),
       signal: controller.signal,
+    }).catch((error) => {
+      // Node 的 fetch 只抛 "fetch failed"，真正的错因在 cause 里（ECONNREFUSED / ECONNRESET…）
+      const code = error?.cause?.code || error?.code || '';
+      const detail = error?.cause?.message || error?.message || String(error);
+      throw new Error(`连不上协议端 ${ep.url}${code ? `（${code}）` : ''}：${detail}`);
     });
     const text = await res.text();
     let payload;
@@ -99,11 +106,19 @@ export function refresh(force = false) {
       const groups = normList(await call('get_group_list'), 'group_id', ['group_name', 'group_remark']);
       const friends = normList(await call('get_friend_list'), 'user_id', ['remark', 'nickname']);
       cache = { at: Date.now(), groups, private: friends };
+      failCount = 0;
       save();
       logger(`会话名字已更新：群 ${Object.keys(groups).length} 个、好友 ${Object.keys(friends).length} 个`);
     } catch (error) {
-      warner('拉取会话名字失败（先用缓存）：', error?.message ?? error);
-      schedule(RETRY_MS);
+      failCount += 1;
+      const msg = error?.message ?? error;
+      if (failCount <= 2) {
+        logger(`会话名字暂不可用（第 ${failCount} 次，协议端可能还没起来），稍后重试：${msg}`);
+        schedule(FIRST_RETRY_MS);
+      } else {
+        warner('拉取会话名字失败（先用缓存）：', msg);
+        schedule(failCount < 5 ? FIRST_RETRY_MS : RETRY_MS);
+      }
     } finally {
       inflight = null;
     }
