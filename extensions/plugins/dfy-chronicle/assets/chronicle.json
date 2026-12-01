@@ -290,7 +290,7 @@
       "lede": "不做强制自启，只做一个默认关的独立开关：需要无人值守回线时才开，其余时间启动项保持干净。它只负责把 QQ 拉起来，不管登录。",
       "items": [
         "为什么单做一层 ： overrides 组合层能执行系统命令、写注册表；普通插件没有这条权限。新层 qq-autostart ， order=30 ，只注册 /api/qq-autostart 和设置页资源。",
-        "开启做什么 ：写 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\QQAgentQQAutoStart ，指向 tools\\start-qq.vbs ；脚本按设定延迟（5–300 秒，默认 45）用 wscript 拉起 D:\\PTencent\\QQNT\\QQ.exe ，窗口正常显示。",
+        "开启做什么 ：写 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\QQAgentQQAutoStart ，指向 tools\\start-qq.vbs ；脚本按设定延迟（5–300 秒，默认 45）用 wscript 拉起 D:\\<QQ安装目录>\\QQNT\\QQ.exe ，窗口正常显示。",
         "关闭做什么 ：删启动值和 VBS；状态同时检查“启动项在 + 脚本在”，脚本丢了会提示重新保存，避免留一个指向空文件的死启动项。",
         "边界 ：不碰 DaFeiYuWatchdog.lnk / start-watchdog.vbs ，不碰 SnowLuma 的 autoStart ，不代填密码、不自动登录；QQ 本身没设自动登录时，开机后仍要扫码。",
         "实测 ：默认 enabled=false ；开→关一次，Run 值和 VBS 都清干净；重启加载后接口 GET/POST 正常，设置页返回 200 且卡片已注入；OneBot 恢复 ready ， self=1000000002 。"
@@ -442,7 +442,7 @@
       "id": "E1",
       "title": "成文复盘",
       "kind": "DOC",
-      "hint": "在 D:\\<工作目录>\\记录 与 E:\\Desktop\\<工作目录> ，按卷合并。",
+      "hint": "在 D:\\<工作目录>\\记录 与 D:\\<工作目录> ，按卷合并。",
       "items": [
         {
           "size": "15.9 KB",
@@ -462,17 +462,17 @@
         {
           "size": "19.9 KB",
           "file": "QQA-迭代历史-2026年11月.md",
-          "note": "E:\\Desktop\\<工作目录>\\记录\\台账与编年史\\ · 11-24 21:11"
+          "note": "D:\\<工作目录>\\记录\\台账与编年史\\ · 11-24 21:11"
         },
         {
           "size": "8.1 KB",
           "file": "2026-11-26-OneBot未连接排障.md",
-          "note": "E:\\Desktop\\<工作目录>\\记录\\ · 今天 15:28"
+          "note": "D:\\<工作目录>\\记录\\ · 今天 15:28"
         },
         {
           "size": "19.1 KB",
           "file": "2026-11-20-小黑盒转发插件.md",
-          "note": "E:\\Desktop\\<工作目录>\\记录\\ · 11-21 21:25"
+          "note": "D:\\<工作目录>\\记录\\ · 11-21 21:25"
         },
         {
           "size": "9.9 KB",
@@ -543,7 +543,7 @@
         {
           "size": "544.6 KB",
           "file": "本机-插件集-稳定版-20261122.zip",
-          "note": "E:\\Desktop\\<工作目录>\\备份\\"
+          "note": "D:\\<工作目录>\\备份\\"
         },
         {
           "size": "481.7 KB",
@@ -558,7 +558,7 @@
         {
           "size": "19.4 / 7.3 KB",
           "file": "历史台账总览.md · 台账指标测试报告.md",
-          "note": "E:\\Desktop\\<工作目录>\\"
+          "note": "D:\\<工作目录>\\"
         },
         {
           "size": "18 份",

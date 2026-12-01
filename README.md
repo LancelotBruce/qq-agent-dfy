@@ -45,7 +45,7 @@ QQ Agent 是一套「薄内核 + 全插件」架构的 QQ 机器人桌面端：E
 | 目录 | 文件数 | 是什么 | 什么时候动 |
 |---|---|---|---|
 | `resources/app/` | 约 570 | 上游内核源码快照（对应安装根的 `resources\app`） | 只有改内核才动 |
-| `extensions/` | 123 | 15 个插件 + 3 个技能（实际启用位置） | 日常改插件就在这里 |
+| `extensions/` | 120 | 14 个插件 + 3 个技能（实际启用位置） | 日常改插件就在这里 |
 | `tools/` | 1 | `pack-split.ps1`，核心 / 插件 / 单插件三种打包 | 改打包规则才动 |
 | `docs/` | 2 | 自动生成的目录树与可视化页 | 每次提交后重生成，不用手改 |
 
@@ -69,7 +69,6 @@ resources/app/
 |---|---|---|
 | affinity | 1.7.3 | 记录群友对机器人的好感度、群友之间的关系网，支持主人记账打赏 |
 | ai-flavor | 1.0.1 | 抑制 AI 八股腔（「我记下了」这类套话） |
-| at-identity | 1.0.0 | 把消息里的 @ 渲染成 @昵称(QQ号)，并注入身份锚点，避免「一出现 @ 就以为在叫自己」 |
 | bili-video | 1.0.5 | 识别 B 站链接与分享卡片（含 b23.tv 短链），下载视频发群并附标题 / UP 主 / 时长；不走模型 |
 | cache-stability | 1.0.0 | 把易变内容（记忆、表情）移到历史之后，提高输入前缀复用率 |
 | chatter-guard | 1.0.0 | 连续发表情或灌水时主动收口 |
@@ -96,7 +95,7 @@ resources/app/
 
 | 技能 | 版本 | 作用 |
 |---|---|---|
-| deepseek-balance | 1.10.0 | 查 API 账户余额与当日用量：有公开余额接口的直接查（DeepSeek / 硅基流动 / OpenRouter / Kimi），没接口的平台按本地账本记，未登记的平台自动探一次 |
+| deepseek-balance | 1.10.3 | 查 API 账户余额与当日用量：有公开余额接口的直接查（DeepSeek / 硅基流动 / OpenRouter / Kimi），没接口的平台按本地账本记，未登记的平台自动探一次 |
 | memory-recall | 1.1.5 | 按关键词与日期检索长期记忆块，支持「前天下午」这类相对时间 |
 | persona-detail | 1.2.4 | 人设细节档案按需调取，新环境可用 `bootstrap_persona_detail` 从角色卡自举拆分 |
 
@@ -143,7 +142,7 @@ resources/app/
 
 1. **来源与身份**：本仓库是基于 Kondius 开发的 QQ Agent 5.x（0.5.1）修改而来的**非官方衍生版本**（modified version）。一切原始设计、内核代码与内置扩展的著作权归原作者；本仓库只对「新增/改写的插件与技能 + 脱敏整理」主张权利。
 2. **许可**：上游与本仓库均采用 **MIT License**（全文见 `LICENSE`）。依 MIT 要求，本仓库保留原作者版权声明与许可全文，并在 `LICENSE` 中明确标注为修改版本、注明修改者。
-3. **修改范围**：内核 `resources/app` 为原样快照（仅替换账号/群号/本机路径为占位值、移除运行期数据）；`extensions/` 下的 15 个插件与 3 个技能为在本机长期迭代后的改写版，逐版变更见各自 `plugin.json` 的「更新记录」。
+3. **修改范围**：内核 `resources/app` 为原样快照（仅替换账号/群号/本机路径为占位值、移除运行期数据）；`extensions/` 下的 14 个插件与 3 个技能为在本机长期迭代后的改写版，逐版变更见各自 `plugin.json` 的「更新记录」。
 4. **不含内容**：Git 树内不分发 Electron 运行时（`QQ Agent.exe`、`*.dll`、`*.pak`）、`node_modules`、OneBot 协议端（SnowLuma）程序或其配置、任何账号/密钥/令牌/聊天记录/记忆库/表情库/日志。便携包（Releases 附件）内会带 Electron 运行时（Electron 与 Node 的开源许可见 `LICENSE.electron.txt`、`LICENSES.chromium.html`），但**仍不含协议端与任何个人数据**。
 5. **二次分发**：可以自由使用、修改、再分发，但**必须**保留 `LICENSE` 全文、本声明与原作者署名；介绍时请写成「基于 Kondius 的 QQ Agent」，不得标注为官方版本，也不得移除或改写版权行。
 6. **与第三方的关系**：本项目与腾讯 / QQ、哔哩哔哩、小黑盒、DeepSeek 等公司均无关联，相关名称仅用于说明兼容对象；SnowLuma 等第三方组件有各自的 EULA / PRIVACY，须另行遵守。
@@ -161,7 +160,7 @@ resources/app/
 |---|---|---|---|
 | `QQAgent-0.5.1-dfy-core-runtime-YYYYMMDD.zip` | 155 MB | `QQ Agent.exe` + Electron 运行时（`*.dll`、`*.pak`、`locales`、`icudtl.dat` 等），不含 `resources/app` | 只有换 Electron / 换程序本体时才重打 |
 | `QQAgent-0.5.1-dfy-core-app-YYYYMMDD.zip` | 3~6 MB | `resources/app`（内核源码 `src`/`ui`/`bundled`/`overrides` 与 `node_modules`），不含 `extensions/` | 每次改内核、界面就重打这一个 |
-| `QQAgent-0.5.1-dfy-extensions-YYYYMMDD.zip` | 4 MB | `extensions/plugins`（15 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
+| `QQAgent-0.5.1-dfy-extensions-YYYYMMDD.zip` | 4 MB | `extensions/plugins`（14 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
 
 安装顺序：先把运行时包解压到一个目录，再把应用包解压到**同一目录**（覆盖 `resources/app`），最后把插件包解压到**同一目录**（包内已保留 `extensions/` 层级）。三者都不含协议端、账号、聊天记录与任何个人数据。
 

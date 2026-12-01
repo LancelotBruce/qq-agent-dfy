@@ -541,6 +541,80 @@ export function sameImpression(a, b) {
   return union > 0 && inter / union >= 0.6;
 }
 
+/**
+ * sameImpression 的判定明细（调试用，不改变判定本身）。
+ *
+ * 为什么要有它：合并判定全是阈值，"这条为什么没算同一条"只看 true/false 是查不出来的。
+ * 这里把每条规则走一遍并返回明细——命中哪条、3-gram 重合多少、2-gram Jaccard 多少、
+ * 剥了几个字的前缀——调阈值时看差多少，不用改代码反复试。
+ */
+export function explainSame(a, b) {
+  const x0 = normalizeContent(a);
+  const y0 = normalizeContent(b);
+  const out = {
+    a: x0,
+    b: y0,
+    same: false,
+    rule: '',
+    prefix: 0,
+    tri: { inter: 0, ratio: 0, hit: false },
+    bigram: { inter: 0, jaccard: 0, hit: false }
+  };
+  if (!x0 || !y0) { out.rule = 'empty'; return out; }
+  if (x0 === y0) { out.same = true; out.rule = 'identical'; return out; }
+  if (x0.length >= 4 && y0.length >= 4 && (x0.includes(y0) || y0.includes(x0))) {
+    out.same = true; out.rule = 'contains'; return out;
+  }
+  if (x0.length < 4 || y0.length < 4) { out.rule = 'too-short'; return out; }
+
+  let px = 0;
+  while (px < x0.length && px < y0.length && x0[px] === y0[px]) px += 1;
+  out.prefix = px;
+  let x = x0;
+  let y = y0;
+  if (px >= 3) {
+    const sx = x0.slice(px);
+    const sy = y0.slice(px);
+    if (sx.length < 4 || sy.length < 4) { out.rule = 'prefix-residue-too-short'; return out; }
+    if (sx === sy || sx.includes(sy) || sy.includes(sx)) {
+      out.same = true; out.rule = 'prefix-contains'; return out;
+    }
+    x = sx;
+    y = sy;
+  }
+
+  const tri = (s) => {
+    const o = new Set();
+    for (let i = 0; i < s.length - 2; i += 1) o.add(s.slice(i, i + 3));
+    return o;
+  };
+  const A3 = tri(x);
+  const B3 = tri(y);
+  let i3 = 0;
+  for (const g of A3) if (B3.has(g)) i3 += 1;
+  const min3 = Math.min(A3.size, B3.size);
+  const ratio3 = min3 ? i3 / min3 : 0;
+  out.tri = { inter: i3, ratio: Number(ratio3.toFixed(3)), need: 'inter>=2 且 ratio>=0.4', hit: i3 >= 2 && ratio3 >= 0.4 };
+  if (out.tri.hit) { out.same = true; out.rule = 'trigram'; return out; }
+
+  const bi = (s) => {
+    const o = new Set();
+    for (let i = 0; i < s.length - 1; i += 1) o.add(s.slice(i, i + 2));
+    return o;
+  };
+  const A = bi(x);
+  const B = bi(y);
+  let i2 = 0;
+  for (const g of A) if (B.has(g)) i2 += 1;
+  const uni = A.size + B.size - i2;
+  const jac = uni ? i2 / uni : 0;
+  out.bigram = { inter: i2, jaccard: Number(jac.toFixed(3)), need: 'jaccard>=0.6', hit: jac >= 0.6 };
+  if (out.bigram.hit) { out.same = true; out.rule = 'bigram-jaccard'; return out; }
+
+  out.rule = 'no-match';
+  return out;
+}
+
 export function contentHash(content) {
   return crypto.createHash('sha1').update(normalizeContent(content)).digest('hex').slice(0, 12);
 }
@@ -861,10 +935,12 @@ export function addShort(chatKey, userId, name, { content, kind = 'general', tag
   };
   if (due.at) { item.dueAt = due.at; item.dueNote = due.note; }
   member.short.push(item);
-  // 单人短期印象不设死上限，但超过 60 条时丢最旧且提及最少的（防长期无人整理时无限膨胀）
-  if (member.short.length > 60) {
+  // 单人短期印象不设死上限，但超过 120 条时丢最旧且提及最少的（防长期无人整理时无限膨胀）
+  // 上限从 60 提到 120：60 天窗口要等"第二次提及"，60 条时活跃群友一周就挤满，
+  // 被裁的恰好是 hits=1、正等着复现的那批。裁剪排序仍是 hits 优先，跨天命中过的先保。
+  if (member.short.length > 120) {
     member.short.sort((a, b) => (b.hits - a.hits) || (b.lastHitAt - a.lastHitAt));
-    member.short = member.short.slice(0, 60);
+    member.short = member.short.slice(0, 120);
   }
   save();
   return { item: { ...item }, merged: false };
@@ -1067,7 +1143,9 @@ export function expireShort(ttlDays, now = Date.now()) {
       const before = (member.short || []).length;
       const keep = [];
       for (const s of (member.short || [])) {
-        const base = Number(s.createdAt) || 0;
+        // 到期基准取"最近一次命中"：被反复提起的记忆不该因为创建得早而被清掉，
+        // 活跃条目自然续命，60 天窗口才真的给了它等第二次提及的机会。
+        const base = Number(s.lastHitAt) || Number(s.updatedAt) || Number(s.createdAt) || 0;
         if (now - base < ttl) {
           keep.push(s);
           continue;

@@ -2,9 +2,10 @@
   "enabled": true,
   "engines": [
     "saucenao",
+    "yandex",
     "lens"
   ],
-  "timeoutMs": 45000,
+  "timeoutMs": 40000,
   "maxAccounts": 3,
   "strictConsensus": true,
   "proxy": "",

@@ -493,7 +493,11 @@ async function runFishForEntry(entry, chatKey, kind, opts = {}) {
     };
     log('[run] 调用适配器', `raw=${String(event.raw_message).slice(0, 80)}`);
     job.stage = '引擎搜索中';
-    const done = await handleFishCommand({ text: event.raw_message, key: chatKey, event, onebot, config: opts.ack === false ? { ackText: false } : {}, onLog: (line) => onJobLog(job, line) });
+    const done = await handleFishCommand({ text: event.raw_message, key: chatKey, event, onebot, config: opts.ack === false ? { ackText: false } : {}, onLog: (line) => {
+      onJobLog(job, line);
+      // 引擎的耗时和结果数也落进插件日志：出了误认，能回看是哪个引擎给的、几分像
+      log('[engine]', String(line ?? '').replace(/^\[某群友找鸡\]\s*/, ''));
+    } });
     log('[run] 适配器返回', `handled=${String(done?.handled)}`);
     outcome = done?.handled ? '已发结果' : '未处理';
   } catch (error) {
@@ -543,7 +547,7 @@ export function promptSections() {
     id: 'fish-find-chicken-note',
     title: '某群友找鸡',
     priority: 44,
-    content: '「/某群友找鸡」由插件自动反查并发群，你别动手、别追问、别假装会；别人用别的话问这图是谁，你正常答。'
+    content: '群友发「/某群友找鸡」并引用一张图时，插件会自动反查这人是哪个 coser、社交账号在哪，并把结果直接发到群里（不经过你、不花 token）。带斜杠的会由插件在消息进会话之前就拦走；不带斜杠的也能跑，但要等你这一轮上下文才触发，所以有机会就提醒对方加斜杠。看到 /某群友找鸡 时你不需要自己执行任何操作，也不要追问、不要假装会，安静等待插件结果即可；只有群友用别的说法求助（认人/找coser/这张图是谁/图里是谁）时，才用普通对话能力回应。'
   }];
 }
 

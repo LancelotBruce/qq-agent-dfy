@@ -399,21 +399,24 @@ async function browserHtml(url, { timeoutMs = 25000, exe } = {}) {
   if (!hostAllowed(url)) throw new Error(`域名不在白名单：${hostOf(url)}`);
   const state = await ensureBrowser({ timeoutMs, exe });
   await state.send('Page.enable');
+  // 等 loadEventFired 只给 8 秒：Yandex 那种页面会用长连接一直"在加载"，
+  // 等满 20 秒纯属白等（实测页面 12 秒就渲染完了，DOM 早就能取）。
+  const waitLoad = Math.min(timeoutMs, 8000);
   const loaded = new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(false), Math.min(timeoutMs, 20000));
+    const timer = setTimeout(() => resolve(false), waitLoad);
     const onMessage = (event) => {
       let msg;
       try { msg = JSON.parse(String(event.data)); } catch { return; }
       if (msg?.method === 'Page.loadEventFired') { clearTimeout(timer); resolve(true); }
     };
     state.ws.addEventListener('message', onMessage);
-    setTimeout(() => state.ws.removeEventListener('message', onMessage), Math.min(timeoutMs, 20000) + 500);
+    setTimeout(() => state.ws.removeEventListener('message', onMessage), waitLoad + 500);
   });
   const nav = await state.send('Page.navigate', { url });
   if (nav?.errorText) throw new Error(`打开页面失败：${nav.errorText}`);
   await loaded;
   // 站点多半是 JS 渲染，等一小会儿再取 DOM
-  await sleep(1200);
+  await sleep(2500);
   const result = await state.send('Runtime.evaluate', {
     expression: 'document.documentElement ? document.documentElement.outerHTML : ""',
     returnByValue: true
@@ -1182,8 +1185,17 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
 
   const record = async (engine, task) => {
     const started = Date.now();
+    // 每个引擎都带硬超时：浏览器那台最容易卡在 CDP 上，之前 Yandex 就是因为
+    // 没有这一层，一条查询能挂到四分钟以上。超时只记失败，不牵连别的引擎。
+    const limit = BROWSER_ENGINES.has(engine) ? Math.max(timeoutMs, 30000) : Math.max(timeoutMs, 15000);
+    let timer = null;
     try {
-      const found = await task();
+      const found = await Promise.race([
+        task(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`硬超时 ${Math.round(limit / 1000)} 秒，先跳过`)), limit);
+        })
+      ]);
       enginesUsed.push(engine);
       if (Array.isArray(found) && found.length) {
         for (const item of found) candidates.push({ ...item, engine });
@@ -1195,6 +1207,12 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
       const reason = String(error?.message ?? error);
       failures.push({ engine, reason });
       if (onLog) onLog(`[某群友找鸡] ${engine} 失败 ${Date.now() - started}ms：${reason}`);
+      // 浏览器引擎超时，多半是页面/进程卡住了：关掉重开，别让下一次查询还挂在脏状态上
+      if (BROWSER_ENGINES.has(engine) && /硬超时/.test(reason)) {
+        try { await closeBrowser(); } catch { /* 关不掉也不影响本次结果 */ }
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   };
 
@@ -1252,11 +1270,10 @@ const PLATFORM_RULES = [
 // bilibili 的图文/视频页里带作者 mid 时才算 direct
 const BILIBILI_AUTHOR_RE = /\/(?:opus|video|read)\/.*?(?:mid=|space\.bilibili\.com\/)(\d{3,})/i;
 
-// 同分时的平台顺序：微博 → B站 → Twitter → Instagram → Pixiv。
-// 按「国内 coser 最可能留号的地方」排，回话里第 1 条就是最可能有用的那个。
-// 真人 coser 的号绝大部分在推特，微博其次；Pixiv 是画作平台（画师的作品页），
-// 不是「这个人自己的社交账号」，所以排在最后，回话里也要标出来。
-const PLATFORM_WEIGHT = { twitter: 1, weibo: 2, bilibili: 3, instagram: 4, pixiv: 9 };
+// 同分时的平台顺序：Twitter → Instagram → B站 → 微博 → Pixiv。
+// 真人 coser 的主号基本在推特和 IG，回话里前两条就该是它们；
+// 国内平台排在后面当补充；Pixiv 是画作平台（画师的作品页），不是这个人自己的号，所以垫底。
+const PLATFORM_WEIGHT = { twitter: 1, instagram: 2, bilibili: 3, weibo: 4, pixiv: 9 };
 
 // 画作平台：pixiv 上的是画师的作品/会员号，不是 coser 的主页。
 const ARTWORK_PLATFORMS = new Set(['pixiv']);
@@ -1353,7 +1370,34 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
   const out = [];
   const seen = new Set();
   const list = Array.isArray(candidates) ? candidates : [];
+  // 浏览器引擎（Lens / Yandex / 必应 / 百度 / 谷歌）吐的是「一堆外链卡片」，天生没有相似度分数 —
+  // 这种命中只能算弱证据；SauceNAO 那种带分数的，低于 0.6 也说明「只是像」，不是同一个人。
+  const WEAK_ENGINES = new Set(['lens', 'yandex', 'bing', 'baidu', 'google']);
+  const similarityOf = (candidate) => {
+    const value = Number(candidate?.similarity);
+    return Number.isFinite(value) && value > 0 ? value : null;
+  };
+  // 0.45 以下基本是「同一类衣服/同一个展台」的误匹配，宁可当没查到，也别报个错人
+  const tooWeak = (candidate) => {
+    const similarity = similarityOf(candidate);
+    return similarity !== null && similarity < 0.45;
+  };
+  const confidenceOf = (candidate, platform) => {
+    const similarity = similarityOf(candidate);
+    const engine = String(candidate?.engine ?? '');
+    // 谷歌 Lens 的视觉匹配质量明显高于其它浏览器引擎（会指向图片发布的原始页面），
+    // 所以给它单独一档「视觉匹配」：不是原图命中的铁证，但也比一堆相似卡片靠谱。
+    if (!Boolean(candidate?.weak) && engine === 'lens' && similarity === null && !ARTWORK_PLATFORMS.has(platform)) {
+      return 'match';
+    }
+    const weak = Boolean(candidate?.weak)
+      || WEAK_ENGINES.has(engine)
+      || (similarity !== null && similarity < 0.6)
+      || ARTWORK_PLATFORMS.has(platform);
+    return weak ? 'weak' : 'direct';
+  };
   for (const candidate of list) {
+    if (tooWeak(candidate)) continue;
     const authorHit = candidate?.authorUrl ? matchPlatform(candidate.authorUrl) : null;
     const authorKey = authorHit ? authorHit.platform + '|' + authorHit.handleKey : '';
     const urls = [];
@@ -1380,7 +1424,14 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
         // 同一个号被多个引擎撞见时，谁先到并不代表谁的标题更完整（扫描日期在前、作者在后很常见），
         // 所以后面再遇到带名字的就补上。
         const existing = out.find((item) => item.platform + '|' + String(item.handle ?? '').replace(/^@/, '').toLowerCase() === dedupe);
-        if (existing && !existing.authorName && ownName) existing.authorName = ownName;
+        if (existing) {
+          if (!existing.authorName && ownName) existing.authorName = ownName;
+          // 两个不同引擎都指向同一个号 —— 这才叫「互证」，可以把弱证据提成已确认
+          const engines = existing.engines instanceof Set ? existing.engines : new Set([existing.evidence?.engine].filter(Boolean));
+          if (candidate.engine) engines.add(String(candidate.engine));
+          existing.engines = engines;
+          if (engines.size >= 2 && (existing.confidence === 'weak' || existing.confidence === 'match')) existing.confidence = 'direct';
+        }
         continue;
       }
       seen.add(dedupe);
@@ -1390,7 +1441,8 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
         url: hit.url,
         // 作者行带出来的名字（`Member: ... <a>名字</a>`）比作品标题更像「这个人叫什么」
         authorName: ownName,
-        confidence: candidate.weak ? 'weak' : 'direct',
+        confidence: confidenceOf(candidate, hit.platform),
+        engines: new Set([String(candidate.engine ?? '')].filter(Boolean)),
         evidence: {
           engine: candidate.engine ?? '',
           similarity: candidate.similarity ?? null,
@@ -1408,7 +1460,8 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
           platform: 'bilibili',
           handle: bili[1],
           url: `https://space.bilibili.com/${bili[1]}`,
-          confidence: candidate.weak ? 'weak' : 'direct',
+          confidence: confidenceOf(candidate, 'bilibili'),
+          engines: new Set([String(candidate.engine ?? '')].filter(Boolean)),
           evidence: {
             engine: candidate.engine ?? '',
             similarity: candidate.similarity ?? null,
@@ -1430,7 +1483,9 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
     return 2;
   };
   const bySource = new Map();
-  const rank = (account) => (account.confidence === 'direct' ? 0 : account.confidence === 'weak' ? 1 : 2);
+  const rank = (account) => (account.confidence === 'direct' ? 0
+    : account.confidence === 'match' ? 1
+      : account.confidence === 'weak' ? 2 : 3);
   for (const account of out) {
     // 没有原帖地址时退回自己的 url 分组：否则「同平台但没 sourceUrl」的两个人会被当成同一个人，
     // 只留下一个（真机上 Lens 的候选是带 sourceUrl 的，但其他引擎不一定）。
@@ -1476,15 +1531,19 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
     }
   }
 
-  // 排序：direct → weak（相似图）→ inferred；同级再按相似度降序、平台顺序
+  // 排序：direct → weak（相似图）→ inferred；同级优先按平台（推特 → IG → B站 → 微博 → Pixiv），
+  // 但相似度差距拉到 15 个百分点以上时，仍让更像的那个先 —— 免得一条低分推特挤掉一条高分微博。
   keptList.sort((a, b) => {
     const ra = rank(a);
     const rb = rank(b);
     if (ra !== rb) return ra - rb;
-    const sa = a.evidence?.similarity ?? -1;
-    const sb = b.evidence?.similarity ?? -1;
-    if (sb !== sa) return sb - sa;
-    return (PLATFORM_WEIGHT[a.platform] ?? 9) - (PLATFORM_WEIGHT[b.platform] ?? 9);
+    const sa = Number(a.evidence?.similarity ?? -1);
+    const sb = Number(b.evidence?.similarity ?? -1);
+    if (Number.isFinite(sa) && Number.isFinite(sb) && Math.abs(sb - sa) >= 0.15) return sb - sa;
+    const wa = PLATFORM_WEIGHT[a.platform] ?? 9;
+    const wb = PLATFORM_WEIGHT[b.platform] ?? 9;
+    if (wa !== wb) return wa - wb;
+    return sb - sa;
   });
   return keptList.slice(0, Math.max(1, Number(max) || 3));
 }
@@ -1705,23 +1764,45 @@ export function formatReply({ accounts = [], candidates = [], enginesUsed = [], 
   if (list.length) {
     const blocks = list.map((account) => {
       const url = String(account?.url ?? '').trim();
-      const guess = account.confidence === 'inferred'
-        ? '（推断，未核实）'
-        : account.confidence === 'weak' ? '（相似图，未核实）' : '';
-      const handle = `${displayHandle(account)}${url ? ` · ${url}` : ''}`;
+      // 证据行：告诉群友这条是哪个引擎给的、像到什么程度、源图在哪 ——
+      // 认得对不对，点一下源图就能自己判断，比机器人嘴硬可靠。
+      const evidence = account?.evidence ?? {};
+      // 引擎集合：同一账号被几个引擎撞见，直接决定「已确认」这个标签的分量
+      const engineSet = account?.engines instanceof Set && account.engines.size
+        ? account.engines
+        : new Set([evidence.engine].filter(Boolean));
+      const engineName = engineLabels([...engineSet]).join(' / ');
+      const similar = Number(evidence.similarity);
+      const simText = Number.isFinite(similar) && similar > 0 ? `，相似度 ${(similar * 100).toFixed(0)}%` : '';
+      const level = account.confidence === 'direct'
+        ? (engineSet.size >= 2 ? `已确认（${engineSet.size} 个引擎互证）` : '已确认（原图命中）')
+        : account.confidence === 'match' ? '视觉匹配，未核实'
+          : account.confidence === 'inferred' ? '推断，未核实' : '相似图，未核实';
+      const via = engineName ? `，来自 ${engineName}${simText}` : '';
+      const source = String(evidence.sourceUrl ?? '').trim();
+      const sourceLine = source && source !== url ? `\n🔗 图源：${trimText(source, 110)}` : '';
+      // 「已确认」和「视觉匹配」才报名字；更弱的证据一律写「待核对」，
+      // 免得一个长得像的号顶着别人的名字被当成结论。
+      const nameText = (account.confidence === 'direct' || account.confidence === 'match')
+        ? accountNameOf(account, candidates)
+        : (String(account?.name ?? '').trim() || '待核对');
       return [
         `🌐 平台：${platformLabel(account.platform)}`,
-        `👤 名字：${accountNameOf(account, candidates)}`,
-        `🆔 账号：${handle}${guess}`
+        `👤 名字：${nameText}`,
+        `🆔 账号：${displayHandle(account)}${url ? ` · ${url}` : ''}`,
+        `🏷 可信度：${level}${via}${sourceLine}`
       ].join('\n');
     });
     const head = `🎯 **某群友找鸡结果**${cached ? '（缓存）' : ''}`;
     let text = [head, '', blocks.join('\n\n')].join('\n');
     // 只有画作平台的结果时，得说清楚这不是 coser 本人的号
     if (list.every((account) => ARTWORK_PLATFORMS.has(account?.platform))) {
-      text += '\n\n· Pixiv 是画作平台（画师的作品页），不是 coser 本人的账号；真人号一般在推特';
+      text += '\n\n· Pixiv 是画作平台（画师的作品页），不是 coser 本人的账号；真人号一般在推特或 Instagram';
     }
-    if (text.length > 900) text = text.slice(0, 897) + '…';
+    if (list.some((account) => account?.confidence !== 'direct')) {
+      text += '\n\n· 标「未核实」的只是长得像，点图源核对过再认人';
+    }
+    if (text.length > 1000) text = text.slice(0, 997) + '…';
     return text;
   }
   const tried = enginesUsed.length ? engineLabels(enginesUsed).join(' / ') : '';
@@ -1738,7 +1819,7 @@ export function formatReply({ accounts = [], candidates = [], enginesUsed = [], 
       : `❌ 没查到账号。${tried}${cacheTag}，都空——这种一般是私图、新图，或者裁过${why ? ' ' + why : ''}`;
   const lines = [`🎯 **某群友找鸡结果**`, '', head];
   if (Number(artworkDropped) > 0) {
-    lines.push(`只翻到 ${Number(artworkDropped)} 张相似画作（相似度不够，没当成图源）；真人 coser 的号一般在推特`);
+    lines.push(`只翻到 ${Number(artworkDropped)} 张相似画作（相似度不够，没当成图源）；真人 coser 的号一般在推特或 Instagram`);
   }
   if (Number(nameDropped) > 0) {
     // 把被挡掉的 handle 也念出来：用户一眼能认出「这是另一个 coser 的号」。

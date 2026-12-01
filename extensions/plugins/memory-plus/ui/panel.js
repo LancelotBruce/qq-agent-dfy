@@ -210,7 +210,7 @@ function renderTools() {
     <span class="tip-text">手动工具：只触发后端已有的动作，不改判定规则；原始聊天存档保留 45 天、到期自动清理（清理前先备份），面板不提供手动删档</span>
     <div class="row-actions">
       <button class="btn xs ghost" type="button" data-tool="extract-now" title="不等定时器，马上跑一次自动提取（会花一次模型调用）">立刻提取</button>
-      <button class="btn xs ghost" type="button" data-tool="expire-now" title="把超过设定天数（默认 21 天）的短期记忆先写进过期留存，再移出档案">清理过期短期</button>
+      <button class="btn xs ghost" type="button" data-tool="expire-now" title="把超过设定天数（默认 60 天）的短期记忆先写进过期留存，再移出档案">清理过期短期</button>
       <button class="btn xs ghost" type="button" data-tool="refresh-names"${isGroup ? '' : ' disabled'} title="${isGroup ? '拉一次群成员实时名单，把档案里的旧昵称对齐（只改称呼）' : '只有群聊有群名片：先在左侧选中一个群'}">刷新群名片</button>
       <button class="btn xs ghost" type="button" data-tool="diag" title="零成本自查：长期/画像/候选/短期各几条、每个会话上次提取是什么时候，一眼看出记忆是不是停摆了">自检</button>
     </div>

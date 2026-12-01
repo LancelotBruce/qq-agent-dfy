@@ -269,7 +269,7 @@ export function buildMemoryBlock({
       const flag = hits >= promoteMin ? '⚑建议晋升：' : '';
       const bits = [];
       if (hits > 0) bits.push(`提及×${hits}`);
-      bits.push(`${daysLeft(s.createdAt, ttlDays)} 天后过期`);
+      bits.push(`${daysLeft(Number(s.lastHitAt) || Number(s.createdAt), ttlDays)} 天后过期`);
       const tail = bits.length ? `（${bits.join('，')}）` : '';
       if (isAppt) {
         // 约定必须带"说好的具体时刻"。只写"明天三点"的话，模型每过一天就重新理解一遍，

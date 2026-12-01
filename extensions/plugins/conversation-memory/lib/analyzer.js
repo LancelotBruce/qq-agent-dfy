@@ -220,7 +220,10 @@ export async function runAnalysis({ memoryRoot, longterm, settings = {}, log = (
         messages: buildMessages(c.chunk, maxChars),
         tools: null,
         temperature: 0.2,
-        maxTokens: 500,
+        // 本机实测（2026-12-01）：Xing4.1-Preview 即便传了 thinkingMode:'off' 仍会先写
+        // reasoning，500 的预算常被它吃光、content 直接空串（调试日志里 contentChars=0）。
+        // 提到 2500 给思考留出空间；关思考的意图保留，模型支持时仍不浪费。
+        maxTokens: 2500,
         // 这是结构化抽取，不需要思考：跟着用户设置走（可能开着 thinking）时，
         // reasoning 会把 max_tokens 吃光、content 变成空串。按次强制关掉。
         skillContext: { thinkingMode: 'off' }

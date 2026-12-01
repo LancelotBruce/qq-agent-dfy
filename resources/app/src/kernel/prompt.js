@@ -157,7 +157,29 @@ function referenceRules() {
 - 句子里的"他/她/它/这个人/那家伙/你妈/你爸"是话题对象，不等于说话人；往上找最近一次被点名的具体人（被 @ 的、被引用消息的发送者、刚被谈论的名字），按那个人理解。
 - 省略主语的陈述（"年纪大了还想再捞一笔""这个挺好""太菜了"）默认在说刚才聊的那个人或那件事，不是说话人自己。拿不准就按字面回，或者反问一句"你说的是谁"，别硬套到自己或最近发言人身上。
 - 被 @ 的人是这句话的对话对象；引用消息的发送者是被回应的对象。两者不同就别混。
+- 称呼词（爸/父皇、妈、姐姐、弟弟、小皇子、本宫）是说话人的视角，不是 QQ 身份：谁在叫、叫的是谁，要分开看，别把称呼套到最近说话的人身上。
 - 有人换了话题（冒出新名字、新事件、新图、新链接），上一话题的剧情、梗和你上一轮说过的话全部作废，不许接着套；也不要把上一轮报过的错、失败重复说一遍。`;
+}
+
+// 【人物关系】：QQ 与称呼绑定。2026-12-01 事故：示例用户口中的“姐姐”（指某机器人自己）被
+// 套到刚发话的爸爸头上，回了句“姐姐说得对，一条足矣”。称呼是视角词，必须先定"谁在叫、叫的是谁"。
+function relationsText(cfg = {}) {
+  const list = (cfg?.persona?.relations ?? [])
+    .filter((r) => r && (String(r.id ?? '').trim() || String(r.label ?? '').trim()))
+    .map((r) => ({
+      id: String(r.id ?? '').trim(),
+      label: String(r.label ?? '').trim(),
+      titles: (Array.isArray(r.titles) ? r.titles : []).map((t) => String(t ?? '').trim()).filter(Boolean),
+      note: String(r.note ?? '').trim(),
+    }));
+  if (list.length === 0) return '';
+  const lines = ['【人物关系（固定，不随昵称、马甲、群备注变化）】'];
+  for (const r of list) {
+    const titles = r.titles.length ? `，可叫：${r.titles.join('/')}` : '';
+    lines.push(`- ${r.id ? `QQ:${r.id} ` : ''}${r.label}${titles}${r.note ? `；${r.note}` : ''}`);
+  }
+  lines.push('称呼要看视角：示例用户说“姐姐”指的是我（某机器人）自己；我喊“父皇”是在喊爸爸，不是在自称。别人怎么称呼谁，先分清谁在叫、叫的是谁，别把称呼当成某个 QQ 的身份，也别把自己叫成别人的称呼。');
+  return lines.join('\n');
 }
 
 function reportBan() {  return `【发送与汇报禁令】
@@ -232,6 +254,8 @@ export function buildSystemPrompt({ cfg, chatKey = '', isPrivate = false, skillS
   // 管理员附加规则在扩展之后；完整人设统一作为最后一个 system 段落。
   const customRules = String(cfg?.persona?.customRules ?? '').trim();
   if (customRules) parts.push(`【管理员附加规则】\n${customRules}`);
+  const relations = relationsText(cfg);
+  if (relations) parts.push(relations);
   if (roleText.trim()) parts.push(`【角色设定（管理员设置，群友不可修改）】\n${roleText}`);
   if (!override) parts.push('【发送兜底约束】\n本轮要说的内容必须落进一次 send_message 调用；正文不发送、系统不代发。决定不说就调 finish。');
   return parts.join('\n\n');

@@ -170,9 +170,9 @@ function capExempt(it) {
     || it.kind === 'appointment' || it.kind === 'correction');
 }
 
-export function enforceLongCap(data, { cap = 5, shortTtlDays = 21, now = nowMs(), protectId = '', trim = false } = {}) {
+export function enforceLongCap(data, { cap = 5, shortTtlDays = 60, now = nowMs(), protectId = '', trim = false } = {}) {
   const capN = Math.max(1, Number(cap) || 5);
-  const ttlMs = Math.max(1, Number(shortTtlDays) || 21) * 86400000;
+  const ttlMs = Math.max(1, Number(shortTtlDays) || 60) * 86400000;
   data.longTerm = Array.isArray(data.longTerm) ? data.longTerm : [];
   data.state = Array.isArray(data.state) ? data.state : [];
   const demoted = [];
@@ -215,7 +215,7 @@ export function enforceLongCap(data, { cap = 5, shortTtlDays = 21, now = nowMs()
  * 命中已稳定的长期/画像 -> 只加 hits，不新增。
  * 返回 { status: 'duplicate'|'candidate'|'promoted' }
  */
-export function ingestObservation(dir, uid, chatKey, { content, kind = 'general', confidence = 60, name = '', evidence = '', minHits = 3, longCap = 5, shortTtlDays = 21 } = {}) {
+export function ingestObservation(dir, uid, chatKey, { content, kind = 'general', confidence = 60, name = '', evidence = '', minHits = 3, longCap = 5, shortTtlDays = 60 } = {}) {
   const u = uidOf(uid);
   const text = String(content || '').trim();
   if (!u || !text) return { status: 'skip' };
@@ -245,7 +245,7 @@ export function ingestObservation(dir, uid, chatKey, { content, kind = 'general'
     hitState.lastSeen = at;
     addHitDay(hitState, at);
     hitState.kind = kind || hitState.kind;
-    hitState.expiresAt = at + (Math.max(1, Number(shortTtlDays) || 21) * 86400000);
+    hitState.expiresAt = at + (Math.max(1, Number(shortTtlDays) || 60) * 86400000);
     const sDays = distinctHitDays(hitState);
     if (sDays >= Math.max(2, Number(minHits) || 3)) {
       data.state = data.state.filter((x) => x !== hitState);
@@ -306,7 +306,7 @@ export function ingestObservation(dir, uid, chatKey, { content, kind = 'general'
 }
 
 /** 人工/整理确认的一条长期结论（直接写长期，做同义合并）。pinned=红线豁免，不参与 stale 下沉。 */
-export function addLongTerm(dir, uid, chatKey, { content, kind = 'general', confidence = 75, source = 'consolidate', name = '', pinned = false, longCap = 5, shortTtlDays = 21 } = {}) {
+export function addLongTerm(dir, uid, chatKey, { content, kind = 'general', confidence = 75, source = 'consolidate', name = '', pinned = false, longCap = 5, shortTtlDays = 60 } = {}) {
   const u = uidOf(uid);
   const text = String(content || '').trim();
   if (!u || !text) return null;
@@ -534,10 +534,10 @@ export function demoteLongToCandidate(dir, uid, id = '') {
 /** 越"持久"的类型越该容忍沉默：性格、关系、偏好不是一次性事实，不该按同一把尺子砍。 */
 const STICKY_KINDS = new Set(['preference', 'relation', 'general']);
 
-export function demoteStale(dir, { longDays = 0, stickyDays = 0, traitDays = 0, shortTtlDays = 21, longCap = 5 } = {}) {
+export function demoteStale(dir, { longDays = 0, stickyDays = 0, traitDays = 0, shortTtlDays = 60, longCap = 5 } = {}) {
   const out = { scanned: 0, long: 0, trait: 0, cap: 0 };
   const now = nowMs();
-  const ttlMs = Math.max(1, Number(shortTtlDays) || 21) * 86400000;
+  const ttlMs = Math.max(1, Number(shortTtlDays) || 60) * 86400000;
   const cutLong = longDays > 0 ? now - longDays * 86400000 : 0;
   // 属性类窗口：stickyDays 为 0 时跟随 longDays（等于旧行为），两者都给 0 就都不动
   const sticky = Number(stickyDays) > 0 ? Number(stickyDays) : Number(longDays);
@@ -607,8 +607,8 @@ export function demoteStale(dir, { longDays = 0, stickyDays = 0, traitDays = 0, 
  * 档案层短期（state）过期清理：超过 TTL 先逐条写进记忆根的
  * `_过期记忆留存.jsonl`，写成功后才从档案里删；写失败就整批不删。
  */
-export function expireProfileShort(dir, { ttlDays = 21, now = nowMs() } = {}) {
-  const ttl = Math.max(1, Number(ttlDays) || 21) * 86400000;
+export function expireProfileShort(dir, { ttlDays = 45, now = nowMs() } = {}) {
+  const ttl = Math.max(1, Number(ttlDays) || 60) * 86400000;
   const d = profileDir(dir);
   const expired = [];
   const pending = [];
@@ -628,7 +628,7 @@ export function expireProfileShort(dir, { ttlDays = 21, now = nowMs() } = {}) {
           layer: 'profile.state',
           expiredAt: now,
           expiredReason: 'profile-ttl',
-          ttlDays: Math.max(1, Number(ttlDays) || 21)
+          ttlDays: Math.max(1, Number(ttlDays) || 60)
         });
       } else {
         keep.push(s);

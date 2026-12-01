@@ -64,6 +64,8 @@ export function buildDefaultConfig({ portOffset = 0, personaText = '' } = {}) {
       botName: '小鲸鱼', selfNickname: '',
       roleText: personaText,           // 默认 = 出厂人设全文（SPEC §17.4，逐字复刻）
       participation: 'medium', customRules: '', systemPromptOverride: '',
+      // 固定关系表：QQ 与称呼绑定，人改名换马甲也不变（称呼词是视角词，不能按字面套人）
+      relations: [],
     },
     customPersonas: [], personaByChat: {}, personaUnified: true,
     allow: { groups: [], private: [] },

@@ -60,10 +60,39 @@ function isFiller(text, cfg = {}) {
   return false;
 }
 
+/**
+ * 带内容的「媒体」：合并转发、聊天记录、链接、卡片、视频、语音。
+ * 渲染成 [xxx] 看着像纯媒体，其实里面是别人说的话/别人发的链接 —— 不能当表情包刷屏算水，
+ * 否则会把「转发一段记录过来给你看」误拦掉（7 天回放里有 26 条是这类）。
+ */
+const FORWARD_LIKE = /\[(合并转发|聊天记录|链接|卡片|视频|语音)/;
+
+/**
+ * 单条消息里塞几张图，就算「表情包轰炸」——不用等连发，这一条当场就免回。
+ * 4 张起算：一次发 1~3 张（对比图、截图）属于正常分享；4 张以上基本是在刷图。
+ */
+const BOMB_IMGS = 4;
+const MEDIA_TAG = /\[(图片|表情|动画表情|商城表情)/g;
+
+/** 这条消息一共几张图（渲染标签数 与 media 数组长度取较大者）。 */
+function mediaCount(entry, text) {
+  const tags = String(text ?? '').match(MEDIA_TAG);
+  const fromTags = tags ? tags.length : 0;
+  const fromList = Array.isArray(entry?.media) ? entry.media.length : 0;
+  return Math.max(fromTags, fromList);
+}
+
 /** 这条消息算不算「水」。返回原因字符串，正常消息返回 null。 */
 function waterReason(entry, cfg = {}) {
   const text = String(entry?.text ?? '');
-  if (cfg.skipMedia !== false && isMediaOnly(text)) return '只有表情/图片';
+  if (cfg.skipMedia !== false && !FORWARD_LIKE.test(text)) {
+    const imgs = mediaCount(entry, text);
+    // 带文字的多图（「看这四张[图片]×4」）是正常分享，不算轰炸；只认一点字都没有的纯图。
+    if (isMediaOnly(text)) {
+      if (imgs >= BOMB_IMGS) return `单条 ${imgs} 张图`;
+      return '只有表情/图片';
+    }
+  }
   if (cfg.skipFiller !== false && isFiller(text, cfg)) return '纯水话';
   return null;
 }
@@ -124,6 +153,16 @@ function decide(payload = {}) {
     const reason = waterReason(entry, cfg);
     const count = bumpStreak(chatKey, senderId, Boolean(reason), cfg);
     if (!reason) return undefined;
+
+    // 表情包轰炸：单条就塞了 4 张以上图。这一条本身就是刷屏，不用等凑够条数。
+    if (reason.startsWith('单条')) {
+      stats.suppressed++;
+      stats.lastReason = `${reason}（图轰炸）`;
+      stats.lastChat = chatKey;
+      stats.lastAt = Date.now();
+      return { skip: true, reason: stats.lastReason };
+    }
+
     const threshold = Math.max(2, Number(cfg.threshold) || 3);
     if (count < threshold) return undefined;
 

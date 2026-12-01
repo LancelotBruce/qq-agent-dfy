@@ -543,7 +543,7 @@
           <p class="lede">不做强制自启，只做一个默认关的独立开关：需要无人值守回线时才开，其余时间启动项保持干净。它只负责把 QQ 拉起来，不管登录。</p>
           <ul>
             <li><b>为什么单做一层</b>：<code>overrides</code> 组合层能执行系统命令、写注册表；普通插件没有这条权限。新层 <code>qq-autostart</code>，<code>order=30</code>，只注册 <code>/api/qq-autostart</code> 和设置页资源。</li>
-            <li><b>开启做什么</b>：写 <code>HKCU\Software\Microsoft\Windows\CurrentVersion\Run\QQAgentQQAutoStart</code>，指向 <code>tools\start-qq.vbs</code>；脚本按设定延迟（5–300 秒，默认 45）用 <code>wscript</code> 拉起 <code>D:\PTencent\QQNT\QQ.exe</code>，窗口正常显示。</li>
+            <li><b>开启做什么</b>：写 <code>HKCU\Software\Microsoft\Windows\CurrentVersion\Run\QQAgentQQAutoStart</code>，指向 <code>tools\start-qq.vbs</code>；脚本按设定延迟（5–300 秒，默认 45）用 <code>wscript</code> 拉起 <code>D:\<QQ安装目录>\QQNT\QQ.exe</code>，窗口正常显示。</li>
             <li><b>关闭做什么</b>：删启动值和 VBS；状态同时检查“启动项在 + 脚本在”，脚本丢了会提示重新保存，避免留一个指向空文件的死启动项。</li>
             <li><b>边界</b>：不碰 <code>DaFeiYuWatchdog.lnk</code>/<code>start-watchdog.vbs</code>，不碰 SnowLuma 的 <code>autoStart</code>，不代填密码、不自动登录；QQ 本身没设自动登录时，开机后仍要扫码。</li>
             <li><b>实测</b>：默认 <code>enabled=false</code>；开→关一次，Run 值和 VBS 都清干净；重启加载后接口 GET/POST 正常，设置页返回 200 且卡片已注入；OneBot 恢复 <code>ready</code>，<code>self=1000000001</code>。</li>

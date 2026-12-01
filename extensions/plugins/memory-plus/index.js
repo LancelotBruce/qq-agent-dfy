@@ -37,7 +37,7 @@ const {
   listChats, dataDir, chatState, longMetaMap, touchMemberSeen, membersWithoutMemory,
   getLabelQueue, setLabelQueue, shiftLabelQueue, clearLabelQueue, chatsWithLabelQueue,
   chatDirOf, writeLongSnapshot, setStoreDir, coreMemoryRoot, memRoot, sameImpression,
-  distinctHitDays, dayKeyOf, addHitDay
+  distinctHitDays, dayKeyOf, addHitDay, explainSame
 } = storeMod;
 
 const {
@@ -71,7 +71,7 @@ function longCapOf(c) {
 function ttlOf(c) {
   return {
     long: Number(c.longTtlDays) || 0,
-    short: Math.max(1, Number(c.shortTtlDays) || 21),
+    short: Math.max(1, Number(c.shortTtlDays) || 60),
     minHits: Math.max(2, Number(c.promoteMinHits) || 3),
     demoteLong: Number(c.demoteLongDays) || 0,
     demoteTrait: Number(c.demoteTraitDays) || 0
@@ -194,7 +194,9 @@ function autoPromoteIfReady(ctx, userId, item) {
     const c = cfg();
     const minHits = Math.max(1, Number(c.promoteMinHits) || 3);
     const hits = Math.max(0, Number(item.hits) || 0);
-    if (hits < minHits) return null;
+    // 光次数够不算稳：必须跨天（同一天一批消息重复刷出来的次数不算"复现"）
+    const days = distinctHitDays(item);
+    if (hits < minHits || days < Math.min(2, minHits)) return null;
     const kind = String(item.kind || 'general');
     if (!AUTO_PROMOTE_KINDS.has(kind)) return null;
     const body = String(item.content || '').trim().slice(0, 300);
@@ -215,7 +217,7 @@ function autoPromoteIfReady(ctx, userId, item) {
       confidence: 80,
       source: 'auto',
       longCap: cap,
-      shortTtlDays: Math.max(1, Number(c.shortTtlDays) || 30)
+      shortTtlDays: Math.max(1, Number(c.shortTtlDays) || 60)
     });
     ctx.memory.append(ctx.chatKey, 'memberImpression', body, { userId, target: '' });
     const r = promoteShortItem(ctx.chatKey, userId, item.id, { reason: `提及满 ${hits} 次，自动晋升`, by: 'auto' });
@@ -278,7 +280,7 @@ function registerTools(api) {
               + '记错了就去面板的长期记忆里删掉它。'
           };
         }
-        const ttl = Math.max(1, Number(cfg().shortTtlDays) || 21);
+        const ttl = Math.max(1, Number(cfg().shortTtlDays) || 60);
         const minHits = Math.max(1, Number(cfg().promoteMinHits) || 3);
         const head = r.merged
           ? `已累加：这件事你之前记过，现在 ${days} 个不同天、共 ${item.hits} 次`
@@ -342,11 +344,11 @@ function registerTools(api) {
           const shorts = shortEntry?.short || [];
           if (shorts.length) {
             lines.push('  —— 短期（可能不准，会自动过期）——');
-            const ttl = Math.max(1, Number(cfg().shortTtlDays) || 21);
+            const ttl = Math.max(1, Number(cfg().shortTtlDays) || 60);
             for (const s of shorts) {
               const hits = Math.max(0, Number(s.hits) || 0);
               const days = distinctHitDays(s);
-              lines.push(`  · ${s.content}（${kindLabel(s.kind)}${hits > 0 ? `，提及×${hits}／${days}天` : ''}，${daysLeft(s.createdAt, ttl)} 天后过期）id=${s.id}`);
+              lines.push(`  · ${s.content}（${kindLabel(s.kind)}${hits > 0 ? `，提及×${hits}／${days}天` : ''}，${daysLeft(Number(s.lastHitAt) || Number(s.createdAt), ttl)} 天后过期）id=${s.id}`);
             }
           }
           if (!longItems.length && !shorts.length) lines.push('  （还没有任何记忆）');
@@ -375,7 +377,7 @@ function registerTools(api) {
     id: 'promote_impression',
     name: '把短期记忆晋升为长期记忆',
     description: '把反复出现、你判断足够稳定的**短期记忆**晋升为**长期记忆**（写进群友档案，不再自动过期）。'
-      + '先看不同天命中：同一件事至少在 3 个不同天出现才可信；只是同一天刷屏、或只有一两次，别晋升。必须写理由。长期每人最多 5 条，满了会把最弱的一条落回短期。',
+      + `先看跨天命中的天数：同一件事至少在 ${Math.max(2, Number(cfg().promoteMinHits) || 2)} 个不同天出现，或被记满同样次数且至少跨 2 天，才可信；只是同一天刷屏、或只出现过一次，一律别晋升（只有人工标注红线 redline 例外）。必须写理由。长期每人最多 ${Math.max(1, Number(cfg().longPerMember) || 5)} 条，满了会把最弱的一条落回短期。`,
     category: 'memory',
     icon: '⬆️',
     parameters: {
@@ -409,10 +411,13 @@ function registerTools(api) {
         }
         const hits = Math.max(0, Number(item?.hits) || 0);
         const days = distinctHitDays(item);
-        // 手工记的（人工确认过）不卡阈值；模型记的要看“不同天命中”
+        // 手工记的（人工确认过）不卡阈值；模型记的要看”跨天复现”
         const manual = item?.source === 'manual';
-        // 转正门槛两选一：命中次数够，或分布的天数够（次数优先，见 2.13.8）
-        if (item && !manual && days < minHits && hits < minHits && args?.force !== true) {
+        // 只有人工标注红线（redline，等同人工确认）例外；其余类型一律至少 2 次，不做单次晋升
+        const noThreshold = args?.redline === true;
+        // 普通观察：跨 minHits 天出现过，或被记满 minHits 次且至少跨 2 天（防同日刷屏冒充稳定特征）
+        const enough = days >= minHits || (hits >= minHits && days >= 2);
+        if (item && !manual && !noThreshold && !enough && args?.force !== true) {
           return {
             content: `这条记了 ${hits} 次、分布在 ${days} 个不同天（阈值 ${minHits} 次），还不到该晋升的程度。`
               + '同一件事再被提到、次数凑够就行，不必等够天数；确认无误也可以带 force=true 重试。',
@@ -422,8 +427,11 @@ function registerTools(api) {
         const body = trimText(item?.content || args?.content, 300);
         if (!body) return { content: '要晋升的正文是空的', isError: true };
         // 档案层先写：面板/提示词以 profiles 的 longTerm 为准；旧核心 append 继续保留兼容。
+        // 记下返回值和写入时刻：合并到已有同义条 与 真新增一条，回执要能分开（否则"晋升成功"是虚的）
+        const t0 = Date.now();
+        let lt = null;
         try {
-          addLongTerm(profileDirResolved(cfg()), userId, ctx.chatKey, {
+          lt = addLongTerm(profileDirResolved(cfg()), userId, ctx.chatKey, {
             content: body,
             kind: looksLikeAppointment(body) ? 'appointment' : (KINDS.includes(item?.kind) ? item.kind : 'general'),
             confidence: 85,
@@ -431,7 +439,7 @@ function registerTools(api) {
             name: '',
             pinned: args?.redline === true,
             longCap: longCapOf(cfg()),
-            shortTtlDays: Number(cfg().shortTtlDays) || 21
+            shortTtlDays: Number(cfg().shortTtlDays) || 60
           });
         } catch (error) {
           verbose(`档案长期写入失败：${error?.message ?? error}`);
@@ -452,9 +460,13 @@ function registerTools(api) {
           });
         }
         if (args?.redline === true) setLongMeta(ctx.chatKey, body, { pinned: true });
+        // 如实回执：档案层没写进去 / 已合并到同义条，都不该说成"新增了一条"
+        const ltMark = !lt
+          ? '（档案层没写进去，只有核心记忆生效，建议稍后复查）'
+          : (Number(lt.createdAt) >= t0 - 1000 ? '' : '（档案里已有同义条目，按合并计数处理，不是新增）');
         return {
-          content: `已晋升为长期记忆：「${body}」（${hits > 0 ? `提及×${hits}、跨${days}天` : '手工确认'}，理由：${reason}）。`
-            + '这条不再会过期；以后引用它不需要加"最近""好像"。长期每人最多 5 条。'
+          content: `已晋升为长期记忆：「${body}」（${hits > 0 ? `提及×${hits}、跨${days}天` : '手工确认'}，理由：${reason}）${ltMark}。`
+            + `这条不再会过期；以后引用它不需要加"最近""好像"。长期每人最多 ${Math.max(1, Number(cfg().longPerMember) || 5)} 条。`
         };
       } catch (error) {
         return { content: `晋升失败：${error?.message ?? error}`, isError: true };
@@ -1013,7 +1025,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
           ingestObservation(pdir, it.userId, chatKey, {
             content: it.content, kind, confidence: Number(it.confidence) || (kind === 'appointment' ? 85 : 65),
             name: it.name || '', minHits: Number(c.promoteMinHits) || 3, evidence: it.evidence || '',
-            longCap: longCapOf(c), shortTtlDays: Number(c.shortTtlDays) || 21
+            longCap: longCapOf(c), shortTtlDays: Number(c.shortTtlDays) || 60
           });
         } catch (error2) { verbose(`档案候选写入失败：${error2?.message ?? error2}`); }
         result.extracted += 1;
@@ -1125,7 +1137,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
               source: 'consolidate',
               name: entry.name || long?.name || '',
               longCap: longCapOf(c),
-              shortTtlDays: Number(c.shortTtlDays) || 21
+              shortTtlDays: Number(c.shortTtlDays) || 60
             });
           } catch (error2) { verbose(`档案长期写入失败：${error2?.message ?? error2}`); }
         }
@@ -1178,7 +1190,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
       longDays: dl,
       stickyDays: ds,
       traitDays: dt,
-      shortTtlDays: Number(c.shortTtlDays) || 21,
+      shortTtlDays: Number(c.shortTtlDays) || 60,
       longCap: longCapOf(c)
     });
   } catch (error) {
@@ -2785,7 +2797,7 @@ async function handleAction(key, body, ctx) {
       const pdir = profileDirResolved(cfg());
       const list = listProfiles(pdir).map((p) => profileSummary(pdir, p.userId)).filter(Boolean);
       list.sort((a, b) => (b.long + b.portrait) - (a.long + a.portrait));
-      return { body: { ok: true, dir: pdir, count: list.length, items: list, ttl: { long: Number(cfg().longTtlDays) || 0, short: Math.max(1, Number(cfg().shortTtlDays) || 21), minHits: Math.max(2, Number(cfg().promoteMinHits) || 3), demoteLong: Number(cfg().demoteLongDays) || 0, inject: Math.max(1, Number(cfg().longPerMember) || 5) } } };
+      return { body: { ok: true, dir: pdir, count: list.length, items: list, ttl: { long: Number(cfg().longTtlDays) || 0, short: Math.max(1, Number(cfg().shortTtlDays) || 60), minHits: Math.max(2, Number(cfg().promoteMinHits) || 3), demoteLong: Number(cfg().demoteLongDays) || 0, inject: Math.max(1, Number(cfg().longPerMember) || 5) } } };
     }
 
     case 'profile-detail': {
@@ -2847,7 +2859,7 @@ async function handleAction(key, body, ctx) {
         longDays: Number(cfg().demoteLongDays) || 0,
         stickyDays: Number(cfg().demoteStickyDays) || 0,
         traitDays: Number(cfg().demoteTraitDays) || 0,
-        shortTtlDays: Number(cfg().shortTtlDays) || 21,
+        shortTtlDays: Number(cfg().shortTtlDays) || 60,
         longCap: longCapOf(cfg())
       });
       return { body: { ok: true, ...r } };
@@ -3238,6 +3250,91 @@ async function handleAction(key, body, ctx) {
           backoffUntil: autoExtractBackoffUntil,
           lastExtractError,
           counts: { ...stats(), ...profCounts }
+        }
+      };
+    }
+
+    /**
+     * 晋升机制调试：谁卡在哪一步、为什么升不上去。
+     *
+     * 短期层"命不命中"取决于 sameImpression 的合并判定，而阈值都是暗的：
+     * 只看条数看不出问题。这里按「次数 / 跨天 / 类型 / 正文长度」逐项归因，
+     * 每条卡住的原因单独计数；已经够格的列进 ready，一眼能看到待晋升队列。
+     * 传 { a, b } 时顺带返回两条文本的相似度明细（调合并阈值用，不改判定）。
+     */
+    case 'diag-promote': {
+      const c = cfg();
+      const ttl = ttlOf(c);
+      const cap = longCapOf(c);
+      const now = Date.now();
+      const needDays = Math.min(2, ttl.minHits);
+      const hist = { '0': 0, '1': 0, '2': 0, '3+': 0 };
+      const blocked = { hits: 0, days: 0, kind: 0, tooShort: 0 };
+      const rows = [];
+      const ready = [];
+      let shortTotal = 0;
+      let ageSum = 0;
+      for (const chatKey of listChats()) {
+        const members = chatMembers(chatKey) || {};
+        let short = 0;
+        for (const [userId, m] of Object.entries(members)) {
+          for (const s of m.short || []) {
+            shortTotal += 1;
+            short += 1;
+            const hits = Math.max(0, Number(s.hits) || 0);
+            const bucket = hits >= 3 ? '3+' : String(hits);
+            hist[bucket] = (hist[bucket] || 0) + 1;
+            const days = distinctHitDays(s);
+            const stamp = Number(s.lastHitAt) || Number(s.updatedAt) || Number(s.createdAt) || now;
+            const age = Math.max(0, Math.round((now - stamp) / 86400000));
+            ageSum += age;
+            const kind = String(s.kind || 'general');
+            const text = String(s.content || '').trim();
+            const row = { chatKey, userId, name: m.name || '', kind, hits, days, ageDays: age, content: text.slice(0, 160) };
+            if (text.length < 4) { blocked.tooShort += 1; continue; }
+            if (hits < ttl.minHits) { blocked.hits += 1; continue; }
+            if (days < needDays) { blocked.days += 1; continue; }
+            if (!AUTO_PROMOTE_KINDS.has(kind)) { blocked.kind += 1; continue; }
+            ready.push(row);
+          }
+        }
+        rows.push({ chatKey, short });
+      }
+      const pdir = profileDirResolved(c);
+      let longTotal = 0;
+      let profiles = 0;
+      let profileShort = 0;
+      for (const p of listProfiles(pdir)) {
+        profiles += 1;
+        longTotal += Array.isArray(p?.longTerm) ? p.longTerm.length : 0;
+        profileShort += Array.isArray(p?.state?.short) ? p.state.short.length : 0;
+      }
+      const pair = (body?.a !== undefined && body?.b !== undefined)
+        ? explainSame(String(body.a), String(body.b))
+        : null;
+      return {
+        body: {
+          ok: true,
+          config: { shortTtlDays: ttl.short, promoteMinHits: ttl.minHits, longPerMember: cap, storeDir: dataDir() },
+          totals: {
+            chats: rows.length,
+            shortTotal,
+            profileShort,
+            profiles,
+            longTotal,
+            avgAgeDays: shortTotal ? Number((ageSum / shortTotal).toFixed(1)) : 0,
+            readyCount: ready.length
+          },
+          rules: {
+            needHits: ttl.minHits,
+            needDays,
+            autoKinds: [...AUTO_PROMOTE_KINDS]
+          },
+          histogram: hist,
+          blocked,
+          ready: ready.sort((a, b) => b.hits - a.hits || b.days - a.days).slice(0, 50),
+          chats: rows,
+          pair
         }
       };
     }
@@ -3987,7 +4084,7 @@ function startTimers() {
         longDays: Number(c.demoteLongDays) || 0,
         stickyDays: Number(c.demoteStickyDays) || 0,
         traitDays: Number(c.demoteTraitDays) || 0,
-        shortTtlDays: Number(c.shortTtlDays) || 21,
+        shortTtlDays: Number(c.shortTtlDays) || 60,
         longCap: longCapOf(c)
       });
       if (r.long || r.trait || r.cap) verbose(`自动回落：长期 ${r.long}、画像 ${r.trait}、上限挤下 ${r.cap}`);
@@ -4011,7 +4108,7 @@ function startTimers() {
           longDays: Number(c.demoteLongDays) || 0,
           stickyDays: Number(c.demoteStickyDays) || 0,
           traitDays: Number(c.demoteTraitDays) || 0,
-          shortTtlDays: Number(c.shortTtlDays) || 21,
+          shortTtlDays: Number(c.shortTtlDays) || 60,
           longCap: longCapOf(c)
         });
         if (r.long || r.trait || r.cap) log(`启动自动回落：长期 ${r.long}、画像 ${r.trait}、上限挤下 ${r.cap}`);
