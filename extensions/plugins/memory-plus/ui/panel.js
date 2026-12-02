@@ -21,6 +21,11 @@ const state = {
   pending: new Map(),
   snapshot: null,
   activeChat: '',
+  activeProf: '',
+  mode: 'person',
+  initialized: false,
+  people: [],
+  showChats: false,
   longs: [],
   sort: 'count',
   diagText: '',
@@ -180,7 +185,8 @@ function renderStats() {
     ['记过的人', Number(stats.members) || 0],
     ['待裁决', Number(stats.pendingQuestions) || 0],
     ['已过期', Number(stats.expired) || 0],
-    ['已晋升', Number(stats.promoted) || 0]
+    ['已晋升', Number(stats.promoted) || 0],
+    ['已降级', Number(stats.demoted) || 0]
   ];
   el('stats').innerHTML = cards.map(([k, v]) => (
     `<div class="stat"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`
@@ -193,7 +199,8 @@ function renderBanner() {
   const host = el('banner');
   if (!host) return;
   const n = Number((state.snapshot?.stats || {}).members) || 0;
-  host.innerHTML = `<div class="muted banner-line">人物画像和三层记忆都在左栏「按 QQ 号档案」里${n ? `（${n} 人）` : ''}，点开某人就能改文字 / 维度 / 置信度。</div>`;
+  const pc = (state.people || []).length;
+  host.innerHTML = `<div class="muted banner-line">左栏已改成按 QQ 号${pc ? `（${pc} 人）` : ''}：一个人一份档案，不管在哪个群都读同一套画像 / 长期 / 近期印象。</div>`;
 }
 
 /** 维护菜单：立刻提取 / 刷新群名片 / 自检。
@@ -211,50 +218,82 @@ function renderTools() {
     </button>
     <button class="menu-item" type="button" data-tool="refresh-names"${isGroup ? '' : ' disabled'}>
       <span class="mi-t">刷新群名片</span>
-      <span class="mi-d">${isGroup ? '拉一次群成员实时名单，把档案里的旧昵称对齐（只改称呼）' : '先在左侧选中一个群：只有群聊有群名片'}</span>
+      <span class="mi-d">${isGroup ? '拉一次群成员实时名单，把档案里的旧昵称对齐（只改称呼）' : '先在「按群查看」里选中一个群：只有群聊有群名片'}</span>
     </button>
     <div class="menu-sep"></div>
     <button class="menu-item" type="button" data-tool="diag">
       <span class="mi-t">自检</span>
       <span class="mi-d">零成本：长期 / 画像 / 候选 / 短期各几条、各会话上次提取时间，附当前任务状态</span>
     </button>
-    <div class="menu-foot">短期留存 60 天，到期自动过期，不需要手动清理。</div>
+    <div class="menu-foot">当前整理对象：${esc(chatKey || '（在「按群查看」里选一个群）')}<br>短期留存 60 天，到期自动过期，不需要手动清理。</div>
     <div id="diag-out" class="muted"${state.diagText ? '' : ' hidden'}>${esc(state.diagText || '')}</div>`;
 }
 
+/** 左栏：默认按 QQ 号排人（一人一份、跨群合并）；群列表收在下面，按需展开。 */
 function renderChats() {
   const chats = state.snapshot?.chats || [];
-  const profActive = state.activeChat === '__profiles' ? ' active' : '';
-  const profItem = `<div class="chat-item prof-entry${profActive}" data-key="__profiles">
-      <div class="key">按 QQ 号档案</div>
-      <div class="sub">一人一份 · 点开可调试人物画像</div>
+  const people = state.people || [];
+  const personKey = (p) => String(p.userId || '');
+  const personItem = (p) => {
+    const active = (state.mode === 'person' && String(state.activeProf) === personKey(p)) ? ' active' : '';
+    const scopes = Array.isArray(p.scopes) ? p.scopes.length : 0;
+    return `<div class="chat-item${active}" data-prof-key="${esc(personKey(p))}">
+      <div class="key">${esc(p.name || p.userId)}</div>
+      <div class="sub">QQ ${esc(p.userId)}${scopes ? ` · ${scopes} 个会话` : ''} · 长期 ${esc(p.long || 0)} · 近期 ${esc(p.recent || 0)}</div>
     </div>`;
-  if (!chats.length) {
-    el('chats').innerHTML = profItem + '<div class="empty">还没有会话记忆</div>';
-    bindChatClicks();
-    return;
-  }
-  el('chats').innerHTML = profItem + chats.map((chat) => {
-    const pending = (chat.questions || []).length;
-    const flags = [
-      pending ? `<span class="badge hot">待裁决 ${pending}</span>` : '',
-      chat.pendingConsolidateAt ? '<span class="badge">待整理</span>' : '',
-      // pendingPrune 是数组：空数组在 JS 里也是 truthy，之前每个会话都顶着「待清理」。
-      // 2.13.6 已撤掉删档入口，这个徽章点了也没东西可清，改成看长度。
-      (Array.isArray(chat.pendingPrune) ? chat.pendingPrune.length : 0) ? '<span class="badge">待清理</span>' : ''
-    ].join('');
-    const active = chat.chatKey === state.activeChat ? ' active' : '';
-    return `<div class="chat-item${active}" data-key="${esc(chat.chatKey)}">
-      <div class="key">${esc(chat.chatKey)}</div>
-      <div class="sub">成员 ${(chat.members || []).length} · 整理 ${stamp(chat.lastConsolidatedAt)}${flags}</div>
-    </div>`;
-  }).join('');
+  };
+  const peopleBlock = people.length
+    ? people.map(personItem).join('')
+    : '<div class="empty">还没有档案，整理一次会话就会按 QQ 号建</div>';
+  const chatsBlock = state.showChats
+    ? `<div class="chat-item" data-toggle-chats="1"><div class="key">▾ 按群查看（${chats.length}）</div><div class="sub">整理 / 提取 / 看某个群里的人</div></div>`
+      + chats.map((chat) => {
+        const pending = (chat.questions || []).length;
+        const flags = [
+          pending ? `<span class="badge hot">待裁决 ${pending}</span>` : '',
+          chat.pendingConsolidateAt ? '<span class="badge">待整理</span>' : '',
+          (Array.isArray(chat.pendingPrune) ? chat.pendingPrune.length : 0) ? '<span class="badge">待清理</span>' : ''
+        ].join('');
+        const active = (state.mode === 'chat' && chat.chatKey === state.activeChat) ? ' active' : '';
+        return `<div class="chat-item${active}" data-key="${esc(chat.chatKey)}">
+          <div class="key">${esc(chat.chatKey)}</div>
+          <div class="sub">成员 ${(chat.members || []).length} · 整理 ${stamp(chat.lastConsolidatedAt)}${flags}</div>
+        </div>`;
+      }).join('')
+    : `<div class="chat-item" data-toggle-chats="1"><div class="key">▸ 按群查看（${chats.length} 个会话）</div><div class="sub">整理 / 提取 / 查看群里的人</div></div>`;
+  el('chats').innerHTML = `<div class="chat-item prof-entry${state.mode === 'person' ? ' active' : ''}" data-key="__people">
+      <div class="key">按 QQ 号 · ${people.length} 人</div>
+      <div class="sub">一人一份 · 不分群，点人看全套记忆</div>
+    </div>`
+    + peopleBlock
+    + '<div class="menu-sep"></div>'
+    + chatsBlock;
   bindChatClicks();
 }
-
 function bindChatClicks() {
   for (const node of el('chats').querySelectorAll('.chat-item')) {
     node.addEventListener('click', () => {
+      if (node.dataset.toggleChats) {
+        state.showChats = !state.showChats;
+        renderChats();
+        return;
+      }
+      if (node.dataset.profKey) {
+        state.mode = 'person';
+        state.activeProf = node.dataset.profKey;
+        renderChats();
+        renderTools();
+        void renderPersonDetail(state.activeProf);
+        return;
+      }
+      if (node.dataset.key === '__people') {
+        state.mode = 'person';
+        renderChats();
+        renderTools();
+        void renderPersonDetail(state.activeProf || state.people?.[0]?.userId);
+        return;
+      }
+      state.mode = 'chat';
       state.activeChat = node.dataset.key;
       renderChats();
       renderTools();
@@ -314,6 +353,7 @@ function profBodyHtml(p, ttl) {
   const factsFresh = facts.filter(stillFresh);
   const factsStale = facts.filter((x) => !stillFresh(x));
   const cands = (p.candidates || []).filter((x) => !profHide(x.text));
+  const obs = (p.observations || []).filter((x) => !profHide(x.text));
   const shorts = p.state || p.shortTerm || [];
   const expired = p.expired || [];
   const recent = shorts.reduce((m, x) => Math.max(m, Number(x.createdAt) || 0), 0);
@@ -322,7 +362,7 @@ function profBodyHtml(p, ttl) {
   const bar = (title, count, extra = '') => `<div class="bar"><span class="bar-title">${title}</span>${extra}<span class="bar-count">${count} 条</span></div>`;
   const traitLine = (t) => `<div class="short-line">${t.status === '废弃' ? '<span class="chip">已停用</span>' : ''}${esc(t.text)
     }<span class="chip" style="margin-left:6px">${esc(t.dim || '人格')} · 信 ${esc(t.confidence ?? 0)}</span>
-    <button class="btn xs primary" type="button" data-trait-edit="${esc(t.id)}" data-uid="${uid}">调试</button></div>
+    <button class="btn xs primary" type="button" data-trait-edit="${esc(t.id)}" data-uid="${uid}">调试</button><button class="btn xs ghost" type="button" data-trait-demote="${esc(t.id)}" data-uid="${uid}" title="从画像拿下来，回到长期层，还能再升回去">降到长期</button></div>
     <div data-trait-box="${esc(t.id)}"></div>`;
   const traitsHtml = `<div data-trait-box="new"></div>` + (traits.length
     ? traits.map(traitLine).join('')
@@ -356,11 +396,19 @@ function profBodyHtml(p, ttl) {
     ? `<details style="margin:4px 0"><summary class="muted" style="cursor:pointer">事件流水 ${events.length} 条（存档，不注入提示词）</summary>${events.slice().reverse().slice(0, 60).map((x) => `<div class="meta-line">${esc(String(x.text || '').slice(0, 200))}</div>`).join('')}${events.length > 60 ? `<div class="muted">还有 ${events.length - 60} 条没有列出来</div>` : ''}</details>`
     : '';
   // 短期只当原料：不给模型读，这里也不展开原文，只让人看见「积了多少、什么时候到期」
+  const obsHtml = obs.length
+    ? obs.slice().sort((a, b) => (Number(b.lastSeen) || 0) - (Number(a.lastSeen) || 0)).slice(0, 20).map((x) => {
+      const scopes = Array.isArray(x.scopes) ? x.scopes : [];
+      const cross = scopes.length > 1 ? `跨${scopes.length}群` : (scopes[0] ? '本群' : '');
+      return `<div class="short-line">${esc(x.text)}${cross ? `<span class="chip" style="margin-left:6px">${esc(cross)}</span>` : ''}${Number(x.hits) > 1 ? `<span class="badge">提及 ${esc(x.hits)}</span>` : ''}</div>${x.evidence ? `<div class="meta-line" style="opacity:.7">原话：${esc(String(x.evidence).slice(0, 80))}</div>` : ''}`;
+    }).join('')
+    : '<div class="muted">还没有近期印象。任何群/私聊里记到这个人都写进这一份，第二次提到自动转长期。</div>';
   const shortHtml = `<div class="meta-line">存进档案当原料，不进提示词；${shortDays} 天到期后自动归档${recent ? `，最近一条 ${stamp(recent)}` : ''}</div>
     <div class="meta-line">候审 ${cands.length} 条${cands.length ? `（提及最多 ${maxHits} 次，满 ${minHits} 次才转长期）` : ''}　已归档 ${expired.length} 条</div>`;
   return `<div class="block-primary">${bar('人物画像 · 最高层（可以在这里调试）', traits.length, addTraitBtn)}${traitsHtml}${tagsHtml}</div>
     ${bar('关键点 · 硬事实（优先注入，不压标签）', keyFacts.length)}${keyHtml}
     ${bar('其他结论（性格 / 关系 / 偏好）' + (longDays ? `（近 ${longDays} 天在用）` : ''), memoFacts.length)}${memoHtml}${staleHtml}${upHtml}${eventsHtml}
+    ${bar('近期印象 · 跨群共用（喂给模型最近几条）', obs.length)}${obsHtml}
     ${bar('短期记忆 · 原料池（不读原文）', shorts.length)}${shortHtml}`;
 }
 
@@ -383,7 +431,7 @@ async function renderProfiles() {
     <div class="tip"><span class="dot">◆</span><span class="tip-text">点某张卡（或右上「展开档案」）看三层：<b>人物画像</b>（每条旁「调试」可改文字 / 维度 / 置信度，可降到长期或删掉）→ 长期记忆（可升到画像、可降到候选）→ 短期原料（只报条数）</span></div>
     ${items.map((p) => `<div class="member" data-prof="${esc(p.userId)}">
       <div class="top"><span class="name">${esc(p.name)}</span><span class="uid">QQ ${esc(p.userId)}</span>
-        <span class="badge" style="margin-left:auto">画像 ${esc(p.portrait)} · 长期 ${esc(p.long)}（喂 ≤${esc(Math.min(cap, p.long || 0))}）· 事件 ${esc(p.events)} · 短期池 ${esc(p.shortTerm)}${p.demoted ? `（回落 ${esc(p.demoted)}）` : ''}</span>
+        <span class="badge" style="margin-left:auto">画像 ${esc(p.portrait)} · 长期 ${esc(p.long)}（喂 ≤${esc(Math.min(cap, p.long || 0))}）· 事件 ${esc(p.events)} · 近期 ${esc(p.recent || 0)} · 短期池 ${esc(p.shortTerm)}${p.demoted ? `（回落 ${esc(p.demoted)}）` : ''}</span>
         <button class="btn xs primary" type="button" data-prof-expand="${esc(p.userId)}">展开档案 ▾</button>
       </div>
       <div class="chips">${(p.tags || []).map((t) => `<span class="chip label">${esc(t)}</span>`).join('')}</div>
@@ -392,26 +440,49 @@ async function renderProfiles() {
     </div>`).join('')}`;
 }
 
+/** 左侧点某个人：右区直接铺开这一个人的全套档案（不用再进「总览」找卡片）。 */
+async function renderPersonDetail(uid) {
+  const host = el('detail');
+  if (!uid) { host.innerHTML = '<div class="empty">还没有档案，先整理一次会话</div>'; return; }
+  const token = String(uid);
+  const person = (state.people || []).find((p) => String(p.userId) === token);
+  host.innerHTML = `<div class="detail-head"><h3>${esc(person?.name || token)}</h3>
+    <div class="row-actions"><span class="muted">QQ ${esc(token)}</span></div></div><div class="muted">读取档案…</div>`;
+  let out = null;
+  try { out = await act('profile-detail', { userId: token }); } catch (error) {
+    host.innerHTML = `<div class="muted">读取失败：${esc(error?.message ?? error)}</div>`;
+    return;
+  }
+  if (state.activeProf !== token || state.mode !== 'person') return;   // 人已经切走/切到群了，别拿旧结果盖新页面
+  const p = out && out.profile;
+  if (!p) { host.innerHTML = `<div class="empty">${esc(token)} 还没有档案</div>`; return; }
+  state.profMap = state.profMap || {};
+  state.profMap[token] = p;
+  const scopes = Array.isArray(p.scopes) ? p.scopes : [];
+  host.innerHTML = `<div class="detail-head">
+      <h3>${esc(p.name || token)} <span class="uid">QQ ${esc(token)}</span></h3>
+      <div class="row-actions"><span class="muted">${scopes.length} 个会话 · 更新 ${stamp(p.updatedAt)}</span></div>
+    </div>
+    <div class="meta-line">${scopes.length ? scopes.map((s) => `<span class="chip">${esc(s)}</span>`).join(' ') : '还没有来源会话'}</div>
+    ${profBodyHtml(p, out.ttl)}`;
+}
+
 /** 仅切到档案视图（列出所有人）。 */
 async function openProfiles() {
+  state.mode = 'chat';
   state.activeChat = '__profiles';
   renderChats();
   await renderProfiles();
 }
 
-/** 从会话视图点「画像」：直接切到按 QQ 号档案，并把这个人展开到画像调试那一段。 */
+/** 从会话视图点「画像」：直接切到这个人，右区就是他的档案。 */
 async function jumpToProfile(uid) {
   if (!uid) { await openProfiles(); return; }
-  await openProfiles();
-  const card = document.querySelector(`[data-prof="${uid}"]`);
-  if (!card) {
-    toast('这个人的档案还没建（整理过一次才有）', true);
-    return;
-  }
-  const btn = card.querySelector('[data-prof-expand]');
-  if (btn && btn.dataset.open !== '1') await expandProf(btn);
-  card.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  const edit = card.querySelector('[data-trait-edit],[data-trait-new]');
+  state.mode = 'person';
+  state.activeProf = String(uid);
+  renderChats();
+  await renderPersonDetail(state.activeProf);
+  const edit = document.querySelector('#detail [data-trait-edit],#detail [data-trait-new]');
   if (edit) setTimeout(() => edit.focus?.(), 300);
 }
 
@@ -625,6 +696,7 @@ async function onBatch(btn) {
 }
 
 function renderDetail() {
+  if (state.mode === 'person' && state.activeProf) { void renderPersonDetail(state.activeProf); return; }
   if (state.activeChat === '__profiles') { void renderProfiles(); return; }
   const chat = (state.snapshot?.chats || []).find((c) => c.chatKey === state.activeChat);
   if (!chat) {
@@ -803,11 +875,32 @@ async function load() {
   const snap = await act('overview', {});
   if (snap && typeof snap === 'object' && !Array.isArray(snap)) snap.readAt = Date.now();
   state.snapshot = snap || {};
+  // 左栏默认按人：先拿一人一份的档案清单（含最近印象/长期条数）
+  try {
+    const out = await act('profiles', {});
+    state.people = Array.isArray(out?.items) ? out.items : [];
+    state.profTtl = (out && out.ttl) || state.profTtl || null;
+  } catch { state.people = []; }
   if (!state.activeChat && (snap.chats || []).length) state.activeChat = snap.chats[0].chatKey;
+  if (!state.people.length) {
+    state.mode = 'chat';
+  } else if (!state.activeProf || !state.people.some((p) => String(p.userId) === String(state.activeProf))) {
+    state.activeProf = String(state.people[0].userId || '');
+  }
+  // 首次进入默认按人；之后刷新（整理/晋升完重载）保留用户当前在看哪一侧
+  if (!state.initialized) {
+    state.mode = state.people.length ? 'person' : 'chat';
+    state.initialized = true;
+  }
   renderStats();
   renderBanner();
   renderTools();
   renderChats();
+  if (state.mode === 'person' && state.activeProf) {
+    await renderPersonDetail(state.activeProf);
+    el('note').textContent = '就绪';
+    return;
+  }
   if (state.activeChat !== '__profiles') await fetchLong(state.activeChat);
   renderDetail();
   el('note').textContent = '就绪';
@@ -880,6 +973,8 @@ async function redrawProf(uid, out) {
   }
   const box = document.querySelector(`[data-prof-body="${uid}"]`);
   if (box && out && out.profile) box.innerHTML = profBodyHtml(out.profile, out.ttl);
+  // 左侧按人视图没有外层卡片容器：直接整页重画这个人
+  else if (state.mode === 'person' && String(state.activeProf) === String(uid)) void renderPersonDetail(uid);
 }
 
 async function onTraitAdd(btn) {
@@ -1004,7 +1099,7 @@ toolsHost && toolsHost.addEventListener('click', async (event) => {
       const st = (out && out.settings) || {};
       const lines = [
         `长期 ${c.long ?? 0} · 画像 ${c.traits ?? 0} · 候选 ${c.candidates ?? 0} · 短期 ${c.short ?? 0} · 成员 ${c.members ?? 0} · 标签 ${c.labels ?? 0} · 待裁决 ${c.pendingQuestions ?? 0}`,
-        `累计：已晋升 ${c.promoted ?? 0} · 已过期 ${c.expired ?? 0} · 已清存档 ${c.purged ?? 0}`,
+        `累计：已晋升 ${c.promoted ?? 0} · 已降级 ${c.demoted ?? 0} · 已过期 ${c.expired ?? 0} · 已清存档 ${c.purged ?? 0}`,
         `提取：${st.autoExtractEnabled ? '开' : '关'}｜每 ${st.intervalHours ?? '?'}h｜攒 ${st.minNew ?? '?'} 条触发｜扫 ${st.scan ?? '?'} 条｜镜像 ${st.mirrorCoreAppend ? '开' : '关'}｜${out.busy ? '正在提取' : '空闲'}${out.backoffUntil ? '｜限流退避中' : ''}`
       ];
       // 「看任务状态」原来单独占一个按钮，看的其实是同一批数据，并进来就够了

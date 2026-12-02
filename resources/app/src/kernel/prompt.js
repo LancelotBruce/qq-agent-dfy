@@ -366,7 +366,7 @@ export function resolveHistoryLimit(value) {
   return Math.max(1, Number(value) || 80);
 }
 
-export function buildPastState(messages, { excludeIds = new Set(), limit = 80, globalBlocklist = [], blocklistForChat = [], memberNotes = {}, speakerFormat = null, selfLabel = '我' } = {}) {
+export function buildPastState(messages, { excludeIds = new Set(), limit = 80, globalBlocklist = [], blocklistForChat = [], memberNotes = {}, speakerFormat = null, selfLabel = '我', text = true } = {}) {
   const maxLimit = resolveHistoryLimit(limit);
   if (maxLimit === 0) return { text: '', count: 0, messages: [] };
   let list = messages.filter((m) => !m.recalled);          // 撤回过滤
@@ -376,7 +376,8 @@ export function buildPastState(messages, { excludeIds = new Set(), limit = 80, g
   list = list.filter((m) => m.self || !blocked.has(String(m.senderId))); // 自己豁免
   list = list.slice(-maxLimit);
   return {
-    text: list.map((m) => formatEntry(m, { withId: (m.media ?? []).length > 0, memberNotes, speakerFormat, selfLabel })).join('\n'),
+    // 锚点只要 .messages：text:false 跳过逐条 formatEntry（19k 条已读 ≈ 16ms / 87 万字符，拼完直接丢弃）
+    text: text ? list.map((m) => formatEntry(m, { withId: (m.media ?? []).length > 0, memberNotes, speakerFormat, selfLabel })).join('\n') : '',
     count: list.length,
     messages: list,
   };

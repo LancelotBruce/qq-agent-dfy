@@ -89,7 +89,7 @@ function emptyProfile(uid) {
   return {
     schema: 'profile-v1', userId: String(uid), name: String(uid), aliases: [String(uid)],
     scopes: [], updatedAt: nowMs(), persona: { traits: [], tags: [] },
-    longTerm: [], state: [], candidates: [], events: [], audit: []
+    longTerm: [], state: [], candidates: [], events: [], observations: [], audit: []
   };
 }
 
@@ -315,6 +315,81 @@ export function ingestObservation(dir, uid, chatKey, { content, kind = 'general'
   }
   writeProfile(dir, data);
   return { status: 'candidate' };
+}
+
+/**
+ * 短期原料（跨群观察池）：这个人不管出现在哪个会话，都写进同一份档案。
+ * 只当「最近聊到过什么」喂给模型（每人取最近几条），不直接当长期结论；
+ * 同一个意思在不同群/不同天被提到两次，才走 addLongTerm 转正。
+ * 返回 { status: 'new'|'hit'|'long'|'duplicate' }
+ */
+export function ingestShortObservation(dir, uid, chatKey, { content, kind = 'general', evidence = '', source = 'short', name = '', ttlDays = 60, longCap = 5, shortTtlDays = 60, hardCap = 80, allowPromote = true } = {}) {
+  const u = uidOf(uid);
+  const text = String(content || '').trim().slice(0, 300);
+  if (!u || !text) return { status: 'skip' };
+  const data = readProfile(dir, u) || emptyProfile(u);
+  if (name && String(name).trim() && String(name).trim() !== u && !data.aliases.includes(String(name).trim())) {
+    data.aliases.push(String(name).trim());
+  }
+  if (name && String(name).trim() && (!data.name || data.name === u)) data.name = String(name).trim();
+  touch(data, chatKey);
+  data.observations = Array.isArray(data.observations) ? data.observations : [];
+  const ttl = Math.max(1, Number(ttlDays) || 60) * 86400000;
+  const at = nowMs();
+  const ck = String(chatKey || '');
+  // 已经是长期结论的，不再占原料池
+  if (data.longTerm.some((it) => it.text === text || sim(it.text, text) >= 0.78)) return { status: 'duplicate' };
+  const hit = data.observations.find((it) => it.text === text || sim(it.text, text) >= 0.72);
+  if (hit) {
+    hit.hits = (Number(hit.hits) || 1) + 1;
+    hit.lastSeen = at;
+    hit.expiresAt = at + ttl;
+    hit.scopes = Array.isArray(hit.scopes) ? hit.scopes : [];
+    if (ck && !hit.scopes.includes(ck)) hit.scopes.push(ck);   // 跨群命中：来源记全
+    if (String(text).length > String(hit.text || '').length) hit.text = text;
+    if (evidence && !hit.evidence) hit.evidence = String(evidence).slice(0, 120);
+    hit.kind = kind || hit.kind;
+    const hitsN = Number(hit.hits) || 0;
+    const crossChat = (hit.scopes || []).length > 1;
+    // 同一意思第二次出现（或跨群出现，或约定类）→ 转正进长期，之后所有群都能看到
+    if (allowPromote && (hitsN >= 2 || crossChat || kind === 'appointment')) {
+      data.observations = data.observations.filter((x) => x !== hit);
+      audit(data, 'promote-short', 'longTerm', String(hit.text || '').slice(0, 60));
+      writeProfile(dir, data);
+      try {
+        addLongTerm(dir, u, chatKey, {
+          content: hit.text, kind: hit.kind || kind, confidence: 75, source: 'short', name,
+          longCap, shortTtlDays
+        });
+        return { status: 'long', id: hit.id, hits: hitsN };
+      } catch { return { status: 'hit', id: hit.id }; }
+    }
+    writeProfile(dir, data);
+    return { status: 'hit', id: hit.id };
+  }
+  data.observations.push({
+    id: `ob_${Math.random().toString(36).slice(2, 10)}`,
+    text, kind, confidence: 60, hits: 1, createdAt: at, lastSeen: at, scopes: ck ? [ck] : [],
+    evidence: String(evidence || '').slice(0, 120), source: String(source || 'short'),
+    expiresAt: at + ttl
+  });
+  // 过期/超量的不物理删：挪进档案的 expired 存档，面板和导出还能查
+  data.expired = Array.isArray(data.expired) ? data.expired : [];
+  const gone = data.observations.filter((x) => Number(x.expiresAt) && Number(x.expiresAt) <= at);
+  if (gone.length) {
+    data.expired.push(...gone.map((x) => ({ ...x, fromTier: 'observation', expiredAt: at, expiredReason: 'observation-ttl' })));
+    data.observations = data.observations.filter((x) => !gone.includes(x));
+  }
+  const capN = Math.max(10, Number(hardCap) || 80);
+  if (data.observations.length > capN) {
+    const sorted = data.observations.slice().sort((a, b) => (Number(b.lastSeen) || 0) - (Number(a.lastSeen) || 0));
+    const drop = sorted.slice(capN);
+    data.expired.push(...drop.map((x) => ({ ...x, fromTier: 'observation', expiredAt: at, expiredReason: 'observation-overflow' })));
+    data.observations = sorted.slice(0, capN);
+  }
+  if (data.expired.length > 300) data.expired = data.expired.slice(-300);
+  writeProfile(dir, data);
+  return { status: 'new' };
 }
 
 /** 人工/整理确认的一条长期结论（直接写长期，做同义合并）。pinned=红线豁免，不参与 stale 下沉。 */
@@ -660,10 +735,12 @@ export function expireProfileShort(dir, { ttlDays = 45, now = nowMs() } = {}) {
   const expired = [];
   const pending = [];
   for (const p of listProfiles(d)) {
-    if (!p || !Array.isArray(p.state)) continue;
+    if (!p) continue;
     const keep = [];
     const gone = [];
-    for (const s of p.state) {
+    const keepObs = [];
+    const goneObs = [];
+    for (const s of (Array.isArray(p.state) ? p.state : [])) {
       const base = Number(s.createdAt) || 0;
       const exp = Number(s.expiresAt) || (base ? base + ttl : 0);
       if (exp && exp <= now) {
@@ -682,7 +759,28 @@ export function expireProfileShort(dir, { ttlDays = 45, now = nowMs() } = {}) {
         if (!Number(s.expiresAt) && base) s.expiresAt = base + ttl;
       }
     }
-    if (gone.length) pending.push({ data: p, keep, count: gone.length });
+    for (const s of (Array.isArray(p.observations) ? p.observations : [])) {
+      const base = Number(s.createdAt) || Number(s.lastSeen) || 0;
+      const exp = Number(s.expiresAt) || (base ? base + ttl : 0);
+      if (exp && exp <= now) {
+        goneObs.push(s);
+        expired.push({
+          ...s,
+          profileUserId: String(p.userId || ''),
+          name: String(p.name || ''),
+          layer: 'profile.observations',
+          expiredAt: now,
+          expiredReason: 'observation-ttl',
+          ttlDays: Math.max(1, Number(ttlDays) || 60)
+        });
+      } else {
+        keepObs.push(s);
+        if (!Number(s.expiresAt) && base) s.expiresAt = base + ttl;
+      }
+    }
+    if (gone.length || goneObs.length) {
+      pending.push({ data: p, keep, count: gone.length + goneObs.length, keepObs, goneObs: goneObs.length });
+    }
   }
   if (!expired.length) return { removed: 0, profiles: 0, archive: '' };
   const archive = path.join(path.dirname(d), '_过期记忆留存.jsonl');
@@ -691,6 +789,7 @@ export function expireProfileShort(dir, { ttlDays = 45, now = nowMs() } = {}) {
   let profiles = 0;
   for (const item of pending) {
     item.data.state = item.keep;
+    if (Array.isArray(item.keepObs)) item.data.observations = item.keepObs;
     audit(item.data, 'expire-profile', 'state', `${item.count} 条`);
     writeProfile(d, item.data);
     profiles += 1;
@@ -722,10 +821,12 @@ export function buildProfileBlock({ dir, chatKey = '', userIds = null, limits = 
   const maxPortrait = Math.max(1, Number(limits.portrait) || 3);
   const maxTags = Math.max(1, Number(limits.tags) || 8);
   const maxLong = Math.max(1, Number(limits.long) || 5);
+  const maxRecent = Math.max(0, Number(limits.recent) || 2);
   const tagLines = [];
   const portraitLines = [];
   const longLines = [];
-  let portraitN = 0; let tagN = 0; let longN = 0;
+  const recentLines = [];
+  let portraitN = 0; let tagN = 0; let longN = 0; let recentN = 0;
 
   const byScore = (a, b) => (Number(b.confidence) || 0) - (Number(a.confidence) || 0) || (Number(b.hits) || 0) - (Number(a.hits) || 0);
 
@@ -785,14 +886,33 @@ export function buildProfileBlock({ dir, chatKey = '', userIds = null, limits = 
         ? `〔约定·原文〕${tidy(it.text, 120)}`
         : tidy(it.text, 110))).join('；')}`);
     }
+    // 近期印象：跨群原料池里最近聊到的几条，只当"最近印象"，不当结论；
+    // 和长期/画像重复的不再占位。私聊与群聊一视同仁（用户已确认可以跨群）。
+    if (maxRecent) {
+      const now = nowMs();
+      const obs = (p.observations || [])
+        .filter((it) => it.status !== '废弃' && !it.flag && !isSensitive(it.text))
+        .filter((it) => !Number(it.expiresAt) || Number(it.expiresAt) > now)
+        .filter((it) => !(p.longTerm || []).some((l) => l.text === it.text || sim(l.text, it.text) >= 0.78))
+        .filter((it) => !(p.persona?.traits || []).some((t) => sim(t.text, it.text) >= 0.8))
+        .filter((it) => !picked.some((l) => sim(l.text, it.text) >= 0.8))
+        .sort((a, b) => (Number(b.lastSeen) || 0) - (Number(a.lastSeen) || 0)
+          || (Number(b.hits) || 0) - (Number(a.hits) || 0));
+      const pickedObs = obs.slice(0, maxRecent);
+      if (pickedObs.length) {
+        recentN += pickedObs.length;
+        recentLines.push(`- ${label(p)}：${pickedObs.map((it) => `${tidy(it.text, 90)}${(it.scopes || []).length > 1 ? '（跨群）' : ''}`).join('；')}`);
+      }
+    }
   }
 
   const parts = [];
   if (portraitLines.length) parts.push('【人物画像】', ...portraitLines);
   if (tagLines.length) parts.push('【个性标签】', ...tagLines);
   if (longLines.length) parts.push('【长期记忆】', ...longLines);
-  if (!parts.length) return { text: '', members: people.length, portrait: 0, tags: 0, long: 0 };
-  return { text: parts.join('\n'), members: people.length, portrait: portraitN, tags: tagN, long: longN };
+  if (recentLines.length) parts.push('【近期印象】', ...recentLines);
+  if (!parts.length) return { text: '', members: people.length, portrait: 0, tags: 0, long: 0, recent: 0 };
+  return { text: parts.join('\n'), members: people.length, portrait: portraitN, tags: tagN, long: longN, recent: recentN };
 }
 
 /** 面板用：某人档案摘要。 */
@@ -805,6 +925,7 @@ export function profileSummary(dir, uid) {
     long: (p.longTerm || []).filter((it) => it.kind !== 'event').length,
     events: (p.longTerm || []).filter((it) => it.kind === 'event').length,
     shortTerm: (p.state || p.shortTerm || []).length,
+    recent: (p.observations || []).length,
     demoted: (p.state || p.shortTerm || []).filter((it) => it.fromTier === 'longTerm').length,
     candidates: (p.candidates || []).length, updatedAt: p.updatedAt
   };

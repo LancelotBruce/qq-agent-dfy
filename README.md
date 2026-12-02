@@ -75,9 +75,9 @@ resources/app/
 | conversation-memory | 1.1.2 | 把聊天压缩成日块索引，按需检索长期记忆，平时不进提示词 |
 | dfy-chronicle | 1.0.7 | 调试编年史：把 2026-10-27 → 11-27 这段调试过程做成结构化档案（12 段主线、10 起事故、8 组数字、7 条口径、6 个未决项），聊天发「/编年史」查总览、按关键词查条目、看详情或发长图；纯本地只读，不改人设、不动记忆 |
 | dfy-state | 0.1.0 | 状态灯：精力 / 心情 / 不适 / 困意四项，惰性结算、重启保留；`/状态 累/困/难受/好了` 手动调，工具 `state_get` / `state_set`；默认只记账、不注入提示词（设置页可开，最多 40 字追加在末条 user 消息后） |
-| fish-find-chicken | 1.2.0 | 群友引用一张图后发「/鱼鱼找鸡」，用 SauceNAO 与谷歌 Lens 反查图的出处与可能对应的账号，结果直接回群；不走模型、不花 token，常与「这图是谁」的追问配套 |
+| fish-find-chicken | 1.3.0 | 群友引用一张图后发「/鱼鱼找鸡」，用 SauceNAO 与谷歌 Lens 反查图的出处与可能对应的账号，结果直接回群；不走模型、不花 token，常与「这图是谁」的追问配套 |
 | group-pacing | 1.0.2 | 群聊动态节奏：按最近 60 秒的发言人数与密度自动缩短等待（3 人 12 秒、4 人 8 秒、5 人以上 5 秒），忙时档位保持 120 秒后按 30 秒一档回落，避免把四五个人同时说的话压进同一批 |
-| memory-plus | 2.13.22 | 长期 / 短期两层记忆，接管控制台「记忆」页，含整理、检索、回档、省 token 护栏；档案默认目录按数据目录解析，不再硬编码旧机路径 |
+| memory-plus | 2.14.1 | 长期 / 短期两层记忆，接管控制台「记忆」页，含整理、检索、回档、省 token 护栏；档案默认目录按数据目录解析，不再硬编码旧机路径 |
 | sticker-steal | 5.5.8 | 自动收集群友表情到本地库并按需配图；启用后接管「发表情」这件事 |
 | topic-ledger | 1.3.6 | 群聊话题台账：按话题归档、回溯与补录，减少重复讨论；台账页支持「精修收尾 / 强制收尾」、页头「全部精修 / 全部收尾」，右上角「编辑」可勾选两条相邻链「合并所选」；对应工具 `force_close` / `merge_chains` |
 | xhh-post | 1.0.11 | 识别小黑盒帖子链接，抓正文与评论后压缩成一段总结发群 |
@@ -87,7 +87,7 @@ resources/app/
 表里没有一个是「原版原样」的插件，全部经过二次开发，别拿它和市场版对照着用：
 
 - **起步来源**：多数插件最早是从原作者 Kondius 的「插件市场」下载的版本，作为起点；另一部分（`bili-video`、`xhh-post`、`dfy-chronicle` 等）直接在本地从零写的。粗略分辨法：看 `plugin.json` 的 `author`，写「本机定制 / 本地自建 / 为 QQ Agent 定制」的基本是自建或大改。
-- **版本已经跑偏**：这些插件是长期在本机群聊里按真实反馈迭代出来的，版本号和功能都远超市场版（如 `memory-plus` 2.13.22、`sticker-steal` 5.5.8、`topic-ledger` 1.3.6）。不少插件的原始行为被整段替换，配置项、数据结构、提示词注入方式都与市场版不同，**不保证兼容**，旧插件目录请整目录替换而不是挑文件覆盖。
+- **版本已经跑偏**：这些插件是长期在本机群聊里按真实反馈迭代出来的，版本号和功能都远超市场版（如 `memory-plus` 2.14.1、`sticker-steal` 5.5.8、`topic-ledger` 1.3.6）。不少插件的原始行为被整段替换，配置项、数据结构、提示词注入方式都与市场版不同，**不保证兼容**，旧插件目录请整目录替换而不是挑文件覆盖。
 - **融合了别处的思路**：分层记忆 + 按需检索、话题台账与收尾、好感度与关系网、抑制 AI 腔、前缀缓存稳定化等做法，参考了若干开源项目与同类机器人的实现，再按本机场景重写；思路可以借鉴，代码以本仓库为准。
 - **欢迎反馈**：觉得某处有更省 token / 更稳的实现思路，或有功能建议、兼容问题，欢迎开 Issue（附插件版本号 + 相关日志片段最有效）。若有更好的方案，会直接改进来。
 
@@ -158,9 +158,9 @@ resources/app/
 
 | 附件 | 大小（约） | 装什么 | 什么时候需要更新 |
 |---|---|---|---|
-| `QQAgent-0.5.1-dfy-core-runtime-YYYYMMDD.zip` | 155 MB | `QQ Agent.exe` + Electron 运行时（`*.dll`、`*.pak`、`locales`、`icudtl.dat` 等），不含 `resources/app` | 只有换 Electron / 换程序本体时才重打 |
-| `QQAgent-0.5.1-dfy-core-app-YYYYMMDD.zip` | 3~6 MB | `resources/app`（内核源码 `src`/`ui`/`bundled`/`overrides` 与 `node_modules`），不含 `extensions/` | 每次改内核、界面就重打这一个 |
-| `QQAgent-0.5.1-dfy-extensions-YYYYMMDD.zip` | 4 MB | `extensions/plugins`（14 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
+| `QQAgent-0.5.1-dfy.2-core-runtime-YYYYMMDD.zip` | 155 MB | `QQ Agent.exe` + Electron 运行时（`*.dll`、`*.pak`、`locales`、`icudtl.dat` 等），不含 `resources/app` | 只有换 Electron / 换程序本体时才重打 |
+| `QQAgent-0.5.1-dfy.2-core-app-YYYYMMDD.zip` | 3~6 MB | `resources/app`（内核源码 `src`/`ui`/`bundled`/`overrides` 与 `node_modules`），不含 `extensions/` | 每次改内核、界面就重打这一个 |
+| `QQAgent-0.5.1-dfy.2-extensions-YYYYMMDD.zip` | 2.8 MB | `extensions/plugins`（14 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
 
 安装顺序：先把运行时包解压到一个目录，再把应用包解压到**同一目录**（覆盖 `resources/app`），最后把插件包解压到**同一目录**（包内已保留 `extensions/` 层级）。三者都不含协议端、账号、聊天记录与任何个人数据。
 
@@ -178,7 +178,7 @@ resources/app/
 
 ```powershell
 pwsh tools/pack-split.ps1 -Only plugins   # 日常：只重打插件合集包
-pwsh tools/pack-split.ps1 -Only single    # 只重打 15 个单插件小包（输出到 release-split/plugins/）
+pwsh tools/pack-split.ps1 -Only single    # 只重打 14 个单插件小包（输出到 release-split/plugins/）
 pwsh tools/pack-split.ps1 -Only core -SplitCore -CoreSrc <解包好的客户端目录>   # 换内核/界面：只重打 core-app
 pwsh tools/pack-split.ps1 -Only core -CoreSrc <解包好的客户端目录>              # 换运行时：整包重打（155+ MB）
 pwsh tools/pack-split.ps1                 # 三样都打
@@ -216,4 +216,7 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-12-01（补）：`memory-plus` 升到 **2.13.18**——合并阈值定档，2-gram Jaccard 0.6 → **0.30**（3-gram 的 0.4 不动：加个「很」这类改写卡在 `inter>=2` 上，调 ratio 无效）。定档依据是本机 155 条真实短期印象的 985 组同成员比对，0.4/0.6 命中 18 组、0.30 升到 24 组且新增全是一件事换措辞，0.25 起出现轻微误合、0.20 起「被称作母后常发图互动」与「被称作母后与鱼鱼是母子关系」被并掉。阈值收进 `lib/store.js` 顶部常量 `TRI_RATIO` / `JACCARD_MIN`，`sameImpression` 与 `explainSame` 同源（此前诊断自带一份 0.4/0.6，不同步会出现「显示未命中、实际已合并」）。
 - 2026-12-01（补）：`ai-flavor` 升到 **1.0.2**——按「怎样说话才不像 AI」的对照表补三类语料：算账腔（把欠账记账当筹码）、称重腔（把对方随口一句抬成「这话」再按分量）、托词腔（一句短话把自己摆到「稳、有数、能扛」的位置）；同时修四个改写侧问题：长句被短句咬半截（改为全库按短语长度降序匹配）、同类语义串味（`banned` 支持 `{text, say}` 逐句指定替换说法）、禁句清单上限 15 → 24（用户加的禁句此前从未完整进过提示词）、`pickFew` 抽样上限算在循环里导致只有两条的类永远只抽一条。
 - 2026-12-01（补）：内核 `prompt.js` 人物关系段去掉写死的「怀瑾说姐姐指的是我」——改成按关系表对号，表外称呼按字面理解、拿不准就问一句，避免把某个人的特定视角当成通用规则，也避免把别人的称呼安到自己头上（事故现场：把「姐姐」套到刚发话的爸爸身上）。
-- 2026-12-02：把 12-01 之后本机实际跑起来的改动同步进仓库（46 个文件 + 4 个新增文件）。内核：群安静指令改 `/休息`、默认 20 分钟（`command-mute-state.js` / `config.js` / `plugin-commands.js`）；`sdk-services.js` 给 `before-incoming` 钩子补回只读入站数据（`entry` / `isPrivate` / `ownerIds`），群聊节奏统计才有得算；`reply-error-notice.js` 新增「上游内容审核」一类错误与对应提示；`protocols/manager.js`、`ui/shell/panel-registry.js`、`style.css`、`persona-detail-panel` 补进程扫描与面板缓存/加载态。插件：`ai-flavor` 1.0.3（多模态轮不再跳过注入、改写只换独立成句的短语、默认只展示四类、每轮注入 1080 → 411 字）；`memory-plus` 2.13.22（名字一律以原文为准、晋升判定收成 `promotionReady()`、5 条上限只管注入、重复扫描不再虚增次数，新增 `lib/stamp.js`）；`conversation-memory` 1.1.2（语气词不进检索键，新增 `lib/stopwords.js`）；`cache-stability` 1.0.1、`chatter-guard` 1.0.1、`topic-ledger` 1.3.6、`fish-find-chicken` 面板改「插件工作进度」汇总三插件。`dfy-chronicle` 保持仓库侧的脱敏子集（13 段），未随之更新。
+- 2026-12-02：把 12-01 之后本机实际跑起来的改动同步进仓库（46 个文件 + 4 个新增文件）。内核：群安静指令改 `/休息`、默认 20 分钟（`command-mute-state.js` / `config.js` / `plugin-commands.js`）；`sdk-services.js` 给 `before-incoming` 钩子补回只读入站数据（`entry` / `isPrivate` / `ownerIds`），群聊节奏统计才有得算；`reply-error-notice.js` 新增「上游内容审核」一类错误与对应提示；`protocols/manager.js`、`ui/shell/panel-registry.js`、`style.css`、`persona-detail-panel` 补进程扫描与面板缓存/加载态。插件：`ai-flavor` 1.0.3（多模态轮不再跳过注入、改写只换独立成句的短语、默认只展示四类、每轮注入 1080 → 411 字）；`memory-plus` 2.13.22（名字一律以原文为准、晋升判定收成 `promotionReady()`、5 条上限只管注入、重复扫描不再虚增次数，新增 `lib/stamp.js`）；`conversation-memory` 1.1.2（语气词不进检索键，新增 `lib/stopwords.js`）；`cache-stability` 1.0.1、`chatter-guard` 1.0.1、`topic-ledger` 1.3.6、`fish-find-chicken` 面板改「插件工作进度」汇总三插件。`dfy-chronicle` 保持仓库侧的脱敏子集（13 段），未随之更新。- 2026-12-02（夜）：内核做了一轮「写盘与轮次」优化，插件补了记忆与找鸡两块。内核 `store.js`：`markEntryRead` 短路已读条目、同 tick 的整文件重写合并成一次、整文件写盘改异步（tmp 带序号 + `rename` 前 `isStale()` 拦旧内容）、100ms 节流把同步 `JSON.stringify` 降一个量级；`orchestrator.js`：锚点路径传 `text:false` 跳过逐条 `formatEntry`（19k 条已读 ≈ 16ms / 87 万字符直接丢弃）、档位判定快照从 `_tier`/`_reason` 改成非枚举属性（存档里历史脏字段同时清掉）、快速唤醒正则收窄、删掉 `keywordHit` 等死变量；`agent-runner.js` / `reply-completion.js`：发送协议纠正最多 2 次并强制 `toolChoice:\"required\"`，撞上复读守卫（`deduped`）且一条未发时直接收尾而不是继续烧轮次；`send.js` 新增发送前复读守卫（近 15 分钟内任一条 ≥8 字近似即拦，含跨机器人与自己）；会话面板对 `aborted` / `noreply` 显示「继续」；版本记为 `0.5.1-dfy.2`。
+- 2026-12-02（夜）：`memory-plus` 由 2.13.22 连升到 **2.14.1**——2.13.23~2.13.27 加自称代词归属护栏（防「孤」「本宫」串人，排除孤独/孤儿/敬称）、出处不变量（三条写入路径全接闸，`addShort` 落 `evidence` / `sourceMsgId`，查无出处改存疑留存）、「已晋升」改数旁注+累计计数并新增「已降级」、整理加规则兜底晋升（每次最多 2 条）、画像条目行内直接给「降到长期」；2.14.0 做一人一档跨群原料池 + 近期印象注入；2.14.1 面板左栏改按 QQ 号列人（群列表收进「按群查看」），并按人视图加请求序号，防旧异步结果覆盖当前页面。
+- 2026-12-02（夜）：`fish-find-chicken` 升到 **1.3.0**——插件改走本机谷歌登录态（`%TEMP%\qq-agent-fish-find-profile`）而不是每次冷启动，Yandex 反查回归，图床从 litterbox 换到 tmpfiles，收紧「同名不同人 / 同图不同源」的误报；`config.json` 不入库（含白名单与推送目标，仓库侧只保留 `config.example.json`）。
+- 2026-12-02（夜）：按 `0.5.1-dfy.2` 重打四类附件（core-runtime / core-app / extensions / 14 个单插件包）挂到 Release。

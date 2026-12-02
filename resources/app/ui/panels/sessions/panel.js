@@ -77,7 +77,8 @@ function renderList(){
   for(const [id,entry]of sessionRows)if(!live.has(id)){entry.item.remove();sessionRows.delete(id);}
   for(const session of filtered.slice(0,shown)){
     const entry=sessionRows.get(session.id)||sessionRow(session.id),item=entry.item;
-    for(const [key,label,suffix,visible]of [['retry','重试','retry',session.kind!=='outbound'&&session.status==='error'&&!session.sent?.length],['abort','中止','abort',session.kind!=='outbound'&&['waiting','running'].includes(session.status)]]){
+    const retryable=session.kind!=='outbound'&&['error','aborted','noreply'].includes(session.status)&&!session.sent?.length;
+    for(const [key,label,suffix,visible]of [['retry',['aborted','noreply'].includes(session.status)?'继续':'重试','retry',retryable],['abort','中止','abort',session.kind!=='outbound'&&['waiting','running'].includes(session.status)]]){
       if(visible){entry[key]??=button(label,async()=>{await request('POST',`/api/sessions/${encodeURIComponent(session.id)}/${suffix}`);await load();if(suffix==='abort'&&items.some(s=>s.id===session.id)){$('#follow').checked=false;await show(session.id,{refresh:selected===session.id});}});if(entry[key].parentNode!==entry.actions)entry.actions.append(entry[key]);}
       else entry[key]?.remove();
     }

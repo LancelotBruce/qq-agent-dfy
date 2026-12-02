@@ -393,12 +393,15 @@ export function createOrchestrator({
       return;
     }
     if (!isPrivate && isSummon(entry, effective.reason)) extendWakeHold(chatKey);
-    entry._tier = effective.tier;
-    entry._reason = effective.reason;
+    markEntryVerdict(entry, effective.tier, effective.reason);
     // 硬口令快速唤醒（2026-11-21）：@ 我并且说的是余额/用量，不等 wakeDelayMs 攒消息，
     // 立刻开跑——避免"查余额还要等下一个人的话"。
     const fastAt = entry?.atMe === true || (entry?.atMe == null && isAtMe(String(entry?.text ?? ''), { ...c.persona, selfId: transport?.selfId }));
-    const fastCmd = fastAt && /(查余额|余额|还剩多少钱|钱够不够|今日用量|当日用量|今天用量|用量|花费|花了多少)/.test(String(entry?.text ?? ''));
+    // 收窄（2026-12-02）：只认"@ 我 + 查询词 + （短句 或 疑问语气）"。原来裸匹配 余额/花费 会被
+    // "这条花费我半天才弄好""群里余额都空了"这类日常句命中，抢在防抖窗口前开跑、把人拆成两批。
+    const fastText = String(entry?.text ?? '').trim();
+    const fastCmd = fastAt && /(余额|用量|花费|花了多少|还剩多少钱|钱够不够)/.test(fastText)
+      && (fastText.length <= 12 || /[?？]|多少|吗|呢/.test(fastText));
     scheduleWake(chatKey, fastCmd ? 600 : null, { verified: true });
   }
 
@@ -623,7 +626,7 @@ export function createOrchestrator({
       const floor = (waiting.startedAt ?? now()) - BATCH_FLOOR_MS;
       const fresh = unreadAll.filter((m) => m.ts >= floor);
       const stale = unreadAll.filter((m) => m.ts < floor);
-      for (const m of stale) store.markEntryRead(chatKey, m.id); // 旧积压标已读沉历史
+      if (stale.length) store.markEntriesRead(chatKey, new Set(stale.map((m) => m.id))); // 旧积压标已读沉历史（一次扫描一次落盘）
       batch = fresh;
     } else {
       // 机械批：逐条补判定（与 onIncoming 同口径）找最早触发消息
@@ -643,8 +646,7 @@ export function createOrchestrator({
         }
         const v = resolveWake({ entry: m, cfg: cfgChat, isPrivate, roll: null });
         // 3 档掷过骰了，结果随手带在 entry 上供第 6 步固定复用（同一条消息只骰一次）
-        m._tier = v.tier;
-        m._reason = v.reason;
+        markEntryVerdict(m, v.tier, v.reason);
         if (v.shouldRespond) { firstTrigger = m; break; }
         // 补判定同样一次定生死：前缀沉历史，不能留给下一轮 drain 重掷。
         store.markEntryRead(chatKey, m.id);
@@ -662,7 +664,7 @@ export function createOrchestrator({
     }
     if (batch.length === 0 && !proactive) { if (waiting) sessions.discard(waiting.id); return; }
     // 触发批一旦被运行消费即标已读；失败时按本批 id 恢复。
-    for (const entry of batch) store.markEntryRead(chatKey, entry.id);
+    if (batch.length) store.markEntriesRead(chatKey, new Set(batch.map((entry) => entry.id)));
 
     // 6. 档位固定（SPEC §6.5 第 6 点）
     // 用户钦定语义（2026-10-06）：单条消息的随机判定**全程只骰一次**。
@@ -687,7 +689,7 @@ export function createOrchestrator({
     // 旧积压被过滤后不能继续把它显示为本次触发消息。
     const trigger = batch[0] ? `${batch[0].senderName}：${String(batch[0].text).slice(0, 40)}` : '主动开话题';
     let session = waiting;
-    if (!session || session.status === 'discarded') {
+    if (!session) {
       session = sessions.create(chatKey, { trigger });
     }
     sessions.update(session, {
@@ -794,8 +796,6 @@ export function createOrchestrator({
     const validEntries = store.recent(chatKey, Infinity, { forContext: true });
     const validIds = new Map(validEntries.map(entry => [entry.id, entry]));
     batch = batch.filter(entry => !entry.recalled && validIds.has(entry.id)).map(entry => ({ ...entry, reply: validIds.get(entry.id).reply }));
-    const keywordHit = batch.length > 0;
-    void keywordHit;
     // 历史与触发批
     // Reuse the valid projection already read after before-context. A fixed
     // archive slice loses configured history and spends its budget on triggers.
@@ -828,6 +828,7 @@ export function createOrchestrator({
         excludeIds, limit: Infinity, globalBlocklist,
         blocklistForChat: c.blocklist?.[chatKey.split(':').pop()] ?? [],
         memberNotes: c.memberNotes ?? {}, speakerFormat: speakerFormatFn,
+        text: false, // 锚点只用 .messages，不拼文本
       }).messages;
       const decision = promptAnchorFor({
         readMessages: past.messages,
@@ -946,7 +947,7 @@ export function createOrchestrator({
     });
     if (result.error) throw result.error;
     // 8. 活跃模式状态机（finish 时）
-    applyChatActive({ session, result, cfgChat, chatKey, isPrivate });
+    applyChatActive({ session, result, cfgChat, chatKey });
     return {
       sent: result.sent, rounds: previousRounds + result.rounds, usage: result.usage,
       finishReason: result.finishReason, promptChars: session.promptChars,
@@ -959,9 +960,18 @@ export function createOrchestrator({
   const promptAnchorLimits = new Map();
   let speakerFormatFn = null;
 
+  // 档位判定快照（2026-12-02）：只是"同一条消息只骰一次"的内存复用，
+  // 用非枚举属性挂载，避免跟着 saveChat 写进存档（旧存档里已积了 548 条 "_tier"/"_reason" 脏字段）。
+  function markEntryVerdict(entry, tier, reason) {
+    if (!entry || typeof entry !== 'object') return;
+    for (const [key, value] of [['_tier', tier], ['_reason', reason]]) {
+      try { Object.defineProperty(entry, key, { value, writable: true, configurable: true, enumerable: false }); }
+      catch { entry[key] = value; } // 不可配置时退回普通赋值：宁可写脏，也不能丢判定
+    }
+  }
+
   // ---------- 活跃模式状态机（§6.8）----------
-  function applyChatActive({ session, result, cfgChat, chatKey, isPrivate }) {
-    void isPrivate;
+  function applyChatActive({ session, result, cfgChat, chatKey }) {
     const c = cfg();
     if (c.chatActive?.enabled !== true) { activeFor(chatKey); return; }
     const ttl = Math.max(60_000, (Number(c.chatActive.ttlMinutes) || 30) * 60_000);
@@ -1255,7 +1265,7 @@ export function createOrchestrator({
     const s = sessions.peek(id);
     if (!s) return { ok: false, error: '会话不存在' };
     if (s.kind === 'outbound') return { ok: false, error: '这是独立发送记录，请从原提醒或插件重新发送' };
-    if (s.status !== 'error') return { ok: false, error: '只有失败的会话才能重试' };
+    if (!['error', 'aborted', 'noreply'].includes(s.status)) return { ok: false, error: '只有失败、中止或未回复的会话才能重试' };
     if (s.sent?.length > 0) return { ok: false, error: '该会话已发出过消息，重试会导致重复发言' };
     if (sessions.current(s.chatKey)?.status === 'running') return { ok: false, error: '该会话正在运行中' };
     const from = s.startedAt ?? now();

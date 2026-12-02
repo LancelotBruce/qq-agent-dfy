@@ -64,13 +64,33 @@ function atomicWrite(file, value) {
   fs.renameSync(tmp, file);
 }
 
+// 异步版（2026-12-02）：把整文件写盘挪出 event loop。tmp 名带序号，避免和同步兜底写（.tmp）撞名；
+// rename 之前用 isStale() 拦掉"期间已被同步写覆盖"的旧内容，保证同一文件不会被旧版本盖回去。
+let asyncTmpSeq = 0;
+async function atomicWriteAsync(file, value, isStale) {
+  const tmp = `${file}.${process.pid}.${++asyncTmpSeq}.async.tmp`;
+  try {
+    await fs.promises.writeFile(tmp, JSON.stringify(value), 'utf8');
+    if (typeof isStale === 'function' && isStale()) { await fs.promises.unlink(tmp).catch(() => {}); return false; }
+    await fs.promises.rename(tmp, file);
+    return true;
+  } catch (err) {
+    await fs.promises.unlink(tmp).catch(() => {});
+    throw err;
+  }
+}
+
 export function createChatStore({ dataDir, log = console, maxMessagesPerChat = () => 0 } = {}) {
   const dir = path.join(dataDir, 'messages');
   fs.mkdirSync(dir, { recursive: true });
   const states = new Map(); // chatKey -> state
   const summaries = new WeakMap(), messageIndexes = new WeakMap();
   const diskSummaries = new Map(); // summaries only; never retain cold message arrays
-  function invalidateDerived(st) { summaries.delete(st); messageIndexes.delete(st); }
+  function invalidateSummary(st) { summaries.delete(st); }
+  function invalidateIndex(st) { messageIndexes.delete(st); }
+  // 结构变更（追加/删除/撤回/清空/合并）两项都失效；只翻 read 标记时保留索引，
+  // 否则每标一条读就把 O(n) 的 byMid 表打掉重建（大群每次 19k 条扫描）。
+  function invalidateDerived(st) { invalidateSummary(st); invalidateIndex(st); }
   function messageIndex(st) {
     let index = messageIndexes.get(st);
     if (index) return index;
@@ -125,13 +145,38 @@ export function createChatStore({ dataDir, log = console, maxMessagesPerChat = (
       ? loaded
       : { chatKey, nextLocalId: 1, messages: [] };
     if (!loaded) saveChat(chatKey, st); // 首次建文件
+    // 2026-12-02：清掉旧版本写进存档的档位快照（_tier/_reason 只在内存里做"只骰一次"复用）。
+    // 只在加载时扫一遍，下一次保存就把这些字段从文件里带走。
+    else for (const m of st.messages) {
+      if (!Object.hasOwn(m, '_tier') && !Object.hasOwn(m, '_reason')) continue;
+      delete m._tier; delete m._reason;
+    }
     states.set(chatKey, st);
     return st;
   }
 
-  function saveChat(chatKey, st, { strict = false } = {}) {
-    invalidateDerived(st);
-    diskSummaries.delete(chatKey);
+  // 写盘合并（2026-12-02）：同一次 macrotask 里的多次保存压成一次落盘。
+  // 原来一条群消息 = appendIncoming 一次 + markEntryRead 一次，19k 条存档每次 30-45ms；
+  // 合并后这两笔在同一个 tick 内只写一次。strict 写（标读边界回滚等）与退出前仍立即落盘。
+  const pendingWrites = new Map(); // chatKey -> { st, v }（后写覆盖先写，永远是最新状态）
+  const inFlight = new Set();      // 正在异步写的 chatKey：同一文件不并发，不同文件可并行
+  const writeEpoch = new Map();    // chatKey -> 同步写次数：异步写在 rename 前据此判断自己是否已过时
+  let writeSeq = 0;
+  // 100ms 内的写入并成一次（节流，不是会饿死的 debounce：定时器一旦armed就不再重置）。
+  // 异步化只挪走了 writeFileSync+rename，JSON.stringify 仍是同步的 18.7ms/5MB，降频比继续异步化更省主线程。
+  const WRITE_COALESCE_MS = 100;
+  let writeTimer = null;
+  function armWriteFlush() {
+    if (writeTimer) return;
+    writeTimer = setTimeout(() => { writeTimer = null; void flushWritesAsync(); }, WRITE_COALESCE_MS);
+    writeTimer.unref?.(); // 不因为这个待写定时器拖住进程退出；退出仍走同步 flush
+  }
+
+  function bumpEpoch(chatKey) { const n = (writeEpoch.get(chatKey) ?? 0) + 1; writeEpoch.set(chatKey, n); return n; }
+
+  // 同步兜底：strict（回滚语义要立刻知道成败）、进程退出、异步失败时都走这里。
+  function writeChatFile(chatKey, st, { strict = false } = {}) {
+    bumpEpoch(chatKey);
     try {
       atomicWrite(fileOf(chatKey), st);
     } catch (err) {
@@ -141,6 +186,56 @@ export function createChatStore({ dataDir, log = console, maxMessagesPerChat = (
         throw err;
       }
     }
+  }
+  async function writeChatFileAsync(chatKey, st, epoch) {
+    try {
+      await atomicWriteAsync(fileOf(chatKey), st, () => (writeEpoch.get(chatKey) ?? 0) !== epoch);
+    } catch (err) {
+      log.error?.(`[store] 异步保存 ${chatKey} 失败，改走同步兜底：${err?.message}`);
+      writeChatFile(chatKey, st);
+    }
+  }
+  // 同步 flush：只在退出前与 strict 路径调用（exit handler 里不能 await）。
+  function flushWrites() {
+    if (writeTimer) { clearTimeout(writeTimer); writeTimer = null; }
+    if (!pendingWrites.size) return;
+    const jobs = [...pendingWrites];
+    pendingWrites.clear();
+    for (const [chatKey, entry] of jobs) writeChatFile(chatKey, entry.st); // 写最新状态；bumpEpoch 会让在飞的旧异步写放弃 rename
+  }
+  async function flushWritesAsync() {
+    writeTimer = null;
+    for (const [chatKey, entry] of [...pendingWrites]) {
+      if (inFlight.has(chatKey)) continue; // 上一笔还在写，交给它的 finally 再排
+      inFlight.add(chatKey);
+      const epoch = writeEpoch.get(chatKey) ?? 0;
+      writeChatFileAsync(chatKey, entry.st, epoch).finally(() => {
+        inFlight.delete(chatKey);
+        const latest = pendingWrites.get(chatKey);
+        if (!latest || latest.v === entry.v) pendingWrites.delete(chatKey);
+        else armWriteFlush();
+      });
+    }
+  }
+  function scheduleWrite(chatKey, st) {
+    pendingWrites.set(chatKey, { st, v: ++writeSeq });
+    armWriteFlush();
+  }
+  // 进程退出（含 app.quit）前把待写队列同步落地：exit 里不能 await，异步写会丢。
+  if (typeof process?.on === 'function') {
+    process.on('exit', () => { try { flushWrites(); } catch { /* 退出阶段尽力而为 */ } });
+  }
+
+  function saveChat(chatKey, st, { strict = false, immediate = false, index = true } = {}) {
+    invalidateSummary(st); // 未读数在摘要里，任何写都要重算
+    if (index) invalidateIndex(st);
+    diskSummaries.delete(chatKey);
+    if (strict || immediate) {
+      pendingWrites.delete(chatKey);
+      writeChatFile(chatKey, st, { strict });
+      return;
+    }
+    scheduleWrite(chatKey, st);
   }
 
   function trim(chatKey, st) {
@@ -277,9 +372,23 @@ export function createChatStore({ dataDir, log = console, maxMessagesPerChat = (
     const st = ensure(chatKey);
     const m = st.messages.find((x) => x.id === localId);
     if (!m) return false;
+    if (m.read) return false; // 已读条目不重写整份存档（省掉每条消息一次 JSON.stringify + 写盘）
     m.read = true;
-    saveChat(chatKey, st);
+    saveChat(chatKey, st, { index: false }); // 只翻 read，不动 byMid 索引
     return true;
+  }
+
+  /** 批量标读：一次全表扫描 + 一次落盘，替代 orchestrator 里逐条 markEntryRead 的循环。 */
+  function markEntriesRead(chatKey, ids) {
+    const st = ensure(chatKey);
+    const set = ids instanceof Set ? ids : new Set(ids ?? []);
+    if (!set.size) return 0;
+    let changed = 0;
+    for (const m of st.messages) {
+      if (!m.read && set.has(m.id)) { m.read = true; changed++; }
+    }
+    if (changed > 0) saveChat(chatKey, st, { index: false });
+    return changed;
   }
 
   function markAllRead(chatKey, { strict = false, throughId = Infinity, incarnation } = {}) {
@@ -291,7 +400,7 @@ export function createChatStore({ dataDir, log = console, maxMessagesPerChat = (
     for (const m of st.messages) {
       if (!m.read && (throughId === Infinity || m.id <= throughId)) { changed.push({ m, owned: Object.hasOwn(m, 'read'), read: m.read }); m.read = true; }
     }
-    try { if (changed.length > 0) saveChat(chatKey, st, { strict }); }
+    try { if (changed.length > 0) saveChat(chatKey, st, { strict, index: false }); }
     catch (err) {
       for (const before of changed) { if (before.owned) before.m.read = before.read; else delete before.m.read; }
       invalidateDerived(st);
@@ -339,7 +448,7 @@ export function createChatStore({ dataDir, log = console, maxMessagesPerChat = (
     for (const m of st.messages) {
       if (!m.self && !m.recalled && set.has(m.id)) { m.read = false; restored++; }
     }
-    if (restored > 0) saveChat(chatKey, st);
+    if (restored > 0) saveChat(chatKey, st, { index: false });
     return restored;
   }
 
@@ -352,7 +461,7 @@ export function createChatStore({ dataDir, log = console, maxMessagesPerChat = (
         n++;
       }
     }
-    if (n > 0) saveChat(chatKey, st);
+    if (n > 0) saveChat(chatKey, st, { index: false });
     return n; // 手动重试：按会话起止时间窗把触发批翻回未读（§6.13）
   }
 
@@ -370,7 +479,7 @@ export function createChatStore({ dataDir, log = console, maxMessagesPerChat = (
     const removed = ensure(chatKey).messages;
     const st = { chatKey, nextLocalId: 1, messages: [] };
     states.set(chatKey, st);
-    saveChat(chatKey, st);
+    saveChat(chatKey, st, { immediate: true }); // 清空必须立刻落地，不能被合并写拖到退出
     invalidateContext(chatKey, removed);
   }
 
@@ -418,8 +527,8 @@ export function createChatStore({ dataDir, log = console, maxMessagesPerChat = (
 
   return {
     appendIncoming, appendSelf, recent, page, findByMid, markRecalled, updateByMid,
-    markEntryRead, markAllRead, unread, markEntriesUnread, markUnreadInWindow, removeByLocalIds,
-    clearChat, listChats, captureReadBoundary, isReadBoundaryCurrent,
+    markEntryRead, markEntriesRead, markAllRead, unread, markEntriesUnread, markUnreadInWindow, removeByLocalIds,
+    clearChat, listChats, captureReadBoundary, isReadBoundaryCurrent, flush: flushWrites,
     onContextInvalidated(fn) { contextListeners.add(fn); return () => contextListeners.delete(fn); },
     watchContext(sessionId, invalidate) {
       const scope = { references: new Set(), invalidate };

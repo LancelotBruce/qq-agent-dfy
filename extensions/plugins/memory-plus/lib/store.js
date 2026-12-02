@@ -885,7 +885,7 @@ export function backfillDueAt({ now = Date.now() } = {}) {
  *   · 模型记的（source='tool'/'archive'）从 **1** 开始 —— 它已经是一次真实观察了。
  * @returns {{ item: object, merged: boolean }}
  */
-export function addShort(chatKey, userId, name, { content, kind = 'general', tags = [], source = 'tool', note = '', hits = null, noteHit = true } = {}) {
+export function addShort(chatKey, userId, name, { content, kind = 'general', tags = [], source = 'tool', note = '', hits = null, noteHit = true, evidence = '', evidenceMsgId = 0 } = {}) {
   const text = normStamp(String(content || '').trim());
   if (!text) throw new Error('记忆内容为空');
   const chat = chatState(chatKey);
@@ -927,6 +927,9 @@ export function addShort(chatKey, userId, name, { content, kind = 'general', tag
       hit.lastHitAt = now;
     }
     hit.updatedAt = now;
+    // 抽查：老条目没存出处时，又一次提到就补上，便于以后核对
+    if (!hit.evidence && evidence) hit.evidence = String(evidence).replace(/\s+/g, ' ').slice(0, 120);
+    if (!hit.sourceMsgId && Number(evidenceMsgId)) hit.sourceMsgId = Number(evidenceMsgId);
     // 类型一旦升级成"约定"就保持约定（约定比一般观察更硬）
     if (k === 'appointment') hit.kind = 'appointment';
     if (due.at) { hit.dueAt = due.at; hit.dueNote = due.note; }
@@ -954,7 +957,9 @@ export function addShort(chatKey, userId, name, { content, kind = 'general', tag
     lastHitAt: now,
     hitDays: [dayKeyOf(now)],
     source: src,
-    note: note ? String(note).slice(0, 200) : ''
+    note: note ? String(note).slice(0, 200) : '',
+    evidence: evidence ? String(evidence).replace(/\s+/g, ' ').slice(0, 120) : '',
+    sourceMsgId: Number(evidenceMsgId) || 0
   };
   if (due.at) { item.dueAt = due.at; item.dueNote = due.note; }
   member.short.push(item);
@@ -1045,6 +1050,11 @@ export function promoteShortItem(chatKey, userId, shortId, { reason = '', by = '
     promotedBy: String(by).slice(0, 20),
     updatedAt: Date.now()
   };
+  try {
+    const whole = load();
+    whole.stats = whole.stats || {};
+    whole.stats.promotedTotal = (Number(whole.stats.promotedTotal) || 0) + 1;
+  } catch { /* 计数失败不影响晋升 */ }
   // 短期那条就此消失（它已经是长期记忆了）
   member.short.splice(idx, 1);
   save();
@@ -1339,16 +1349,21 @@ export function recordPurge(entry) {
 export function stats() {
   const state = load();
   const st = { short: 0, labels: 0, members: 0, chats: 0, promoted: 0, expired: 0, purged: 0, pendingQuestions: 0 };
+  let promotedSeen = 0;
   for (const chat of Object.values(state.chats || {})) {
     st.chats += 1;
+    // 旁注里带 promotedAt 的就是真正晋升过的（历史数据也能算出来）
+    promotedSeen += Object.values(chat.longMeta || {}).filter((m) => m && m.promotedAt).length;
     for (const member of Object.values(chat.members || {})) {
       st.members += 1;
       st.short += (member.short || []).length;
       st.labels += (member.labels || []).length;
-      st.promoted += (member.short || []).filter((s) => s.promotedAt).length;
+
     }
     st.pendingQuestions += (chat.questions || []).filter((q) => q.status === 'pending').length;
   }
+  // 晋升过的条目会从 short 里 splice 掉，数 promotedAt 永远是 0 —— 用旁注 + 累计计数
+  st.promoted = Math.max(Number(state.stats?.promotedTotal) || 0, promotedSeen);
   st.expired = Number(state.stats?.expired) || 0;
   st.purged = Number(state.stats?.purged) || 0;
   return st;

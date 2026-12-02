@@ -76,7 +76,7 @@ export async function runAgent({
   let lastError = null;
   let finished = false;
   let searched = Number(session.webSearchCount) > 0;
-  let replyCompletion = null, completionAttempted = false, deliveryAttempted = false;
+  let replyCompletion = null, completionAttempts = 0, deliveryAttempted = false;
   // 请求保持标准 messages；详情需要的 raw/toolCall 只加到落盘快照。
   const metadata = new Map();
   // Progress belongs to the trace, never to the model's messages. The pending
@@ -197,6 +197,7 @@ export async function runAgent({
       generation = beginOperation('generation',{streamId:`${streamKey}:0`,streamAttempt:0,revision:0,content:'',reasoning:''});publish();
       if (canceled()) break;
       res = await doCallLLM({ messages, tools: completing?.tools ?? toolDefs,
+        ...(completing ? { toolChoice: 'required' } : {}),
         ...(completing?.api ? {overrides:completing.api} : {}),
         cfg, signal,sessionId:session.chatKey||session.id, capabilities, log, components, lifecycle, onRequest: () => {
         if (tracksRequests || requests > 0) usage.calls += 1;
@@ -328,19 +329,19 @@ export async function runAgent({
       if(!toolCalls.length){
         recordResponse({ content: msg.content ?? '' });
         replyCompletion = planReplyCompletion({text:originalReplyBody,finishReason:res.finishReason,
-          tools:toolDefs,sent:allSent(),attempted:completionAttempted,deliveryAttempted,capabilities,
+          tools:toolDefs,sent:allSent(),attempted:completionAttempts>=2,deliveryAttempted,capabilities,
           defaultRescue:rescueReply===rescueUnsentReply&&!externalReplyDecision,signal});
         if (replyCompletion) {
           // Continue with the already successful model/credential binding, not
           // another pass through unrelated fallback candidates. Never trace it.
           if (res._usedApi) replyCompletion.api = {...res._usedApi};
-          completionAttempted = true;
+          completionAttempts += 1;
           messages.push({role:'user',content:replyCompletion.prompt});
-          log.warn?.('[runner] 正文未调用发送工具，进行一次发送协议纠正');
+          log.warn?.(`[runner] 正文未调用发送工具，进行第 ${completionAttempts} 次发送协议纠正（强制工具）`);
           publish();
           continue;
         }
-        finishReason = completing ? '有正文但未调用发送工具（已纠正一次）' : res.finishReason ?? 'stop';
+        finishReason = completing ? `有正文但未调用发送工具（已纠正${completionAttempts}次）` : res.finishReason ?? 'stop';
         break;
       }
     }
@@ -350,7 +351,7 @@ export async function runAgent({
     publish();
     const mediaParts = []; // 媒体 parts 不进 tool 消息（R-19）
     const beforeSent = allSent().length, batchResults = [];
-    let completionSendAttempted = false, endAfterBatch = false, batchOk = true;
+    let completionSendAttempted = false, endAfterBatch = false, batchOk = true, dedupedSend = false;
     for (const tc of toolCalls) {
       if (canceled()) break;
       const name = tc.function?.name;
@@ -425,6 +426,8 @@ export async function runAgent({
           if (Array.isArray(r.mediaParts) && r.mediaParts.length > 0) mediaParts.push(...r.mediaParts);
           if (r.ok) {
             toolOk = true;
+            // 发送守卫判为重复内容：本轮不会再发出去，继续纠只会反复撞墙。
+            if (name === 'send_message' && (r.deduped === true || r.result?.deduped === true)) dedupedSend = true;
             endTurnRequested = name === 'send_message' && (r.result?.endTurn === true || r.endTurn === true);
             // 业务对象也可直接返回 {ok:true,text:...}，不能将其压成空的成功标记。
             // mediaParts 独立补发到 user 消息，不混入 tool 文本。
@@ -484,6 +487,12 @@ export async function runAgent({
     // (including plain-text queries) must still reach the agent. Other tools
     // cannot claim this shortcut, even if the model marked the send as final.
     const needsFinalization = keepFinalizationRound();
+    if (dedupedSend && allSent().length === 0) {
+      // 模型已被纠正到调用 send_message，但内容撞上复读守卫；沉默是正确结果，
+      // 不能继续用“再发一次”的纠正把轮次烧光。
+      finishReason = '内容与近期发言重复，已拦下';
+      break;
+    }
     if (endAfterBatch && batchOk && batchResults.every(row => row.name === 'send_message')
       && mediaParts.length === 0 && !canceled() && !needsFinalization) {
       finishReason = '已发送并结束本轮';

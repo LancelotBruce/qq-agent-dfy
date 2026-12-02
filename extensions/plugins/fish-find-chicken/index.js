@@ -122,10 +122,15 @@ function loadBridgeConfig() {
   if (typeof s.sendOnMiss === 'boolean') cfg.sendOnMiss = s.sendOnMiss;
   if (typeof s.slowNotice === 'boolean') cfg.slowNotice = s.slowNotice;
   if (typeof s.useLens === 'boolean' || typeof s.useSaucenao === 'boolean') {
-    const saved = Array.isArray(file.engines) ? file.engines : ['saucenao', 'lens'];
-    const engines = [];
-    if (s.useSaucenao !== false && saved.includes('saucenao')) engines.push('saucenao');
-    if (s.useLens !== false && saved.includes('lens')) engines.push('lens');
+    // 以前这里是「按两个开关重建列表」，只 push saucenao / lens ——
+    // 结果就是面板一保存，tracemoe 之类没开关的引擎全部消失，顺序还被改成 saucenao 在前。
+    // 现在改成「过滤器」：保留 config.json 里原本的引擎和顺序（lens 第一），只用开关删掉被关掉的。
+    const saved = Array.isArray(file.engines) && file.engines.length ? file.engines : ['lens', 'saucenao', 'tracemoe'];
+    const engines = saved.filter((engine) => {
+      if (engine === 'saucenao') return s.useSaucenao !== false;
+      if (engine === 'lens') return s.useLens !== false;
+      return true;
+    });
     if (engines.length) cfg.engines = engines;
   }
   return cfg;
@@ -494,9 +499,8 @@ async function runFishForEntry(entry, chatKey, kind, opts = {}) {
     log('[run] 调用适配器', `raw=${String(event.raw_message).slice(0, 80)}`);
     job.stage = '引擎搜索中';
     const done = await handleFishCommand({ text: event.raw_message, key: chatKey, event, onebot, config: opts.ack === false ? { ackText: false } : {}, onLog: (line) => {
-      onJobLog(job, line);
-      // 引擎的耗时和结果数也落进插件日志：出了误认，能回看是哪个引擎给的、几分像
       log('[engine]', String(line ?? '').replace(/^\[某群友找鸡\]\s*/, ''));
+      try { onJobLog(job, line); } catch { /* 面板进度只是展示用，出错不能连累日志 */ }
     } });
     log('[run] 适配器返回', `handled=${String(done?.handled)}`);
     outcome = done?.handled ? '已发结果' : '未处理';

@@ -201,6 +201,41 @@ export function createSendQueue({
     return { ok: true, sent: sentResults, failed: [], ...(skipped && !sentResults.length ? { deduped: true, note: '内容刚刚发送过，已静默跳过（防刷屏）' } : {}) };
   }
 
+  /** 归一化：去掉空白、标点、符号、表情，只留文字与数字，用来比较“是不是同一句”。 */
+  const echoNorm = (value) => String(value ?? '')
+    .toLowerCase()
+    .replace(/\[引用[^\]]*\]/g, '')
+    .replace(/[\s\p{P}\p{S}]/gu, '');
+
+  /**
+   * 复读守卫：跟本会话最近 15 分钟内的任一条（真人、别的机器人、自己）几乎一致的句子，
+   * 一律不发。阈值：归一化后 ≥8 字，且全等或互相包含（短/长 ≥ 0.8）。
+   */
+  function dropEchoes(chatKey, messages, { windowMs = 15 * 60 * 1000, minLen = 8 } = {}) {
+    const kept = [];
+    const dropped = [];
+    let pool = [];
+    try {
+      const now = Date.now();
+      pool = (store?.recent?.(chatKey, 120) ?? [])
+        .filter((entry) => entry && !entry.recalled && typeof entry.text === 'string')
+        .filter((entry) => now - Number(entry.ts ?? now) <= windowMs)
+        .map((entry) => echoNorm(entry.text))
+        .filter((text) => text.length >= minLen);
+    } catch { pool = []; }
+    for (const message of messages) {
+      const text = echoNorm(message.text);
+      const hit = text.length >= minLen && pool.some((other) => {
+        if (other === text) return true;
+        const shorter = Math.min(other.length, text.length);
+        const longer = Math.max(other.length, text.length);
+        return shorter / longer >= 0.8 && (other.includes(text) || text.includes(other));
+      });
+      (hit ? dropped : kept).push(message);
+    }
+    return { kept, dropped };
+  }
+
   /** 发文本批（模型调用 send_message）。texts 为字符串或字符串数组。 */
   async function sendTextBatch(chatKey, texts, opts = {}) {
     const list = Array.isArray(texts) ? texts : [texts];
@@ -225,6 +260,16 @@ export function createSendQueue({
       appendParts(preprocessText(String(raw)));
     }
     if (messages.length === 0) throw new Error('消息内容为空');
+
+    // 复读守卫：草稿若与近 15 分钟群里的任意一条（含自己和别的机器人）几乎一字不差，
+    // 直接不发。跨模型通用——免费模型在「最后一条是别人整句」的批次里最容易照抄。
+    const guard = dropEchoes(chatKey, messages);
+    if (guard.dropped.length) {
+      log.info?.(`[send] ${chatKey} 拦下复读 ${guard.dropped.length} 条：${guard.dropped.slice(0, 2).map((m) => m.text).join('｜')}`);
+      if (!guard.kept.length) return { ok: true, sent: [], failed: [], deduped: true, note: '内容与刚说过的话重复，已跳过' };
+      messages.length = 0;
+      messages.push(...guard.kept);
+    }
 
     return enqueueSend(chatKey, opts, async () => {
       const segs = messages.map(({ text }) => [{ type: 'text', text }]);

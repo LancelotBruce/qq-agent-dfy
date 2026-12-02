@@ -187,6 +187,13 @@ const UPLOAD_HOSTS = [
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0';
 const BROWSER_ENGINES = new Set(['yandex', 'bing', 'baidu', 'google']);
 
+// Lens 撞谷歌风控（/sorry 人机验证页）时会稳定失败：插件每次起的都是匿名无头 profile，
+// 谷歌按出口 IP 判「异常流量」，页面永远等不到结果。原设计里这件事本来是靠 vpnEnsure
+// 自动换节点解决的，但本机没配 core，所以这里先加一道熔断 —— 失败一次就歇 10 分钟，
+// 免得每轮查询都拿三十秒去撞同一堵墙。
+let lensBlockedUntil = 0;
+const LENS_COOLDOWN_MS = 10 * 60 * 1000;
+
 // 3：新增 Google Lens 渠道。缓存 key 里带版本号，升版本等于让旧缓存（只查 SauceNAO 的结果）
 // 全部失效 —— 否则同一张图会一直吃老结果，看起来「改了跟没改一样」。
 export const ENGINES_VERSION = 3;
@@ -357,11 +364,27 @@ let browserProxyUrl = ''; // 这次任务要不要让浏览器单独走代理（
 export function setBrowserProxy(url) { browserProxyUrl = String(url ?? ''); }
 export function currentBrowserProxy() { return browserProxyUrl; }
 
+// 复用一个已经变哑的浏览器实例，是这只插件最坑的一种故障：进程还活着、ws 也连着，
+// 但所有 CDP 请求都不回，于是每个浏览器引擎都要干等满 45 秒硬超时 —— 表面现象就是
+// 「某群友找鸡什么都找不到」。所以复用前必须真的问它一句，1.5 秒没回应就当它死了。
+async function browserAlive(state, timeoutMs = 1500) {
+  if (!state?.ws || state.ws.readyState !== 1) return false;
+  try {
+    await Promise.race([
+      state.send('Browser.getVersion'),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('活性检查超时')), timeoutMs))
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function ensureBrowser(options = {}) {
   // 代理通道是启动参数（--proxy-server），起来之后改不了：换了通道只能重开浏览器。
   const wantProxy = String(options.proxy ?? browserProxyUrl ?? '');
   if (browserState) {
-    if (String(browserState.proxy ?? '') === wantProxy) return browserState;
+    if (String(browserState.proxy ?? '') === wantProxy && await browserAlive(browserState)) return browserState;
     await closeBrowser();
   }
   if (!browserStarting) {
@@ -430,9 +453,41 @@ async function browserHtml(url, { timeoutMs = 25000, exe } = {}) {
 // QQ 的图片是带 rkey 的内网链接，传不上去。所以要做真人照片这一块，
 // 只能先把图放一个几分钟后失效的临时地址上。**默认关闭**，由用户在 config.json 里开。
 const PUBLIC_HOST_PROVIDERS = {
-  // litterbox = catbox 的临时版，自带过期时间（默认 1 小时），是这台机器上唯一通的图床。
-  // 实测：0x0.st / telegra.ph / tmpfiles 连不上（CONNECT_TIMEOUT / ECONNRESET），
-  // catbox 长期版 TLS 被掐，只有 litterbox 能传。
+  // tmpfiles：2026-12-02 实测可用（3 次上传 1-2 秒返回直链）。
+  // 它给的是页面地址 https://tmpfiles.org/<id>/<name>.jpg，真正的直链要插 /dl/，
+  // 拿页面地址去喂 Yandex 会被当成网页抓，必空。
+  tmpfiles: {
+    url: 'https://tmpfiles.org/api/v1/upload',
+    build(bytes, mimeType, filename) {
+      const form = new FormData();
+      form.append('file', new Blob([bytes], { type: mimeType || 'image/jpeg' }), filename);
+      return { form, headers: { Accept: 'application/json' } };
+    },
+    parse(text) {
+      try {
+        return String(JSON.parse(text)?.data?.url ?? '').replace('https://tmpfiles.org/', 'https://tmpfiles.org/dl/');
+      } catch {
+        return '';
+      }
+    },
+    // 上一步拼出来的 https://tmpfiles.org/dl/<id>/<name> 是个 HTML 落地页（实测 content-type 是 text/html），
+    // 真正带签名时间戳的图片直链只在页面里（<img id="img_preview" src="…">）。
+    // Yandex 拿到 HTML 会当成网页去抓，等于没给图。所以这里必须再取一次页面。
+    async resolve(text, headers) {
+      let page = '';
+      try {
+        page = String(JSON.parse(text)?.data?.url ?? '');
+      } catch {}
+      if (!page) return '';
+      try {
+        const html = await (await fetch(page, { headers, signal: AbortSignal.timeout(15000) })).text();
+        const hit = (html.match(/<img id="img_preview" src="([^"]+)"/) ?? [])[1];
+        if (hit) return hit;
+      } catch {}
+      return page.replace('https://tmpfiles.org/', 'https://tmpfiles.org/dl/');
+    }
+  },
+  // litterbox = catbox 的临时版。2026-12-02 起持续返回 500，留作兜底。
   litterbox: {
     url: 'https://litterbox.catbox.moe/resources/internals/api.php',
     build(bytes, mimeType, filename, ttl) {
@@ -445,21 +500,33 @@ const PUBLIC_HOST_PROVIDERS = {
   }
 };
 
-/** 把图片传到临时图床，返回公网 URL。失败抛错（调用方决定是否降级）。 */
-export async function uploadPublicImage(bytes, mimeType, { provider = 'litterbox', timeoutMs = 30000, filename = 'fish-find.jpg', ttl = '1h' } = {}) {
-  const spec = PUBLIC_HOST_PROVIDERS[provider] ?? PUBLIC_HOST_PROVIDERS.litterbox;
-  const { form, headers } = spec.build(bytes, mimeType, filename, ttl);
-  const response = await fetch(spec.url, {
-    method: 'POST',
-    body: form,
-    headers: { 'User-Agent': BROWSER_UA, ...headers },
-    signal: AbortSignal.timeout(timeoutMs)
-  });
-  const text = (await response.text()).trim();
-  if (!response.ok) throw new Error(`图床 ${provider} HTTP ${response.status}`);
-  const url = (text.match(/https?:\/\/\S+/) ?? [])[0] ?? '';
-  if (!/^https?:\/\//.test(url)) throw new Error(`图床 ${provider} 没返回地址：${trimText(text, 80)}`);
-  return url;
+/** 把图片传到临时图床，返回公网 URL。按 provider 顺序逐个试，全挂了才抛错。 */
+export async function uploadPublicImage(bytes, mimeType, { provider = 'tmpfiles', timeoutMs = 30000, filename = 'fish-find.jpg', ttl = '1h' } = {}) {
+  const order = [provider, ...Object.keys(PUBLIC_HOST_PROVIDERS).filter((name) => name !== provider)];
+  const errors = [];
+  for (const name of order) {
+    const spec = PUBLIC_HOST_PROVIDERS[name];
+    if (!spec) continue;
+    try {
+      const { form, headers } = spec.build(bytes, mimeType, filename, ttl);
+      const response = await fetch(spec.url, {
+        method: 'POST',
+        body: form,
+        headers: { 'User-Agent': BROWSER_UA, ...headers },
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      const text = (await response.text()).trim();
+      if (!response.ok) throw new Error(`图床 ${name} HTTP ${response.status}`);
+      const url = (spec.resolve ? await spec.resolve(text, { 'User-Agent': BROWSER_UA }) : '')
+        || (spec.parse ? spec.parse(text) : '')
+        || ((text.match(/https?:\/\/\S+/) ?? [])[0] ?? '');
+      if (!/^https?:\/\//.test(url)) throw new Error(`图床 ${name} 没返回地址：${trimText(text, 80)}`);
+      return url;
+    } catch (error) {
+      errors.push(`${name}:${error?.message ?? error}`);
+    }
+  }
+  throw new Error(errors.join('；') || '没有可用的图床');
 }
 
 // ── 各引擎适配器 ──────────────────────────────────────────────────────────
@@ -764,14 +831,16 @@ export async function googleLensSearch(bytes, mimeType, { hl = 'zh-CN', timeoutM
     if (page.captcha) throw new Error('GOOGLE_CAPTCHA：谷歌要求验证，稍后再试');
     const state = await ensureBrowser({ timeoutMs: Math.max(timeoutMs, 30000), exe });
     // 一页结果分两段解析：先拿结果卡片，再逐条解出 /goto?url= 背后的真实域名。
-    const collectFrom = async (parsed) => {
+    // 逐条解 /goto?url= 很贵（每条都要开一次页面），所以条数和单条超时都得能调：
+    // 「完全匹配」那一趟只要认出处，解 3 条、每条 6 秒就够，不然一张图能耗掉两分钟。
+    const collectFrom = async (parsed, { limit = 6, cardTimeoutMs = 12000 } = {}) => {
       const out2 = { rows: Array.isArray(parsed?.results) ? parsed.results.slice() : [], cards: Array.isArray(parsed?.cards) ? parsed.cards : [] };
       if (!out2.cards.length) return out2.rows;
-      // 社交卡片优先解：它们最可能就是原帖/作者；解够 6 条就停，别把时间花在文章页上
+      // 社交卡片优先解：它们最可能就是原帖/作者；解够 limit 条就停，别把时间花在文章页上
       const social = out2.cards.filter((card) => LENS_SOCIAL_RE.test(String(card.title ?? '')));
-      const queue = social.concat(out2.cards.filter((card) => !LENS_SOCIAL_RE.test(String(card.title ?? '')))).slice(0, 6);
+      const queue = social.concat(out2.cards.filter((card) => !LENS_SOCIAL_RE.test(String(card.title ?? '')))).slice(0, limit);
       for (const card of queue) {
-        const target = await resolveLensGoto(state, String(card.wrapper ?? ''), { timeoutMs: 12000 });
+        const target = await resolveLensGoto(state, String(card.wrapper ?? ''), { timeoutMs: cardTimeoutMs });
         if (!target) continue;
         if (out2.rows.some((row) => String(row?.url ?? '') === target)) continue;
         const cardTitle = String(card.title ?? '').slice(0, 200);
@@ -784,6 +853,11 @@ export async function googleLensSearch(bytes, mimeType, { hl = 'zh-CN', timeoutM
     // 「完全匹配」= 同一张图在网上的原出处，通常直接就是原帖；外观相似则只是长得像。
     // 外观那页已经捞到社交账号就不再跑第二趟（省 5 秒），否则补一趟。
     let exactRows = [];
+    let exactUrlUsed = '';
+    let exactReason = '';
+    // 「完全匹配」= 同一张图在网上的原出处，通常直接就是原帖；外观相似则只是长得像。
+    // 2026-12-02 实测：谷歌改版后 udm=48 这页会返回空（cards=0/results=0），
+    // 所以它不再是「同图确认」的可靠来源，只能当补充线索 —— 视觉页已经捞到社交账号就不再跑第二趟（省 5 秒）。
     if (exactPass !== false && !looksSocial(visualRows)) {
       const exactUrl = (() => {
         try {
@@ -794,13 +868,14 @@ export async function googleLensSearch(bytes, mimeType, { hl = 'zh-CN', timeoutM
         } catch { return ''; }
       })();
       if (exactUrl) {
+        exactUrlUsed = exactUrl;
         try {
           const visit = await browserVisit({
             url: exactUrl,
             waitForExpression: 'document.body && document.querySelectorAll("a[href]").length > 20',
             extractExpression: LENS_EXTRACT,
             settleMs: 2200,
-            timeoutMs: Math.max(timeoutMs, 30000),
+            timeoutMs: Math.min(Math.max(timeoutMs, 8000), 12000),
             exe
           });
           let exactPage = visit?.data;
@@ -808,16 +883,27 @@ export async function googleLensSearch(bytes, mimeType, { hl = 'zh-CN', timeoutM
             try { exactPage = JSON.parse(exactPage); } catch { exactPage = {}; }
           }
           if (exactPage && !exactPage.captcha) {
-            exactRows = (await collectFrom(exactPage)).map((row) => ({ ...row, exact: true }));
+            exactRows = (await collectFrom(exactPage, { limit: 3, cardTimeoutMs: 6000 })).map((row) => ({ ...row, exact: true }));
+            if (!exactRows.length) exactReason = `页面无卡片（cards=${Array.isArray(exactPage.cards) ? exactPage.cards.length : 0}，results=${Array.isArray(exactPage.results) ? exactPage.results.length : 0}）`;
+          } else if (exactPage && exactPage.captcha) {
+            exactReason = '完全匹配页撞验证';
           }
-        } catch { /* 完全匹配这趟失败不影响主结果，视觉结果已经在手上 */ }
+        } catch (error) { exactReason = String(error?.message ?? error); }
       }
     }
     const rows = exactRows.concat(visualRows);
     const mapped = rows
       .filter((row) => row && typeof row.url === 'string')
-      .map((row) => ({ url: row.url, title: String(row.title ?? '').slice(0, 200), similarity: null, sourceUrl: row.url }));
-    return debug ? { rows: mapped, page, exactCount: exactRows.length, finalUrl: out?.url ?? '' } : mapped;
+      .map((row) => ({
+        url: row.url,
+        title: String(row.title ?? '').slice(0, 200),
+        similarity: null,
+        sourceUrl: row.url,
+        // 「完全匹配」页捞出来的行：谷歌已经认定「你发的就是这一页上的那张图」，
+        // 是同一张图的硬证据，和「视觉相似」不是一回事。
+        exact: row.exact === true
+      }));
+    return debug ? { rows: mapped, page, exactCount: exactRows.length, exactUrl: exactUrlUsed, exactReason, finalUrl: out?.url ?? '' } : mapped;
   } catch (error) {
     const message = String(error?.message ?? '');
     if (/ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_TUNNEL|ERR_PROXY|ERR_TIMED_OUT/i.test(message)) {
@@ -1011,33 +1097,95 @@ async function tracemoeSearch(bytes, mimeType, { timeoutMs } = {}) {
   return parseTracemoe(await response.json());
 }
 
-// ── 百度识图（真浏览器上传）：结果是「相似图」，噪声大，只留账号主页形态的链接 ──
-export function parseBaiduGraph(html) {
-  const links = collectExternalLinks(html, {
-    base: 'https://graph.baidu.com/',
-    excludeHosts: ['baidu.com', 'bdstatic.com', 'baidupcs.com', 'bdimg.com', 'bdurl.net'],
+// ── 百度识图（真浏览器上传）：中文互联网那半边的兜底 ──
+//
+// 它给的东西和另外几家不一样：不是「这人是谁」，而是
+//   1) 「图中可能是 xxx」——它把图认成了什么（服装、商品、植物…）
+//   2) 「相关商品」——淘宝/京东同款
+//   3) 「图片来源」——堆糖、B站、百家号这类搬运页
+// 所以这里产三种候选：kind=label（认成啥）、kind=source（哪来的）、以及能认出的账号主页。
+const BAIDU_SOURCE_LABEL = {
+  'duitang.com': '堆糖',
+  'bilibili.com': 'B站',
+  'weibo.com': '微博',
+  'xiaohongshu.com': '小红书',
+  'douyin.com': '抖音',
+  'zhihu.com': '知乎',
+  'douban.com': '豆瓣',
+  'sohu.com': '搜狐',
+  '163.com': '网易',
+  'toutiao.com': '头条',
+  'taobao.com': '淘宝',
+  'tmall.com': '天猫',
+  'jd.com': '京东'
+};
+
+export function parseBaiduGraph(html, pageUrl = '') {
+  const text = String(html ?? '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ');
+  const plain = stripTags(text).replace(/\s+/g, ' ');
+  const out = [];
+  // 「图中可能是 jk过膝压力丝袜」——百度这次的结论，比一堆相似图有用
+  const labelHit = plain.match(/图中可能是[：:]?\s*([^\s，。；、]{2,30})/);
+  if (labelHit) {
+    out.push({
+      engine: 'baidu',
+      kind: 'label',
+      title: labelHit[1],
+      similarity: null,
+      weak: true,
+      authorUrl: '',
+      sourceUrl: '',
+      host: '',
+      links: []
+    });
+  }
+  const links = collectExternalLinks(text, {
+    base: pageUrl || 'https://graph.baidu.com/',
+    excludeHosts: ['baidu.com', 'bdstatic.com', 'baidupcs.com', 'bdimg.com', 'bdurl.net', 'gstatic.com'],
     cap: 60
   });
   const seen = new Set();
-  const out = [];
+  const sources = [];
   for (const item of links) {
     const hit = matchPlatform(item.url);
-    if (!hit) continue; // 文章页 / 图集页一律不要，只认账号主页形态
-    const url = hit.url || item.url;
-    if (seen.has(url)) continue;
-    seen.add(url);
-    out.push({
+    if (hit) {
+      // 能认出账号主页的照旧当账号候选，让它进正常的抽取流程
+      const url = hit.url || item.url;
+      if (seen.has(url)) continue;
+      seen.add(url);
+      out.push({
+        engine: 'baidu',
+        similarity: null,
+        weak: true,
+        title: item.title,
+        sourceUrl: url,
+        authorUrl: '',
+        host: hostOf(url),
+        snippet: '',
+        links: [url]
+      });
+      continue;
+    }
+    if (sources.length >= 3) continue;
+    const host = hostOf(item.url);
+    if (!host || seen.has(item.url)) continue;
+    seen.add(item.url);
+    sources.push({
       engine: 'baidu',
-      similarity: null,
-      weak: true, // 相似图不一定同一个人，标记成弱证据
+      kind: 'source',
       title: item.title,
-      sourceUrl: url,
+      similarity: null,
+      weak: true,
       authorUrl: '',
-      host: hostOf(url),
-      snippet: '',
-      links: [url]
+      sourceUrl: item.url,
+      host,
+      hostLabel: BAIDU_SOURCE_LABEL[host.replace(/^www\./, '')] || host,
+      links: [item.url]
     });
   }
+  out.push(...sources);
   return out;
 }
 
@@ -1158,23 +1306,32 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
     if (engine === 'iqdb') return iqdbSearch(bytes, mimeType, { timeoutMs, onLog });
     if (engine === 'tracemoe') return tracemoeSearch(bytes, mimeType, { timeoutMs, onLog });
     if (engine === 'lens') {
-      return googleLensSearch(bytes, mimeType, { timeoutMs: Math.max(timeoutMs, 30000), exe: browserExe, tempDir });
+      // 内层预算要和 record 的硬超时对齐，否则外层还没到点、内层先自杀
+      return googleLensSearch(bytes, mimeType, { timeoutMs: Math.max(timeoutMs, 45000), exe: browserExe, tempDir });
     }
     if (engine === 'baidu') {
       const dir = tempDir || os.tmpdir();
       const file = path.join(dir, `fish-find-upload-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.${mimeType === 'image/png' ? 'png' : 'jpg'}`);
       fs.writeFileSync(file, bytes);
       try {
-        const { html } = await browserFileUploadHtml({
+        const { html, url } = await browserFileUploadHtml({
           startUrl: 'https://graph.baidu.com/pcpage/index?tpl_from=pc',
           filePath: file,
           fileSelector: 'input[type=file].general-upload-file',
-          settleMs: 2500,
+          // 结果卡片是异步渲染的：2026-12-02 实测上传后 8 秒 URL 已跳到 /s，但正文只有 69 字，
+          // 「图中可能是 / 图片来源」这些分组要再等几秒才落地，所以 settle 给足 5 秒。
+          settleMs: 5000,
           timeoutMs: Math.max(timeoutMs, 30000),
           exe: browserExe,
-          waitForExpression: '(() => (document.querySelectorAll(\'a[href^="http"]\').length > 12 && document.body.innerText.length > 600))()'
+          // 百度现在是 SPA：上传完直接把 location 改到 /s?sign=…，页面不会长出一堆 <a> 外链。
+          // 老的「外链 > 12 且正文 > 600 字」永远不成立 —— 这就是以前每次都干等 45 秒的直接原因。
+          waitForExpression: "(() => (location.pathname === '/s' && document.body.innerText.length > 250))()"
         });
-        return parseBaiduGraph(html);
+        // URL 没到 /s 说明上传没成功（选择器失效或页面改版），别拿落地页当结果
+        if (!/graph\.baidu\.com\/s/i.test(String(url ?? ''))) {
+          throw new Error(`百度没跳到结果页（当前 ${String(url ?? '').slice(0, 80)}）`);
+        }
+        return parseBaiduGraph(html, url);
       } finally {
         try { fs.rmSync(file, { force: true }); } catch {}
       }
@@ -1187,7 +1344,11 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
     const started = Date.now();
     // 每个引擎都带硬超时：浏览器那台最容易卡在 CDP 上，之前 Yandex 就是因为
     // 没有这一层，一条查询能挂到四分钟以上。超时只记失败，不牵连别的引擎。
-    const limit = BROWSER_ENGINES.has(engine) ? Math.max(timeoutMs, 30000) : Math.max(timeoutMs, 15000);
+    // Lens 的预算按「现在这台机器的真实速度」来定：2026-12-02 实测单跑一趟要 38 秒
+    // （早上只有 9 秒），22 秒那档会让主力引擎每次都白等 + 触发 10 分钟熔断，直接废掉整轮。
+    const limit = engine === 'lens'
+      ? 45000
+      : (engine === 'baidu' ? 45000 : (BROWSER_ENGINES.has(engine) ? 30000 : Math.max(timeoutMs, 15000)));
     let timer = null;
     try {
       const found = await Promise.race([
@@ -1207,12 +1368,28 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
       const reason = String(error?.message ?? error);
       failures.push({ engine, reason });
       if (onLog) onLog(`[某群友找鸡] ${engine} 失败 ${Date.now() - started}ms：${reason}`);
-      // 浏览器引擎超时，多半是页面/进程卡住了：关掉重开，别让下一次查询还挂在脏状态上
-      if (BROWSER_ENGINES.has(engine) && /硬超时/.test(reason)) {
+      // 谷歌按 IP 判「异常流量」时会稳定跳 /sorry，换 profile 也没用 —— 失败一次就先歇一会儿。
+      // 但「硬超时」不算风控：现在这台机器网络慢，Lens 光是等页面就要三四十秒，
+      // 超时一次就拉黑十分钟，等于把主力引擎直接关掉。只有真验证页/真拒连才熔断。
+      if (engine === 'lens' && /GOOGLE_CAPTCHA|sorry|GOOGLE_UNREACHABLE/i.test(reason)) {
+        lensBlockedUntil = Date.now() + LENS_COOLDOWN_MS;
+        if (onLog) onLog(`[某群友找鸡] lens 撞谷歌风控，${Math.round(LENS_COOLDOWN_MS / 60000)} 分钟内不再试`);
+      }
+      // 只有「CDP 本身不回话」才算浏览器脏了，该关掉重开；
+      // 单纯的硬超时（比如 Lens 卡在谷歌风控页）浏览器还是健康的，
+      // 关掉反而让下一个引擎多付一次冷启动，实测能把 yandex 拖到三十秒超时。
+      if (BROWSER_ENGINES.has(engine) && /CDP 超时|CDP 连接|DevTools/i.test(reason)) {
         try { await closeBrowser(); } catch { /* 关不掉也不影响本次结果 */ }
       }
     } finally {
       if (timer) clearTimeout(timer);
+      // 浏览器引擎一次只用一个实例：lens 跑完页面会停在「导航中」，
+      // 下一个引擎复用同一个 target 时 Page.navigate 直接挂到 CDP 25 秒超时
+      // （2026-12-02 实测：lens 6.9 秒成功，紧跟的 yandex 25 秒失败）。
+      // 关掉重开只多付 3 秒冷启动，换来每个引擎都在干净的页面上跑。
+      if (engine === 'lens' || engine === 'baidu' || BROWSER_ENGINES.has(engine)) {
+        try { await closeBrowser(); } catch { /* 关不掉不影响本次结果 */ }
+      }
     }
   };
 
@@ -1222,8 +1399,25 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
   const serial = list.filter((engine) => !NETWORK.has(engine));
   await Promise.all(parallel.map((engine) => record(engine, () => runEngine(engine))));
   for (const engine of serial) {
+    // 谷歌风控熔断期直接跳过，别让后面的引擎陪着一起等三十秒
+    if (engine === 'lens' && Date.now() < lensBlockedUntil) {
+      failures.push({ engine, reason: '谷歌风控熔断中，暂时不试' });
+      if (onLog) onLog('[某群友找鸡] lens 跳过（风控熔断中）');
+      continue;
+    }
+    // 百度是「备选」：Lens 已经认出账号，就不必再花二十秒去问「这图是什么」——
+    // 它更擅长回答「图里是什么、还在哪些站出现」，不擅长认人。
+    if (engine === 'baidu' && candidates.some((item) => item.engine === 'lens' && (!item.kind || item.kind === 'account'))) {
+      if (onLog) onLog('[某群友找鸡] lens 已经认出账号，百度识图这次不用跑');
+      continue;
+    }
     await record(engine, () => runEngine(engine));
     if (failures.some((item) => item.engine === engine && /RATE_LIMITED|403/i.test(item.reason))) await sleep(1200);
+  }
+  // 任务结束就把浏览器收掉。跨任务留着复用看起来省了 3~4 秒冷启动，实际上很容易
+  // 撞上「进程还在、CDP 全哑」，然后整轮查询每个引擎干等 45 秒 —— 宁可每次都重开。
+  if (serial.length) {
+    try { await closeBrowser(); } catch { /* 关不掉不影响结果 */ }
   }
   return { candidates, failures, enginesUsed };
 }
@@ -1313,6 +1507,9 @@ export function looksLikePersonName(value) {
   const text = String(value ?? '').trim();
   if (text.length < 2 || text.length > 24) return false;
   if (/["':：/|]/.test(text)) return false;
+  // 纯域名/站点名不是人名（Lens 有些卡片标题就只写 `x.com`、`weibo.com`，
+  // 当成名字会把真正该报的号按「名字对不上」挡掉）
+  if (/^[\w.-]+\.(com|net|org|cn|jp|tv|co|me|io|app|site)(\/.*)?$/i.test(text)) return false;
   if (/\b(on|via|by)\s+(x|twitter|instagram|ig|weibo|bilibili|tiktok|facebook|threads)\b/i.test(text)) return false;
   return true;
 }
@@ -1369,7 +1566,8 @@ export function dominantPersonName(candidates, { minHits = 1, minPrefix = 4 } = 
 export function extractAccounts(candidates, { max = 3, onDrop = null, strictNames = true } = {}) {
   const out = [];
   const seen = new Set();
-  const list = Array.isArray(candidates) ? candidates : [];
+  // label / source 是百度给的「这图是什么、从哪来的」说明条目，不是账号，不能参与认人
+  const list = (Array.isArray(candidates) ? candidates : []).filter((c) => !c?.kind || c?.kind === 'account');
   // 浏览器引擎（Lens / Yandex / 必应 / 百度 / 谷歌）吐的是「一堆外链卡片」，天生没有相似度分数 —
   // 这种命中只能算弱证据；SauceNAO 那种带分数的，低于 0.6 也说明「只是像」，不是同一个人。
   const WEAK_ENGINES = new Set(['lens', 'yandex', 'bing', 'baidu', 'google']);
@@ -1385,6 +1583,9 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
   const confidenceOf = (candidate, platform) => {
     const similarity = similarityOf(candidate);
     const engine = String(candidate?.engine ?? '');
+    // 谷歌「完全匹配」= 同一张图出现在那一页上，这是同图证据，不是「长得像」。
+    // 画作平台（pixiv）除外：那是作品页，不能当成本人账号。
+    if (candidate?.exact === true && !ARTWORK_PLATFORMS.has(platform)) return 'exact';
     // 谷歌 Lens 的视觉匹配质量明显高于其它浏览器引擎（会指向图片发布的原始页面），
     // 所以给它单独一档「视觉匹配」：不是原图命中的铁证，但也比一堆相似卡片靠谱。
     if (!Boolean(candidate?.weak) && engine === 'lens' && similarity === null && !ARTWORK_PLATFORMS.has(platform)) {
@@ -1419,6 +1620,9 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
         profileName.name ||
         socialNameFromTitle(candidate?.title) ||
         String(candidate?.authorName ?? '') ||
+        // `CN : 阿薰kaOri` 这种标题里写死的人名也算：没有它，这个号的 authorName 就是空的，
+        // 后面「名字对不上主轴」的过滤根本用不上，只能靠猜
+        nameFromTitleMention(String(candidate?.title ?? '')) ||
         (dedupe === authorKey || !looksLikePersonName(fallbackName) ? '' : fallbackName);
       if (seen.has(dedupe)) {
         // 同一个号被多个引擎撞见时，谁先到并不代表谁的标题更完整（扫描日期在前、作者在后很常见），
@@ -1431,6 +1635,8 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
           if (candidate.engine) engines.add(String(candidate.engine));
           existing.engines = engines;
           if (engines.size >= 2 && (existing.confidence === 'weak' || existing.confidence === 'match')) existing.confidence = 'direct';
+          // 只要有任何一条是谷歌「完全匹配」来的，这个号就按同图证据处理，比其他引擎的相似卡片硬
+          if (candidate?.exact === true && !ARTWORK_PLATFORMS.has(hit.platform)) existing.confidence = 'exact';
         }
         continue;
       }
@@ -1446,7 +1652,8 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
         evidence: {
           engine: candidate.engine ?? '',
           similarity: candidate.similarity ?? null,
-          sourceUrl: candidate.sourceUrl ?? ''
+          sourceUrl: candidate.sourceUrl ?? '',
+          exact: candidate.exact === true
         }
       });
     }
@@ -1465,7 +1672,8 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
           evidence: {
             engine: candidate.engine ?? '',
             similarity: candidate.similarity ?? null,
-            sourceUrl: candidate.sourceUrl ?? ''
+            sourceUrl: candidate.sourceUrl ?? '',
+            exact: candidate.exact === true
           }
         });
       }
@@ -1483,9 +1691,10 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
     return 2;
   };
   const bySource = new Map();
-  const rank = (account) => (account.confidence === 'direct' ? 0
-    : account.confidence === 'match' ? 1
-      : account.confidence === 'weak' ? 2 : 3);
+  const rank = (account) => (account.confidence === 'exact' ? 0
+    : account.confidence === 'direct' ? 1
+      : account.confidence === 'match' ? 2
+        : account.confidence === 'weak' ? 3 : 4);
   for (const account of out) {
     // 没有原帖地址时退回自己的 url 分组：否则「同平台但没 sourceUrl」的两个人会被当成同一个人，
     // 只留下一个（真机上 Lens 的候选是带 sourceUrl 的，但其他引擎不一定）。
@@ -1506,8 +1715,12 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
   const namedMatch = consensus.prefix && !artworkOnly
     ? deduped.filter((account) => {
       const name = nameOf(account);
-      if (!name) return false;
-      return name.startsWith(consensus.prefix) || consensus.prefix.startsWith(name);
+      if (name) return name.startsWith(consensus.prefix) || consensus.prefix.startsWith(name);
+      // 拿不到名字、但确实是 Lens 给的视觉匹配：放出来并标「视觉匹配，未核实」。
+      // 严格模式原来把这类一律砍掉，实测会出现「明明翻到了却报没查到」——
+      // 而名字明确对不上的号，上面那个 if 仍然挡着，不会把小鲸鱼报成别人。
+      // 谷歌「完全匹配」（exact）是同图证据，名字拿不到也要放出来。
+      return account.confidence === 'match' || account.confidence === 'exact';
     })
     : [];
   // 只要认出了主轴，就只报「名字对得上」的号：对不上的、没名字的一律不报 ——
@@ -1545,7 +1758,13 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
     if (wa !== wb) return wa - wb;
     return sb - sa;
   });
-  return keptList.slice(0, Math.max(1, Number(max) || 3));
+  // 一条「原图命中」或「多引擎互证」都没有时，只报最强的那一条：
+  // 浏览器引擎吐的是视觉相似清单，除第一条之外大多是「同一类衣服的别人」，
+  // 三条一起报等于把别人的号塞给群友。只报一条并标「视觉匹配，未核实」，
+  // 既不会漏（真答案通常在 Lens 排序第一位），也不会把别人认成这个人。
+  const hasStrong = keptList.some((account) => account.confidence === 'direct' || account.confidence === 'exact');
+  const finalList = hasStrong || keptList.length <= 1 ? keptList : keptList.slice(0, 1);
+  return finalList.slice(0, Math.max(1, Number(max) || 3));
 }
 
 /** 画作平台的「相似画作」不等于图源：相似度不够的一律丢，别当 coser 的号报出去。 */
@@ -1655,7 +1874,9 @@ function accountKeyOf(account) {
  * @param {(query: string) => Promise<Array<{url?: string, title?: string}>>} options.search
  */
 export async function inferAccounts({ accounts = [], candidates = [], search, max = 2, platforms = INFER_PLATFORMS, nameLimit = 3, onLog } = {}) {
-  const direct = (Array.isArray(accounts) ? accounts : []).filter((item) => item?.confidence === 'direct');
+  // 已经认准的人才值得去反查补号：原图命中（direct）和谷歌完全匹配（exact）都算。
+  const direct = (Array.isArray(accounts) ? accounts : [])
+    .filter((item) => item?.confidence === 'direct' || item?.confidence === 'exact');
   if (!direct.length) return [];
   if (typeof search !== 'function' || max <= 0) return [];
 
@@ -1748,6 +1969,15 @@ export function formatReply({ accounts = [], candidates = [], enginesUsed = [], 
   const list = Array.isArray(accounts) ? accounts : [];
   // 认出主轴时，优先给「写着这个人名字」的原帖：那才是你要顺着找的那条。
   const pool = (Array.isArray(candidates) ? candidates : []).filter((c) => c?.sourceUrl);
+  // 百度识图给的两类说明条目：它把图认成了什么（label）、图还出现在哪些站（source）。
+  // 这两条不走账号流程，但恰恰是「查不到人」时最该告诉群友的东西。
+  const labelCand = (Array.isArray(candidates) ? candidates : []).find((c) => c?.kind === 'label');
+  const sourceCands = (Array.isArray(candidates) ? candidates : [])
+    .filter((c) => c?.kind === 'source')
+    .slice(0, 3);
+  const sourceLineOf = () => (sourceCands.length
+    ? `\n📎 相似来源：${sourceCands.map((s) => s.hostLabel || hostOf(s.sourceUrl) || '?').join('、')}`
+    : '');
   const consensusKey = normalizePersonName(consensusName);
   const decode = (value) => {
     try {
@@ -1774,16 +2004,18 @@ export function formatReply({ accounts = [], candidates = [], enginesUsed = [], 
       const engineName = engineLabels([...engineSet]).join(' / ');
       const similar = Number(evidence.similarity);
       const simText = Number.isFinite(similar) && similar > 0 ? `，相似度 ${(similar * 100).toFixed(0)}%` : '';
-      const level = account.confidence === 'direct'
-        ? (engineSet.size >= 2 ? `已确认（${engineSet.size} 个引擎互证）` : '已确认（原图命中）')
-        : account.confidence === 'match' ? '视觉匹配，未核实'
-          : account.confidence === 'inferred' ? '推断，未核实' : '相似图，未核实';
+      const level = account.confidence === 'exact'
+        ? '同图确认（谷歌完全匹配，就是你发的这张）'
+        : account.confidence === 'direct'
+          ? (engineSet.size >= 2 ? `已确认（${engineSet.size} 个引擎互证）` : '已确认（原图命中）')
+          : account.confidence === 'match' ? '视觉匹配，未核实'
+            : account.confidence === 'inferred' ? '推断，未核实' : '相似图，未核实';
       const via = engineName ? `，来自 ${engineName}${simText}` : '';
       const source = String(evidence.sourceUrl ?? '').trim();
       const sourceLine = source && source !== url ? `\n🔗 图源：${trimText(source, 110)}` : '';
       // 「已确认」和「视觉匹配」才报名字；更弱的证据一律写「待核对」，
       // 免得一个长得像的号顶着别人的名字被当成结论。
-      const nameText = (account.confidence === 'direct' || account.confidence === 'match')
+      const nameText = (account.confidence === 'direct' || account.confidence === 'match' || account.confidence === 'exact')
         ? accountNameOf(account, candidates)
         : (String(account?.name ?? '').trim() || '待核对');
       return [
@@ -1799,9 +2031,11 @@ export function formatReply({ accounts = [], candidates = [], enginesUsed = [], 
     if (list.every((account) => ARTWORK_PLATFORMS.has(account?.platform))) {
       text += '\n\n· Pixiv 是画作平台（画师的作品页），不是 coser 本人的账号；真人号一般在推特或 Instagram';
     }
-    if (list.some((account) => account?.confidence !== 'direct')) {
+    if (list.some((account) => account?.confidence !== 'direct' && account?.confidence !== 'exact')) {
       text += '\n\n· 标「未核实」的只是长得像，点图源核对过再认人';
     }
+    if (labelCand) text += `\n\n🔍 百度识图：图中可能是${labelCand.title}`;
+    text += sourceLineOf();
     if (text.length > 1000) text = text.slice(0, 997) + '…';
     return text;
   }
@@ -1831,6 +2065,11 @@ export function formatReply({ accounts = [], candidates = [], enginesUsed = [], 
     lines.push(`翻到 ${Number(nameDropped)} 个别人的号${shown}，名字对不上${consensusName ? `「${trimText(consensusName, 24)}」` : '主轴'}，没当成这个人报`);
   }
   if (top) lines.push(`最接近的图源：${trimText(top.sourceUrl, 120)}`);
+  // 查不到人时，百度这边至少能说明「这图是什么、还在哪些站出现过」
+  if (labelCand) lines.push(`🔍 百度识图：图中可能是${labelCand.title}`);
+  if (sourceCands.length) {
+    lines.push(`📎 相似来源：${sourceCands.map((s) => s.hostLabel || hostOf(s.sourceUrl) || '?').join('、')}`);
+  }
   let text = lines.join('\n');
   if (text.length > 900) text = text.slice(0, 897) + '…';
   return text;

@@ -26,7 +26,12 @@ import {
   extractAccounts,
   formatReply,
   engineLabels,
-  uploadPublicImage
+  uploadPublicImage,
+  // 原作者写了但适配层一直没接的两件：拿名字去站内搜索交叉验证（inferAccounts），
+  // 以及丢掉「相似度不够」的画作号（dropWeakArtwork）。这里把它们接回来。
+  createSearchFn,
+  inferAccounts,
+  dropWeakArtwork
 } from '../src/fish-find-chicken.js';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -141,7 +146,7 @@ const lastUse = new Map();
  * 处理一条消息里的 /某群友找鸡。
  * @returns {Promise<{handled: boolean}>} handled=false 表示不归我管。
  */
-export async function handleFishCommand({ text, key, event = null, onebot, config = {} }) {
+export async function handleFishCommand({ text, key, event = null, onebot, config = {}, onLog = null }) {
   const cfg = loadConfig(config);
   const raw = String(text ?? '').trim();
   // 命令可能带「[引用 xx：…]」前缀（QQ 引用渲染），所以不锚定开头；
@@ -191,34 +196,68 @@ export async function handleFishCommand({ text, key, event = null, onebot, confi
   if (cfg.ackText !== false) await sendText(onebot, key, typeof cfg.ackText === 'string' && cfg.ackText.trim() ? cfg.ackText : '收到，开始找鸡');
 
   // yandex 这类「按 URL 搜」的引擎要先拿到公网直链；上传失败不影响直连引擎。
+  // 只有拿公网地址去搜的引擎需要它 —— baidu 是自己上传本地文件，不吃 URL。
   let publicUrl = '';
-  const urlEngines = ['yandex', 'bing', 'baidu', 'google'];
-  if (Array.isArray(cfg.engines) && cfg.engines.some((id) => urlEngines.includes(id))) {
+  const NEEDS_URL = ['yandex', 'bing', 'google'];
+  if (Array.isArray(cfg.engines) && cfg.engines.some((id) => NEEDS_URL.includes(id))) {
     try {
       publicUrl = await publicImageUrl(image.bytes, image.mimeType);
     } catch (error) {
       console.warn('[某群友找鸡] 图床上传失败，按 URL 的引擎本次跳过：', error?.message ?? error);
     }
   }
+  // 传不上去就别让 Yandex 去开一个空的 ?url= 页面 —— 实测那样会卡在
+  // Page.navigate 上直到 25 秒 CDP 超时，把整轮拖死（2026-12-02 litterbox 500）。
+  const runEngines = publicUrl
+    ? cfg.engines
+    : (Array.isArray(cfg.engines) ? cfg.engines.filter((id) => !NEEDS_URL.includes(id)) : cfg.engines);
+  if (Array.isArray(cfg.engines) && Array.isArray(runEngines) && cfg.engines.length !== runEngines.length) {
+    console.warn('[某群友找鸡] 没有公网直链，yandex/bing/google 本次跳过');
+  }
 
+  const log = (line) => {
+    try { console.warn(String(line)); } catch { /* 控制台不可用就算了 */ }
+    try { if (onLog) onLog(line); } catch { /* 上报失败不影响搜索 */ }
+  };
   const result = await reverseSearch(image.bytes, image.mimeType, {
-    engines: cfg.engines,
+    engines: runEngines,
     timeoutMs: cfg.timeoutMs,
     proxy: cfg.proxy || '',
     browserExe: cfg.browserExe || '',
     publicUrl,
-    onLog: (line) => console.warn(String(line)) // 落进宿主日志，方便看清每个引擎的耗时与命中
+    onLog: log
   });
   const accounts = extractAccounts(result.candidates, { max: cfg.maxAccounts, strictNames: cfg.strictConsensus !== false });
+
+  // 第二层（原作者的思路）：已经认出这个人了，就拿名字去站内搜索，把推特/微博/B站 的号补齐。
+  // 反查图只能命中「这张图被谁发过」，找不到「这个人还有哪些号」，这一层补的就是这个缺口。
+  let inferred = [];
+  if (accounts.length && cfg.inferAccounts !== false) {
+    try {
+      inferred = await inferAccounts({
+        accounts,
+        candidates: result.candidates,
+        search: createSearchFn(PLUGIN_ROOT, { onLog: log }),
+        max: Math.max(0, Number(cfg.maxInferAccounts) || 2),
+        onLog: log
+      });
+    } catch (error) {
+      log(`[某群友找鸡] 推断账号失败：${error?.message ?? error}`);
+    }
+  }
+  const merged = [...accounts, ...inferred].slice(0, Math.max(1, Number(cfg.maxAccounts) || 3));
+  const artwork = dropWeakArtwork(merged, Number(cfg.artworkMinSimilarity) || 0.8);
+
   const text2 = formatReply({
-    accounts,
+    accounts: artwork.accounts,
     candidates: result.candidates,
     enginesUsed: result.enginesUsed,
-    failures: result.failures
+    failures: result.failures,
+    artworkDropped: artwork.dropped
   });
 
   // 有账号、又有「已找到」图：图+文一条发出去（一条比两条稳）。
-  if (accounts.length && cfg.foundImage && fs.existsSync(cfg.foundImage)) {
+  if (artwork.accounts.length && cfg.foundImage && fs.existsSync(cfg.foundImage)) {
     const base64 = 'base64://' + fs.readFileSync(cfg.foundImage).toString('base64');
     const [kind, id] = String(key).split(':');
     const message = [

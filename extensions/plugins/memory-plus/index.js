@@ -55,7 +55,7 @@ const stampHM = (ts) => String(stampOf(ts)).replace(/^\d{4}-/, '');
 const { installHost, removeHost, hostStatus, writeSnapshot, reloadConsole } = hostMod;
 const { resolveMember, applyRename, applyFact } = await import(`./lib/member-edit.js${BUST}`);
 const {
-  buildProfileBlock, ingestObservation, addLongTerm, setTags: setProfileTags, addTrait,
+  buildProfileBlock, ingestObservation, ingestShortObservation, addLongTerm, setTags: setProfileTags, addTrait,
   promoteLongToTrait, updateTrait, removeTrait, demoteTraitToLong, demoteLongToCandidate, demoteStale,
   expireProfileShort,
   profileDir: profileDirOf, readProfile, writeProfile, listProfiles, profileSummary, sim: profileSim,
@@ -90,6 +90,46 @@ function profileDirResolved(c) {
   if (store) return path.join(store, 'profiles');
   return path.join(memRoot(), 'profiles');
 };
+
+/**
+ * 把一条短期观察写进「按人」的档案原料池（跨群共用）。
+ * 任何写短期的地方都该顺手调一次：这样一个人无论在哪个群被记到，档案里都有同一份。
+ * 失败只记日志，绝不影响主写入。
+ */
+function mirrorPersonShort(chatKey, userId, item, opts = {}) {
+  try {
+    const uid = String(userId || '').replace(/\D/g, '');
+    const content = String(item?.content ?? opts.content ?? '').trim();
+    if (!uid || !content) return null;
+    const c = cfg();
+    if (c.profileMode === false) return null;
+    return ingestShortObservation(profileDirResolved(c), uid, chatKey, {
+      content,
+      kind: item?.kind || opts.kind || 'general',
+      evidence: item?.evidence || opts.evidence || '',
+      source: item?.source || opts.source || 'short',
+      name: opts.name || '',
+      ttlDays: Number(c.shortTtlDays) || 60,
+      longCap: longCapOf(c),
+      shortTtlDays: Number(c.shortTtlDays) || 60
+    });
+  } catch (error) {
+    verbose(`档案原料写入失败：${error?.message ?? error}`);
+    return null;
+  }
+}
+
+/** 数一下档案里被降回短期的条目（面板/诊断用，只读）。 */
+function profileDemotedCount(pdir) {
+  try {
+    for (const p of listProfiles(pdir)) {
+      const d = readProfile(pdir, p.userId);
+      if (!d) continue;
+      n += (d.state || []).filter((it) => it.fromTier === 'longTerm').length;
+    }
+  } catch { /* 读不到就当 0 */ }
+  return n;
+}
 const blockCache = new Map();       // sessionId -> { text, at }
 const timers = [];
 let lastExpireAt = 0;
@@ -276,6 +316,8 @@ function registerTools(api) {
           source: 'tool'
         });
         const item = r.item;
+        // 同一份观察也进「按人」档案：别的群下次提到这个人时能看到
+        mirrorPersonShort(ctx.chatKey, userId, item, { name: args?.name || '' });
         const days = distinctHitDays(item);
         // 记够次数且属于属性类 → 直接升长期（纯规则判定，不需要模型再点一次）
         const auto = autoPromoteIfReady(ctx, userId, item);
@@ -1051,6 +1093,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
   let tagCount = 0;
   let i = 0;
   let queued = 0;
+  let sweptPromotes = 0; // 规则兜底晋升，一次整理最多 2 条
   for (const uid of pending) {
     i += 1;
     step(`整理第 ${i}/${pending.length} 个人`, i, pending.length);
@@ -1163,6 +1206,50 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
           reason: String(p.reason || '整理时判定稳定'),
           confidence: Number(p.confidence) || 0
         });
+      }
+
+      // 规则兜底：模型这次没点名、但已满足规则门槛的条目，按规则晋升（一次整理最多 2 条）
+      if (apply && typeof ctx?.memory?.append === 'function' && sweptPromotes < 2) {
+        const named = new Set(promotes.map((p) => String(p.shortId)));
+        const ruleMin = Math.max(2, Number(c.promoteMinHits) || 2);
+        for (const s of shorts.slice()) {
+          if (sweptPromotes >= 2) break;
+          if (!s || named.has(String(s.id))) continue;
+          if (s.source === 'manual' || s.flagged) continue;
+          const kind = String(s.kind || 'general');
+          if (!AUTO_PROMOTE_KINDS.has(kind)) continue;
+          const hitsN = Number(s.hits) || 0;
+          const daysN = distinctHitDays(s);
+          if (!(daysN >= ruleMin || hitsN >= ruleMin)) continue;
+          const body = trimText(s.content, 300);
+          if (!body) continue;
+          try {
+            addLongTerm(pdir, uid, chatKey, {
+              content: body,
+              kind,
+              confidence: 72,
+              source: 'rule-sweep',
+              name: entry.name || long?.name || '',
+              longCap: longCapOf(c),
+              shortTtlDays: Number(c.shortTtlDays) || 60
+            });
+            ctx.memory.append(chatKey, 'memberImpression', body, { userId: uid, target: '' });
+            promoteShortItem(chatKey, uid, s.id, { reason: `规则达标（命中 ${hitsN} 次、跨 ${daysN} 天）`, by: 'rule' });
+            result.promotions.push({
+              userId: uid,
+              name: entry.name || long?.name || uid,
+              shortId: s.id,
+              content: body,
+              hits: hitsN,
+              reason: '规则达标（整理兜底）',
+              confidence: 72
+            });
+            sweptPromotes += 1;
+          } catch (error) {
+            result.diagnostics.push(`规则晋升失败（${uid}）：${error?.message ?? error}`);
+            break;
+          }
+        }
       }
     } catch (error) {
       result.diagnostics.push(`整理 ${uid} 时出错：${error?.message ?? error}`);
@@ -1354,7 +1441,12 @@ async function judgeMember({ name, long = [], shorts = [], maxTags = 6, settings
   if (!parsed) {
     return { tags: [], promote: [], traits: [], raw: trimText(r.text, 300), error: `模型输出不是合法 JSON（原文：${trimText(r.text, 120) || '(空)'}）` };
   }
-  const tags = cleanTags(pickTags(parsed), maxTags);
+  const tagCorpus = [...long.map((e) => e.content), ...shorts.map((x) => x.content)].join(' ');
+  const tags = cleanTags(pickTags(parsed), maxTags).filter((t) => {
+    const words = roleWordsIn(t);
+    if (!words.length) return true;
+    return words.every((w) => hasRoleWord(tagCorpus, w));
+  });
   const promote = (Array.isArray(parsed.promote) ? parsed.promote : [])
     .map((p) => ({ shortId: String(p?.shortId || ''), reason: trimText(p?.reason, 120), confidence: Number(p?.confidence) || 0 }))
     .filter((p) => p.shortId);
@@ -1365,6 +1457,12 @@ async function judgeMember({ name, long = [], shorts = [], maxTags = 6, settings
       dim: DIMS.includes(String(t?.dim || '')) ? String(t.dim) : '性格',
       confidence: Math.max(0, Math.min(100, Number(t?.confidence) || 0))
     }))
+    .filter((t) => {
+      const words = roleWordsIn(t.text);
+      if (!words.length) return true;
+      const corpus = [...long.map((e) => e.content), ...shorts.map((x) => x.content)].join(' ');
+      return words.every((w) => corpus.includes(w));
+    })
     .filter((t) => t.text.length >= 8 && t.confidence >= 80)
     .slice(0, 2);
   const error = tags.length ? '' : `模型没给出可用标签（原始返回：${trimText(JSON.stringify(parsed), 160)}）`;
@@ -1604,6 +1702,120 @@ function hasClockTime(text) {
  * 把已有短期记忆里漏主语的句子补上主语（"喜欢打游戏" → "张三喜欢打游戏"）。
  * 只动插件自己的短期记忆，长期记忆正文归核心模块独占，这里不碰。
  */
+// ── 自称代词归属护栏（零成本，防「孤」「本宫」串人）──────────────────────
+// 同一个群里宫廷自称往往分属不同人：本机群里「孤」是示例用户，「本宫」常是机器人某机器人自己。
+// 模型整理时会把两套自称混到一起，甚至把机器人应下的事记成某个成员做的。
+// 规则：一条记忆里出现的自称，必须是这个人自己真的用过——窗口内至少说过 2 次，
+// 或档案画像/长期里已经明确记过他会这么自称（短期不算，否则错条会自我背书）。
+// ── 自称代词归属护栏（零成本，防「孤」「本宫」串人）──────────────────────
+// 同一个群里宫廷自称往往分属不同人：本机群里「孤」是示例用户，「本宫」常是机器人某机器人自己。
+// 模型整理时会把两套自称混到一起，甚至把机器人应下的事记成某个成员做的。
+// 规则：一条记忆里的自称必须是这个人自己真的用过——时间窗内说过 ≥2 次，或档案画像/长期里已记过。
+// 查不到出处的不静默丢：整条写进 _自称存疑留存.jsonl，人工看一眼还能捞回来。
+// 「孤」要排除孤独/孤儿/孤零零这类普通词；「殿下」「娘娘」是对别人的敬称，不算自称，不做限制。
+const ROLE_RE = /孤(?![独单儿零身僻军岛品立苦高陋傲注])|朕|本宫|哀家|本座|寡人|儿臣|臣妾/;
+
+function roleWordsIn(text) {
+  const t = String(text || '');
+  const found = [];
+  for (const m of t.matchAll(new RegExp(ROLE_RE.source, 'g'))) if (!found.includes(m[0])) found.push(m[0]);
+  return found;
+}
+
+function hasRoleWord(text, word) {
+  const t = String(text || '');
+  if (!t) return false;
+  return word === '孤' ? /孤(?![独单儿零身僻军岛品立苦高陋傲注])/.test(t) : t.includes(word);
+}
+
+function roleWordOwnedBy(word, uid, rows, pdir) {
+  const u = String(uid || '').replace(/\D/g, '');
+  if (!u) return false;
+  let seen = 0;
+  for (const m of rows || []) {
+    if (!m || m.self || !m.text) continue;
+    if (String(m.senderId || '').replace(/\D/g, '') !== u) continue;
+    if (hasRoleWord(m.text, word)) seen += 1;
+  }
+  if (seen >= 2) return true;
+  try {
+    const prof = readProfile(pdir, u);
+    const texts = [...((prof && prof.persona && prof.persona.traits) || []).map((x) => x.text), ...((prof && prof.longTerm) || []).map((x) => x.text)];
+    return texts.some((x) => hasRoleWord(x, word));
+  } catch { return false; }
+}
+
+/** 返回这条记忆里「找不到本人出处」的自称词；空数组表示合规。 */
+function roleWordsMissing(content, uid, rows, pdir) {
+  return roleWordsIn(content).filter((w) => !roleWordOwnedBy(w, uid, rows, pdir));
+}
+
+function roleWordsOk(content, uid, rows, pdir) {
+  return roleWordsMissing(content, uid, rows, pdir).length === 0;
+}
+
+/** 查不到出处的整条不丢：写进记忆根目录的 _自称存疑留存.jsonl，便于回看纠正。 */
+function spillRoleSuspect(chatKey, uid, content, words, pdir) {
+  try {
+    const root = path.dirname(String(pdir || ''));
+    const file = path.join(root, '_自称存疑留存.jsonl');
+    const row = { at: Date.now(), chatKey: String(chatKey || ''), userId: String(uid || ''), words, content: trimText(content, 300), reason: '自称代词无本人出处' };
+    fs.appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
+  } catch {}
+}
+
+
+
+// ── 出处核对（2.13.25 的根改动）────────────────────────────────────────
+// 之前所有串人、编名字、把机器人的事记到成员头上，根子都是「记忆正文是模型自由写的句子」，
+// 只能靠一串过滤器事后拦。这里换掉不变量：写入档案的条目必须带**本人原话**，
+// 且该原话能在本人在这一段聊天里真的找到（找不到就不写，整条进 _无出处留存.jsonl）。
+// 引用必须是本人的消息：机器人（self）的消息不参与，所以「本宫替你炒」这类永远落不进别人档案。
+function normLoose(text) {
+  return String(text || '')
+    .replace(/\s+/g, '')
+    .replace(/[，。！？、,.!?：:；;"'“”‘’（）()【】\[\]{}<>《》…~-]/g, '')
+    .toLowerCase();
+}
+
+/** 原话能不能在本人的消息里找到：先比 8 字片段，再放宽到 6 字；返回命中的消息 id。 */
+function groundEvidence(evidence, uid, rows) {
+  const ev = normLoose(evidence);
+  if (ev.length < 6) return { ok: false, reason: '没给原话' };
+  const u = String(uid || '').replace(/\D/g, '');
+  if (!u) return { ok: false, reason: '没有 QQ 号' };
+  const pool = (rows || [])
+    .filter((m) => m && !m.self && !m.recalled && String(m.senderId || '').replace(/\D/g, '') === u)
+    .map((m) => ({ id: Number(m.id) || 0, ts: Number(m.ts) || 0, text: normLoose(m.text) }))
+    .filter((m) => m.text);
+  for (const n of [8, 6]) {
+    for (let i = 0; i + n <= ev.length; i += 1) {
+      const seg = ev.slice(i, i + n);
+      const hit = pool.find((m) => m.text.includes(seg));
+      if (hit) return { ok: true, msgId: hit.id, ts: hit.ts, seg };
+    }
+  }
+  return { ok: false, reason: '本人原话里找不到' };
+}
+
+function spillNoEvidence(chatKey, it, reason) {
+  try {
+    const root = path.dirname(profileDirResolved(cfg()));
+    const file = path.join(root, '_无出处留存.jsonl');
+    const row = { at: Date.now(), chatKey: String(chatKey || ''), userId: String(it && it.userId || ''), content: trimText(it && it.content, 300), evidence: trimText(it && it.evidence, 120), reason: String(reason || '') };
+    fs.appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
+  } catch {}
+}
+
+/** 这条是不是档案里已经有的旧观察（模型常把已有记忆复述一遍，这种不该算无出处）。 */
+function isExistingObservation(chatKey, uid, content) {
+  try {
+    const chat = chatState(chatKey, { create: false });
+    const m = chat && chat.members ? chat.members[String(uid)] : null;
+    return !!(m && (m.short || []).some((s) => sameImpression(s.content, content)));
+  } catch { return false; }
+}
+
 function fixShortSubjects(chatKey) {
   try {
     const chat = chatState(chatKey, { create: false });
@@ -1694,6 +1906,7 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
           + '同一件事只输出一条，禁止为同一个特征换几种说法重复输出。'
           + '先判断语境：玩梗、反讽、角色扮演、引用、转述里的台词都不是事实；多人复读、跟风自称、互相起哄贴标签，重复次数也不增加可信度。'
           + '扮演出来的称呼和身份（如「我是太子」「叫我母后」）不是真实关系或身份；确有回忆价值就写明「（扮演）」「（自称）」，别删掉这个限定。'
+          + '自称代词（孤/朕/本宫/哀家/儿臣/臣妾）只属于说这句话的人：同一个群里可能有人用「孤」、机器人自己用「本宫」，绝不能把一个人的自称写到另一个人身上，也不能把机器人的话或承诺记成某个成员做的。'
           + '本人后来澄清「刚才是开玩笑」的，按他的纠正来记，不要另猜一个身份。'
           + '输出严格 JSON，不要解释、不要 markdown 代码块。'
           + '格式：{"items":[{"userId":"123456","name":"张三","content":"一句话的观察","kind":"general|appointment|preference|fact|relation|correction",'
@@ -1797,7 +2010,25 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
       })
       .filter(Boolean);
     // 可行动性门槛：挡掉"高频复读/客套"这类能堆次数却没价值的内容（约定、纠正类不受影响）
-    const kept = items.filter((it) => it.actionable >= ACTIONABLE_WRITE);
+    // 自称代词归属校验：别人的「孤」「本宫」不准安到这个人头上
+    const roleOk = items.filter((it) => {
+      const pdir = profileDirResolved(cfg());
+      const miss = roleWordsMissing(it.content, it.userId, list, pdir);
+      if (!miss.length) return true;
+      spillRoleSuspect(ctx.chatKey, it.userId, it.content, miss, pdir);
+      verbose(`自称代词无本人出处，转存疑留存：${trimText(it.content, 40)}`);
+      return false;
+    });
+    // 出处闸：每条都得能在本人这段原话里找到，找不到就不写（整条进 _无出处留存）
+    const sourced = roleOk.filter((it) => {
+      const g = groundEvidence(it.evidence, it.userId, list);
+      if (g.ok) { it.sourceMsgId = g.msgId || 0; return true; }
+      if (isExistingObservation(ctx.chatKey, it.userId, it.content)) return true;
+      spillNoEvidence(ctx.chatKey, it, g.reason);
+      verbose(`原话对不上，不记（${g.reason}）：${trimText(it.content, 40)}`);
+      return false;
+    });
+    const kept = sourced.filter((it) => it.actionable >= ACTIONABLE_WRITE);
     const dropped = items.length - kept.length;
     for (const it of items) {
       if (it.actionable < ACTIONABLE_WRITE) verbose(`按可行动性丢弃（${it.actionable.toFixed(2)}）：${trimText(it.content, 40)}`);
@@ -1874,10 +2105,19 @@ async function backfillChat(chatKey, { batch = 40, maxBatches = 6, scan = 30000,
         if (it.kind === 'appointment' && !hasClockTime(content)) return null;
         return { ...it, content };
       }).filter(Boolean);
+    // 回填同样过出处闸：原话要在本批原文里、由本人说过
+    const grounded = kept.filter((it) => {
+      const g = groundEvidence(it.evidence, it.userId, slice);
+      if (g.ok) { it.sourceMsgId = g.msgId || 0; return true; }
+      if (isExistingObservation(chatKey, it.userId, it.content)) return true;
+      spillNoEvidence(chatKey, it, g.reason);
+      return false;
+    });
     trace.push({ batch: batches, sent: slice.length, raw: Array.isArray(raw) ? raw.length : 0, kept: kept.length });
-    for (const it of kept) {
+    for (const it of grounded) {
       try {
-        addShort(chatKey, it.userId, it.name || '', { content: it.content, kind: it.kind, source: 'backfill', noteHit: false });
+        addShort(chatKey, it.userId, it.name || '', { content: it.content, kind: it.kind, source: 'backfill', noteHit: false, evidence: it.evidence, evidenceMsgId: it.sourceMsgId });
+        mirrorPersonShort(chatKey, it.userId, null, { content: it.content, kind: it.kind, evidence: it.evidence, source: 'backfill', name: it.name || '' });
         added += 1;
         addedList.push(`[${it.kind}] ${it.name}: ${trimText(it.content, 44)}`);
       } catch (error) {
@@ -1941,6 +2181,7 @@ function deepScanMessages(lines, fromAt, toAt, maxItems) {
     + '- 假设与吹牛（"要是我""我以后肯定"）\n'
     + '- 指不到具体 QQ 号的人（"有人""他们""群里那个"）\n'
     + '硬规则：\n'
+    + '- 宫廷自称（孤/朕/本宫/哀家/儿臣）只属于说这句话的人，不准换人；「某机器人」说的话不是任何成员的事实，机器人应下的事不要记成成员做的。\n'
     + '- name 必须**原样复制**该行括号前面的昵称，一个字都不能改、不能拼接、不能加冒号和解释。\n'
     + '- 每条 content 是「主语＋谓语」完整句，主语用该昵称，禁止"他/她/对方/该用户"。\n'
     + '- 不写金额数字、卡号、住址门牌、联系方式、密码/密钥/证件号。\n'
@@ -2025,6 +2266,22 @@ async function deepScanChat(chatKey, { chunk = 500, maxChunks = 4, maxItems = 6,
     }).filter((it) => it.userId && it.content)
       .filter((it) => !/某机器人|1000000001/.test(it.content))          // 以机器人为对象的陈述一律丢弃
       .filter((it) => !/机器人|部署|插件|服务器|记忆模块|模型配置/.test(it.content))  // 运维话题不是群成员的事实
+      .filter((it) => {
+        const miss = roleWordsMissing(it.content, it.userId, slice, profileDirResolved(c));
+        if (!miss.length) return true;
+        spillRoleSuspect(chatKey, it.userId, it.content, miss, profileDirResolved(c));
+        return false;
+      })
+      .filter((it) => {
+        const g = groundEvidence(it.evidence, it.userId, slice);
+        if (!g.ok) {
+          if (isExistingObservation(chatKey, it.userId, it.content)) return true;
+          spillNoEvidence(chatKey, it, g.reason);
+          return false;
+        }
+        it.sourceMsgId = g.msgId || 0;
+        return true;
+      })
       .slice(0, cap)
       .map((it) => {
         const who = it.name || `QQ${it.userId}`;
@@ -2038,7 +2295,8 @@ async function deepScanChat(chatKey, { chunk = 500, maxChunks = 4, maxItems = 6,
     });
     for (const it of picked) {
       try {
-        addShort(chatKey, it.userId, it.name || '', { content: it.content, kind: it.kind, source: 'deepscan', noteHit: false });
+        addShort(chatKey, it.userId, it.name || '', { content: it.content, kind: it.kind, source: 'deepscan', noteHit: false, evidence: it.evidence, evidenceMsgId: it.sourceMsgId });
+        mirrorPersonShort(chatKey, it.userId, null, { content: it.content, kind: it.kind, evidence: it.evidence, source: 'deepscan', name: it.name || '' });
         added += 1;
         addedList.push(`[${it.kind}] ${it.name || it.userId}：${trimText(it.content, 44)}`);
       } catch (error) {
@@ -2443,7 +2701,8 @@ export const hooks = {
               portrait: Number(c.portraitPerMember) || 3,
               tags: Number(c.labelsPerMember) || 8,
               long: longCapOf(c),
-              longTtlDays: Number(c.longTtlDays) || 0
+              longTtlDays: Number(c.longTtlDays) || 0,
+              recent: Math.max(0, Number(c.recentPerMember) || 2)
             }
           });
           if (prof.text) {
@@ -2712,6 +2971,7 @@ export const hooks = {
                   source: 'core'
                 });
                 verbose(`memory_append 已镜像成短期记忆：${content.slice(0, 40)}`);
+                mirrorPersonShort(chatKey, uid, r?.item, { name: String(argsRaw?.name || ''), source: 'core' });
                 if (r?.merged) verbose('（与已有短期记忆合并，提及次数 +1）');
               } catch (error) {
                 verbose(`镜像短期记忆失败：${error?.message ?? error}`);
@@ -2993,6 +3253,7 @@ async function handleAction(key, body, ctx) {
         tags: body.tags,
         source: 'manual'
       });
+      mirrorPersonShort(chatKey, userId, r?.item, { name: body.name || '' });
       refreshSnapshotSoon();
       return { body: { ok: true, item: r.item, merged: r.merged } };
     }
@@ -3277,7 +3538,7 @@ async function handleAction(key, body, ctx) {
           jobState: job ? (job.done ? 'done(已结束，不影响提取)' : 'running') : 'idle',
           backoffUntil: autoExtractBackoffUntil,
           lastExtractError,
-          counts: { ...stats(), ...profCounts }
+          counts: { ...snapshotStats(), ...profCounts }
         }
       };
     }
@@ -3351,6 +3612,7 @@ async function handleAction(key, body, ctx) {
             chats: rows.length,
             shortTotal,
             profileShort,
+            demoted: profileDemotedCount(pdir),
             profiles,
             longTotal,
             avgAgeDays: shortTotal ? Number((ageSum / shortTotal).toFixed(1)) : 0,
@@ -3832,6 +4094,13 @@ function chatOverview(chatKey) {
 let snapshotTimer = null;
 
 /** 生成并写出前端面板读的静态快照（只含本插件的数据；长期记忆由面板直接问核心要）。 */
+/** 面板/诊断统计：库内计数 + 档案里降级的条数。 */
+function snapshotStats() {
+  const st = stats();
+  try { st.demoted = profileDemotedCount(profileDirResolved(cfg())); } catch { st.demoted = 0; }
+  return st;
+}
+
 export function refreshSnapshot() {
   try {
     const chats = listChats().map((k) => chatOverview(k));
@@ -3839,7 +4108,7 @@ export function refreshSnapshot() {
       generatedAt: Date.now(),
       version: 2,
       dataDir: dataDir(),
-      stats: stats(),
+      stats: snapshotStats(),
       kindLabels: KIND_LABELS,
       // 面板要按设置显示（短期保留天数、存档保留天数…），所以把当前设置也带上
       settings: { ...cfg() },
@@ -4028,6 +4297,7 @@ async function maybeAutoExtract({ force = false } = {}) {
             addShort(chatKey, it.userId, it.name || '', {
               content: it.content, kind: 'appointment', source: 'rule'
             });
+            mirrorPersonShort(chatKey, it.userId, null, { content: it.content, kind: 'appointment', source: 'rule', name: it.name || '' });
             added += 1;
           } catch (error) {
             verbose(`规则提取没记上：${error?.message ?? error}`);
@@ -4062,7 +4332,13 @@ async function maybeAutoExtract({ force = false } = {}) {
           addShort(chatKey, it.userId, it.name || '', {
             content: it.content,
             kind: KINDS.includes(it.kind) ? it.kind : (looksLikeAppointment(it.content) ? 'appointment' : 'general'),
-            source: 'auto'
+            source: 'auto',
+            evidence: it.evidence || '',
+            evidenceMsgId: it.sourceMsgId || 0
+          });
+          mirrorPersonShort(chatKey, it.userId, null, {
+            content: it.content, kind: KINDS.includes(it.kind) ? it.kind : 'general',
+            evidence: it.evidence || '', source: 'auto', name: it.name || ''
           });
           added += 1;
         } catch (error) {
