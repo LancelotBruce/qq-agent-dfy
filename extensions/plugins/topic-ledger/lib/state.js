@@ -107,7 +107,15 @@ function pushMsg(chain, msg) {
     text: msg.text.slice(0, 300), mid: msg.mid != null ? String(msg.mid) : '',
     at: Array.isArray(msg.at) ? msg.at : [], reply: msg.reply || null
   });
-  if (chain.msgs.length > 120) chain.msgs = chain.msgs.slice(-100);
+  if (chain.msgs.length > 120) {
+    // 截头必须同步平移 draftedCount。它记的是「已整理到第几条」，而 patchChain 用
+    // msgs.slice(sinceCount) 取新增段——数组被截短后下标整体前移，不平移就会跳过
+    // 中间一截消息去整理（长链通宵聊到 120 条以上才触发，但漏了不会报错，很难发现）。
+    const drop = chain.msgs.length - 100;
+    chain.msgs = chain.msgs.slice(-100);
+    const drafted = Number(chain.draftedCount) || 0;
+    if (drafted > 0) chain.draftedCount = Math.max(0, drafted - drop);
+  }
   if (!Array.isArray(chain.mids)) chain.mids = [];
   if (msg.mid != null && msg.mid !== '') chain.mids.push(String(msg.mid));
   if (chain.mids.length > 2000) chain.mids = chain.mids.slice(-1500);

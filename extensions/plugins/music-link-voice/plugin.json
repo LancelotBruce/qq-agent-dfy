@@ -1,0 +1,84 @@
+{
+  "id": "music-link-voice",
+  "name": "音乐链接转语音",
+  "version": "1.1.0",
+  "apiVersion": 1,
+  "category": "media",
+  "description": "群里有人转发酷狗 / QQ音乐 / 网易云 / 酷我的歌曲链接，就把这首歌变成一条 QQ 语音条发出来；也支持「/点歌 歌名」和模型调用。走 Q音音频，不经过模型，零 token。付费歌需在设置里填会员 uin 与 key。",
+  "author": "本地自建",
+  "enabledByDefault": true,
+  "permissions": [
+    "qq.send",
+    "net.outbound"
+  ],
+  "capabilities": [],
+  "requires": [],
+  "settings": {
+    "autoLink": true,
+    "allowSenders": "",
+    "qqUin": "",
+    "qqKey": "",
+    "cookie": "",
+    "quality": "320",
+    "maxSeconds": 0,
+    "caption": false,
+    "cooldownSec": 5,
+    "timeoutMs": 15000
+  },
+  "configSchema": {
+    "autoLink": {
+      "type": "boolean",
+      "label": "自动处理链接",
+      "description": "默认开启。开启后群里出现音乐链接就直接转语音（模型不介入、不花 token）；关掉后只能用 /点歌 或 music_voice 工具。"
+    },
+    "allowSenders": {
+      "type": "string",
+      "label": "发送者白名单（QQ 号）",
+      "description": "只处理这些 QQ 号贴的音乐链接，多个用逗号分隔；留空 = 任何人的链接都处理。"
+    },
+    "qqUin": {
+      "type": "string",
+      "label": "QQ音乐会员 uin",
+      "description": "借用来的会员账号 QQ 号（Cookie 里的 uin，可带 o 前缀也可不带）。付费歌必须填，否则只能拿到免费歌。"
+    },
+    "qqKey": {
+      "type": "string",
+      "label": "QQ音乐会员 qqmusic_key",
+      "description": "网页版 y.qq.com 登录后的 qqmusic_key Cookie 值。和 uin 成对使用；过期就换一条（一般在浏览器里重新登录即可拿到）。"
+    },
+    "cookie": {
+      "type": "string",
+      "label": "整条 Cookie（可选）",
+      "description": "填了就忽略上面两项，直接整条带上。适合一次贴 uin=o...; qqmusic_key=...; qm_keyst=... 这种完整串。"
+    },
+    "quality": {
+      "type": "enum",
+      "values": [
+        "320",
+        "128"
+      ],
+      "label": "音质",
+      "description": "320=优先 M500 320k mp3（会员才给付费歌）；128=优先 C400 128k m4a。语音条最终会被转成 silk，320k 主要影响听感与体积。"
+    },
+    "maxSeconds": {
+      "type": "number",
+      "label": "语音时长上限（秒）",
+      "description": "默认 0 = 整首。填了就从 20% 位置切这么多秒。平台拒收超长语音时插件还会自动退到 180/120/60/30 秒。"
+    },
+    "caption": {
+      "type": "boolean",
+      "label": "先发一条文字",
+      "description": "默认关闭。开启后语音条前面会先发一条《歌名》- 歌手；关掉就只有语音。"
+    },
+    "cooldownSec": {
+      "type": "number",
+      "label": "同群冷却（秒）",
+      "description": "默认 5 秒，防止同一群里连发链接把发送队列塞满。0 = 不限制。"
+    },
+    "timeoutMs": {
+      "type": "number",
+      "label": "单次请求超时（毫秒）",
+      "description": "默认 15000，搜索 / 取链 / 下载各自套用。网络慢可调到 30000。"
+    }
+  }
+}

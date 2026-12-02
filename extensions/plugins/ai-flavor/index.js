@@ -161,12 +161,17 @@ function rewriteText(raw, rows, bannedOnly) {
   // 句中夹在别的词里的（「这视频」+「我记下了」、「记下了」+「没用」）硬换会吐病句，
   // 实测「这事我记下了 → 这事这话我服」「记下了没用 → 嗯，有道理没用」。
   // 这类宁可留着八股并告警，也不产出残句——所以句中命中只记录，不动正文。
-  const BLOCK_CHAR = /[^\s，。！？、；：,.!?;:）】"'’”…—-]/;
+  // 引号、括号包起来的也算独立成句：「我记下了」/（我记下了）在群里就是引用原话，
+  // 之前只放行右引号、不认左引号，这类全被判成"句中夹带"漏掉了。
+  // 开口和闭合必须成对放：只加「（」不加「)」，半角括号 (狗头) 这种照样漏。
+  const BLOCK_CHAR = /[^\s，。！？、；：,.!?;:）】」』》"'’”“‘…—（「『《【〈()〉\-]/;
   const blocked = [];
   for (const { phrase, say } of pairs) {
     let from = 0;
-    let guard = 0;
-    while (guard < 8) {
+    // 扫到没有为止。原来卡 8 次是怕死循环，代价是同一条消息刷 10 遍「记下了」时
+    // 后两遍静默漏网、连告警都没有——刷屏重复恰恰是八股最高发的场景。
+    // from 每次都会前进（短语 ≥3 字、候选非空），必然终止。
+    while (true) {
       const at = text.indexOf(phrase, from);
       if (at < 0) break;
       const before = at > 0 ? text[at - 1] : '';
@@ -192,7 +197,6 @@ function rewriteText(raw, rows, bannedOnly) {
       used.add(candidate);
       changes.push(`${phrase} → ${candidate}`);
       from = at + candidate.length;
-      guard += 1;
     }
   }
   const bannedHits = [];
@@ -325,6 +329,10 @@ export const internals = { buildCorpus, buildDirective, rewriteText, injectStyle
  * 供 core-tools 的发送入口调用（flavor-bridge）。
  * 0.5 的真实消息走 send_message 工具，所以必须在这里拦一道，after-response 只是兜底。
  * 返回同长度数组；没有任何改动时原样返回。
+ *
+ * 不变量：corpus.js 里的 say 不许是另一条 banned。草稿侧已经改过的句子会再过这里一遍，
+ * 一旦替换语本身命中禁令，就会二次改写（同一个梗被换两次，越换越走样），
+ * 而且 stats.rewrites 会重复计数。加语料时守住这条，就不用额外带"已改写"标记。
  */
 export function rewriteOutgoingTexts(texts, settingsOverride) {
   const cfg = { ...(settingsOverride ?? settings()) };

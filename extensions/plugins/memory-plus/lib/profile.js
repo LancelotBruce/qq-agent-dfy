@@ -337,8 +337,11 @@ export function ingestShortObservation(dir, uid, chatKey, { content, kind = 'gen
   const ttl = Math.max(1, Number(ttlDays) || 60) * 86400000;
   const at = nowMs();
   const ck = String(chatKey || '');
-  // 已经是长期结论的，不再占原料池
-  if (data.longTerm.some((it) => it.text === text || sim(it.text, text) >= 0.78)) return { status: 'duplicate' };
+  // 已经是长期结论的，不再占原料池；但上面的别名/名字改动仍要落盘（此前这里直接 return 会丢）
+  if (data.longTerm.some((it) => it.text === text || sim(it.text, text) >= 0.78)) {
+    writeProfile(dir, data);
+    return { status: 'duplicate' };
+  }
   const hit = data.observations.find((it) => it.text === text || sim(it.text, text) >= 0.72);
   if (hit) {
     hit.hits = (Number(hit.hits) || 1) + 1;
@@ -353,16 +356,21 @@ export function ingestShortObservation(dir, uid, chatKey, { content, kind = 'gen
     const crossChat = (hit.scopes || []).length > 1;
     // 同一意思第二次出现（或跨群出现，或约定类）→ 转正进长期，之后所有群都能看到
     if (allowPromote && (hitsN >= 2 || crossChat || kind === 'appointment')) {
-      data.observations = data.observations.filter((x) => x !== hit);
-      audit(data, 'promote-short', 'longTerm', String(hit.text || '').slice(0, 60));
-      writeProfile(dir, data);
+      // 顺序必须是「先写长期，成功后再移除原料」：反过来的话 addLongTerm 抛错，
+      // 原料已经从池子里删掉、长期又没写进去，这条观察就静默丢了。
       try {
         addLongTerm(dir, u, chatKey, {
           content: hit.text, kind: hit.kind || kind, confidence: 75, source: 'short', name,
           longCap, shortTtlDays
         });
-        return { status: 'long', id: hit.id, hits: hitsN };
-      } catch { return { status: 'hit', id: hit.id }; }
+      } catch (error) {
+        writeProfile(dir, data);
+        return { status: 'hit', id: hit.id, error: String(error?.message ?? error) };
+      }
+      data.observations = data.observations.filter((x) => x !== hit);
+      audit(data, 'promote-short', 'longTerm', String(hit.text || '').slice(0, 60));
+      writeProfile(dir, data);
+      return { status: 'long', id: hit.id, hits: hitsN };
     }
     writeProfile(dir, data);
     return { status: 'hit', id: hit.id };

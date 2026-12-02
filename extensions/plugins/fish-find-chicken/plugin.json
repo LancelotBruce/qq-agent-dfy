@@ -1,14 +1,17 @@
 {
   "id": "fish-find-chicken",
   "name": "某群友找鸡",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "apiVersion": 1,
   "category": "media",
-  "description": "群友引用一张图、再发 /某群友找鸡，机器人直接把「这人是谁、账号在哪」发进群。全程不经过模型，不花 token。常用谷歌 Lens 与 SauceNAO 反查，一般 20 秒左右出结果（带谷歌登录态，Lens 认人明显更准）。",
+  "description": "群友引用一张图、再发「/某群友找鸡」，机器人直接把「这人是谁、账号在哪」发进群。走谷歌 Lens 与 SauceNAO 反查，不经过模型，不花 token。",
   "author": "小鲸鱼原作 · 本地适配加固",
   "enabledByDefault": true,
   "capabilities": [],
-  "permissions": ["qq.send", "ui.panel"],
+  "permissions": [
+    "qq.send",
+    "ui.panel"
+  ],
   "requires": [],
   "settings": {
     "enabled": true,
@@ -43,15 +46,5 @@
       "label": "查不到也回一句",
       "description": "没有可确认账号时也说明一句，而不是完全不吭声。"
     }
-  },
-  "prompt": {
-    "sections": [
-      {
-        "id": "fish-find-chicken-note",
-        "title": "某群友找鸡",
-        "priority": 44,
-        "content": "「/某群友找鸡」由插件自动反查并发群，你别动手、别追问、别假装会；别人用别的话问这图是谁，你正常答。"
-      }
-    ]
   }
 }

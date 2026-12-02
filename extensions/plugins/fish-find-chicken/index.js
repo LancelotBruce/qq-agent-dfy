@@ -558,7 +558,10 @@ export function promptSections() {
 export function available() {
   try {
     const cfg = loadBridgeConfig();
-    if (cfg.enabled === false) return { ok: true, reason: '已停用' };
+    // 停用要说实话：宿主按 ok 判定「这个插件可用不可用」，
+    // 停用却回 ok:true 会让控制台把它标成可用（指令入口另有 enabled 检查，
+    // 所以功能上不会漏拦，只是状态显示会说谎）。
+    if (cfg.enabled === false) return { ok: false, reason: '已停用' };
     return { ok: true };
   } catch {
     return { ok: true };

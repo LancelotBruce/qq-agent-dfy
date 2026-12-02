@@ -1,12 +1,17 @@
 {
   "enabled": true,
   "engines": [
-    "saucenao",
+    "lens",
     "yandex",
-    "lens"
+    "saucenao",
+    "tracemoe",
+    "baidu"
   ],
-  "timeoutMs": 40000,
+  "timeoutMs": 30000,
   "maxAccounts": 3,
+  "maxInferAccounts": 2,
+  "inferAccounts": true,
+  "artworkMinSimilarity": 0.8,
   "strictConsensus": true,
   "proxy": "",
   "browserExe": "",

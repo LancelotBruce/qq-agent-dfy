@@ -70,6 +70,8 @@ function renderDetail(chain) {
   add('情绪', chain.mood);
   if (chain.splitReason === 'manual') add('收尾', '手动强制收尾');
   if (chain.splitReason === 'manual-merge') add('合并', (chain.mergedTitles || []).length ? `手动合并（含：${chain.mergedTitles.join('、')}）` : '手动合并');
+  // chain.changes 是 panelPayload 里已经过 S.realChanges 过滤的版本，「初稿」这类
+  // 时间戳噪音在传输前就被剔掉了；这里直接渲染是安全的，别再往回加原始 changes。
   add('变更', chain.changes.map((c) => `${c.at} ${c.note}`).join('\n'));
   add('消息', `${chain.count} 条${chain.memoryWritten ? '｜已写进长期记忆' : ''}${chain.error ? '｜上次整理失败：' + chain.error : ''}`);
   add('尾段', chain.tailNote);

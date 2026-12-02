@@ -649,7 +649,12 @@ function humanMb(bytes) {
 const MAX_GIF_STEPS = 2_000_000;        // 解析块的最大步数
 const MAX_GIF_FRAMES = 400;             // 统计帧数的上限
 // 部署标记：热重载出问题时，日志/自检里能看到到底是哪一版在跑（排查过"改的不是生效的那份"）
-const PLUGIN_VERSION = '5.5.1';
+const PLUGIN_VERSION = '5.5.10';
+// 本地库发图的总开关。5.5.6 起用户明确要求「本库只收不发」，发图交给宿主 send_sticker。
+// 单独做成常量而不是埋在函数体里的裸 return：这样"有意关闭"在结构上可见，
+// 不会有人清理死代码时顺手删掉那行 return，导致本地发图静默复活（与用户意图相反）。
+// 切回本地发图：改为 true，并把 BUILTIN_STICKER_TOOLS 名单填回去。
+const LOCAL_SEND_ENABLED = false;
 const MAX_CANVAS_PIXELS = 4_194_304;    // 4096×1024，超过就不渲染
 let MAX_PNG_DIM = 448;                  // 抽帧后最长边上限（只缩不放）。用 let：测量代码要临时改它对比尺寸
 // 2026-11-10 从 320 提到 448：320/256 的缩图把表情包上的配字糊成一团，
@@ -2496,6 +2501,27 @@ function itemScore(it, penalty = 25) {
 }
 
 /**
+ * 文件存在性缓存：挑图是热路径，全库逐条 statSync 在默认 800 张的库上是每次调用
+ * 800 次磁盘 IO，而挑图 / 批量认识 / 面板都在调它。
+ * 文件丢了不会自己回来（丢了就清出索引），但可能被用户手动删或搬家，
+ * 所以带 10 分钟期限复核：同一张图 10 分钟内最多 stat 一次。
+ * 真正的安全网还在发送前（send 前再 existsSync 一次，失败即移除条目）。
+ */
+const FILE_CHECK_TTL = 10 * 60 * 1000;
+const fileCheckedAt = new Map(); // key → 上次确认存在的时刻
+
+/** 条目图片是否还在（带缓存，见 FILE_CHECK_TTL）。 */
+function pathAlive(item) {
+  if (!item?.path) return false;
+  const key = item.key || item.path;
+  if (Date.now() - (fileCheckedAt.get(key) || 0) < FILE_CHECK_TTL) return true;
+  const alive = fs.existsSync(item.path);
+  if (alive) fileCheckedAt.set(key, Date.now());
+  else fileCheckedAt.delete(key);
+  return alive;
+}
+
+/**
  * 从库里挑候选：优先情绪标签命中，其次关键词命中（标签/备注/图上文字）。
  * 没给条件时：优先"最近偷到的"（新鲜的梗）并带一点随机，避免每次都发同一张。
  */
@@ -2509,7 +2535,7 @@ function pickCandidates({ mood = '', keyword = '', limit = 3, chatKey = '' } = {
   // ⚠️ 这是真实踩到的问题：有张"发过 21 次"的图文件丢了、索引还在，
   //    于是它每次被挑中都会发送失败 —— 而且因为发送计数高，它总被排在前列。
   //    不清掉就会一直卡在那里，看起来像"发表情老是失败"。
-  const dead = items.filter((it) => !fs.existsSync(it.path));
+  const dead = items.filter((it) => !pathAlive(it));
   if (dead.length) {
     for (const it of dead) {
       warn(`库里这张图的文件已丢失，已清出索引：#${shortId(it)}（${it.path}）`);
@@ -3060,7 +3086,7 @@ function registerTools(api) {
           ...lines,
           `当前档位：${freqBrief(resolveChatKey(ctx))}`,
           gate.ok
-            ? '挑好后用 send_sticker_steal（传 stickerId）发出去（一次只发一张）。想说的话请用 send_message 单独发 —— 图和文字不能在同一气泡。'
+            ? '本库只收藏、不发送。要发图请用宿主的 send_sticker，从【可用表情包】里挑 QQ 收藏表情（一次一张）。想说的话用 send_message 单独发 —— 图和文字不能在同一气泡。'
             : `⚠️ 这个会话现在不配图：${gate.reason}。这次用文字回应就好。`
         ].join('\n'));
       } catch (error) {
@@ -3091,8 +3117,8 @@ function registerTools(api) {
         if (!conf().enabled) return err('更好的表情包收集和发送当前是关闭的');
         // 2026-11-23 本机口径：只发 QQ 收藏表情，本库的图只存档、不发送（用户明确要求）。
         // 这里直接阻断，避免"插件开着又偷偷发本地图"、跟宿主 send_sticker 打架。
-        // 想切回本地库发图：删掉这一行 return，并把下方 BUILTIN_STICKER_TOOLS 名单填回去。
-        return err('本库只收藏、不发送：发图请用宿主的 send_sticker，从【可用表情包】里挑 QQ 收藏表情。');
+        // 开关在文件顶部 LOCAL_SEND_ENABLED，别删这个分支——删了下面的发送逻辑会静默复活。
+        if (!LOCAL_SEND_ENABLED) return err('本库只收藏、不发送：发图请用宿主的 send_sticker，从【可用表情包】里挑 QQ 收藏表情。');
         // 2026-11-15 用户改回「本地优先」：本地库恢复发图（此前 11-12 曾硬关成只收藏不发送，
         // 那一段直接 return，下面的发送逻辑因此一直是死代码）。收藏/整理/打标签不受影响。
         // ⚠️ 这一行**必须有**。曾经在重写提示词时被误删，导致 send_sticker_steal
@@ -4797,7 +4823,7 @@ const BUILTIN_STICKER_TOOLS = new Set([
 
 /** 给被屏蔽的工具一句"替代方案在哪"的说明（会出现在工具的不可用原因里）。 */
 function builtinBlockReason(toolId) {
-  return `「${toolId}」已被「更好的表情包收集和发送」插件屏蔽：发表情请改用本地库（sticker-steal 的 pick_sticker → send_sticker_steal）。`
+  return `「${toolId}」已被「更好的表情包收集和发送」插件屏蔽：发表情请用宿主的 send_sticker（QQ 收藏表情）。`
     + '想恢复 QQ 收藏表情：到「插件 → 更好的表情包收集和发送 → ⚙」把「屏蔽 QQ Agent 原有的表情功能」关掉，或把本插件停用。';
 }
 
@@ -5265,9 +5291,10 @@ function weightedPick(list, scoreOf) {
  * 档位管频率、策略管时机，绝不两处各写一套（那会左右脑互搏）。
  */
 export function promptSections(ctx = {}) {
-  // 2026-11-12 用户要求：只发 QQ 收藏表情，本库只收藏、不发送 → 动态候选段不再注入
-  // （想恢复：删掉下面这行 return [] 即可）
-  return [];
+  // 2026-11-12 用户要求：只发 QQ 收藏表情，本库只收藏、不发送 → 动态候选段不再注入。
+  // 与 send_sticker_steal 的阻断同源，都由顶部 LOCAL_SEND_ENABLED 表达；这里跟着它走，
+  // 别单独删这一行——开关一开就得两边同时生效，否则提示词会把模型往死路上引。
+  if (!LOCAL_SEND_ENABLED) return [];
 
   try {
     if (!conf().enabled) return [];
@@ -5301,10 +5328,10 @@ export function promptSections(ctx = {}) {
     const all = l.items.filter((it) => it.path && !isMeaningless(it));
     // 自愈：文件丢了的条目清出索引（同 pickCandidates 的理由 —— 死条目会一直
     // 出现在"现成好发的"列表里，模型照抄它去发就必然失败）。
-    const alive = all.filter((it) => fs.existsSync(it.path));
-    if (alive.length !== all.length) {
-      for (const it of all) if (!fs.existsSync(it.path)) { warn(`文件已丢失，清出索引：#${shortId(it)}`); removeItem(it.key); }
-    }
+    // 用 pathAlive 走同一份 10 分钟缓存：这段原来对着全库连做两遍 statSync。
+    const dead = all.filter((it) => !pathAlive(it));
+    for (const it of dead) { warn(`文件已丢失，清出索引：#${shortId(it)}`); removeItem(it.key); }
+    const alive = all.filter((it) => !dead.includes(it));
     // 冷却已按要求撤掉：不再排除"刚发过"的图，只靠排序让没发过的排前面。
     const pool = alive;
     // 2026-11-07 取消"迁移来的老表情优先"（原按 isMigrated 分层排序）：

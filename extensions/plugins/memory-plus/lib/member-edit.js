@@ -18,11 +18,10 @@ export function resolveMember(pdir, who) {
     .replace(/^@+/, '').replace(/^[@「『“"']+/, '').replace(/[」』”"']+$/, '').trim();
   if (!raw) return { ok: false, error: '没说是谁' };
   if (/^\d{5,12}$/u.test(raw)) return { ok: true, uid: raw, how: 'QQ 号' };
-  const digits = raw.replace(/\D/g, '');
-  // 形如「1000000005(某用户)」也算给了号
-  if (digits.length >= 5 && digits.length <= 12 && raw.length - digits.length <= 6) {
-    return { ok: true, uid: digits, how: 'QQ 号' };
-  }
+  // 形如「QQ12345678」「1000000005(某用户)」也算给了号；但必须是"整串以号为主"，
+  // 不能把「玩家10086」这种昵称里带数字的当成 QQ 号（否则会静默改错人）。
+  const m = raw.match(/^(?:qq|uin|id|号)?[（(\[]?\s*(\d{5,12})\s*[)）\]]?(?:[（(][^)）]*[)）])?$/iu);
+  if (m) return { ok: true, uid: m[1], how: 'QQ 号' };
 
   const w = norm(raw);
   const hits = [];

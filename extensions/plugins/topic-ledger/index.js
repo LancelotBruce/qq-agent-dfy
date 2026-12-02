@@ -1,7 +1,7 @@
 // 今日台账（确定性型 / plugins/）
 //
-// 上下文只有 40 条消息，聊过去就忘。这个插件把「当天的事」按事件链记成台账：
-//   话题起头 → 15 分钟后出初稿 → 每 15 分钟补增量 → 10 分钟没人聊算收尾出终稿
+// 上下文只有 30 条消息，聊过去就忘。这个插件把「当天的事」按事件链记成台账：
+//   话题起头 → 15 分钟后出初稿 → 每 15 分钟补增量 → 8 分钟没人聊算收尾出终稿
 //   → 到凌晨 2 点整本封版，挑信息量够的写进长期记忆，之后不再更新
 //
 // 全部零侵入：
@@ -219,8 +219,16 @@ async function runJobs() {
   const maxChars = sInt('maxInputChars', 400, 3000);
 
   let calls = 0;
+  let scanned = 0;
+
+  if (budgetMax > 0 && st.budget.calls >= budgetMax && !st.budget.capWarned) {
+    st.budget.capWarned = true;
+    changed = true;
+    dbg(`今日调用预算已用尽 ${st.budget.calls}/${budgetMax}，本轮起只做本地收尾，不再出模型稿（当天只提示这一次）`);
+  }
 
   for (const chain of st.chains) {
+    scanned += 1;
     const overBudget = budgetMax > 0 && st.budget.calls >= budgetMax;
     const canModel = !overBudget && chain.count >= minMsgs;
 
@@ -335,7 +343,11 @@ async function runJobs() {
         chain.lastError = r.error || '';
       }
     }
-    if (calls >= 6) break;
+    if (calls >= 6) {
+      const rest = st.chains.length - scanned;
+      if (rest > 0) dbg(`单轮调用达上限 6，剩下 ${rest} 条链本轮跳过（不是丢弃，下一轮接着做）`);
+      break;
+    }
   }
 
   if (changed || closed) persist();
@@ -491,7 +503,16 @@ function findChain(idOrTitle) {
   if (seq) {
     const bySeq = st.chains.filter((c) => String(c.seq) === seq[1]);
     if (bySeq.length === 1) return bySeq[0];
-    if (bySeq.length > 1) return bySeq[bySeq.length - 1];
+    if (bySeq.length > 1) {
+      // 编号只在当天账期内唯一，多个会话各记一条就会撞号。以前直接取数组最后一条，
+      // 等于按写入顺序瞎猜——模型抄错编号时拿到的是别的群的链，还看不出错。
+      // 现在按「还开着、最近更新」取最相关的一条，并把撞号条数挂给详情页显式提示。
+      const sorted = bySeq.slice().sort((a, b) => (
+        (b.status === 'open' ? 1 : 0) - (a.status === 'open' ? 1 : 0)
+        || (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0)
+      ));
+      return { ...sorted[0], _seqAmbiguous: bySeq.length };
+    }
   }
   return st.chains.find((c) => S.chainTitle(c).includes(key)) || null;
 }
@@ -517,7 +538,18 @@ function detailText(chain, label) {
   if (!chain) return '没有这条台账。';
   const st = ensureState();
   const head = label ? `账期 ${label}` : `账期 ${st.windowLabel}`;
-  return `${head}｜${chatLabel(chain.chatKey)}\n${S.chainDetail(chain)}`;
+  const body = `${head}｜${chatLabel(chain.chatKey)}\n${S.chainDetail(chain)}`;
+  // 同号多条时别让模型以为这就是唯一答案（编号跨会话不唯一，见 findChain）
+  if (chain._seqAmbiguous > 1) {
+    const st2 = ensureState();
+    const same = st2.chains.filter((c) => String(c.seq) === String(chain.seq));
+    const others = same.filter((c) => c.id !== chain.id)
+      .map((c) => `${chatLabel(c.chatKey)}${c.title ? `「${c.title}」` : ''}`)
+      .slice(0, 4);
+    return `⚠️ 编号 T${chain.seq} 今天有 ${chain._seqAmbiguous} 条同名编号，下面只取最近还开着的一条。`
+      + `另外还有：${others.join('、') || '（其它会话）'}。要精确找请用台账搜索。\n${body}`;
+  }
+  return body;
 }
 
 function panelPayload() {
@@ -847,6 +879,7 @@ function registerTools(a) {
           to,
           maxCalls: Math.min(500, Math.max(1, Number(args?.maxCalls) || 180)),
           writeMem: args?.writeMem !== false,
+          memCap: sInt('dailyMemoryCap', 1, 30),
           only: String(args?.only || '').trim(),
           memOnly: args?.memOnly === true
         })

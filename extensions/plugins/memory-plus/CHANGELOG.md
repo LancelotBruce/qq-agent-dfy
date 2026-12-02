@@ -1,3 +1,12 @@
+## 2.14.2
+
+- 修 #2：`ingestShortObservation` 命中已有长期时提前 return，前面刚加的别名 / 名字没落盘。现在先写回再返回 duplicate。
+- 修 #3：转正顺序改成「先写长期，成功后再从原料池移除」；此前先删原料再写长期，写失败就两头落空、观察静默消失。失败时保留原料并返回 error。
+- 修 #5：提示词旧层长期条数 `longPerMember || 8` 没有钳制，和档案层 5 条上限不一致；统一为 `min(5, …)`。
+- 修 #4 可观测性：`applyToMessages` 返回 false（核心【记忆】段签名对不上）时打一行日志，不再静默不注入。
+- 修 #6：`resolveMember` 不再把「玩家10086」这类带数字的昵称当成 QQ 号；只认整串以号为主（QQxxx / 12345678 / 12345678(昵称)）。
+- 文案 #1：`promote_impression` 不再承诺「满了把最弱一条落回短期」，改为「按 N 条注入，超出只在档案保留」——与 2.13.3 起的真实行为一致。
+- 文档：README 头部同步到 2.14.1/2.14.2 口径（60 天、按人一档、注入 5 条、回落 30 天）；CHANGELOG 补回 2.13.18 标题行。
 ## 2.14.1
 
 - 面板左栏重排：默认按 QQ 号列人（每人显示名字 / QQ / 来源会话数 / 长期 / 近期），点一个人右区直接铺开他的全套档案，不再先看群再点「档案总览」
@@ -124,6 +133,8 @@
 
 - **`sameImpression` 先剥公共前缀再比**（`lib/store.js`）：原来直接拿整句算 3-gram 重合度，句子开头是同一个人时长昵称本身就能凑够 4 个 3-gram——「北北川咩酱i是会计」和「北北川咩酱i下午没有课了」被判定同一件事，3 条并成 1 条（`hits=3`，差点直接晋升）。现在最长公共前缀 ≥ 3 字就先剥掉，只比谓词；剥完任一句不足 4 字直接判不同。影响所有写入路径（工具、自动提取、回填、深扫）。
 - **`addShort` 新增 `noteHit`（默认 true）**：批量扫描（`backfill` / `deepscan`）命中已有条目时只刷新 `lastHitAt/updatedAt`，不累加 `hits`、不追加 `hitDays`。否则一次重扫就把「只说过一次」刷成「说过三次」，直接越过 `promoteMinHits=3` 触发自动晋升——本次七濛、Heather 两条就是这么被错误晋升到长期的。
+## 2.13.18 · 2026-11-29
+
 - **`long-delete` 现在连档案层一起删**（`case 'long-delete'`）：此前只调 `ctx.memory.remove` 删核心侧，`记忆/profiles/<uid>.json` 的 `longTerm` 原封不动——七濛、Heather 两条删了又"复活"就是这个原因（返回 `removed:1` 是真的，只是删的是另一份）。现在删完再按 `text` 相同或 `sim ≥ 0.6` 从档案 `longTerm` 里剔除、回写并返回 `profileRemoved`。目录用 `profileDirResolved(cfg())`（显式 → storeDir/profiles → 记忆根/profiles），**不能**用 `profile.js` 的 `DEFAULT_DIR`：那是模块加载时按进程 cwd 算的，跟真实档案不在一个地方，第一次改完 `profileRemoved` 恒为 0 就是这么踩的。
 - **清理**：上一轮误合并/误晋升留的脏数据全清（旧 29 条 `source=deepscan` 逐条 `short-delete`；七濛、Heather 两条 `long-delete` 连档案层一并删；咕咕重复的两次 UID 约定删掉较早那条）。长期层 9 → 6 条，`diag.long` 复核一致。
 - **重跑实测**（5 个会话、31881 条、一页 400 条逐页）：

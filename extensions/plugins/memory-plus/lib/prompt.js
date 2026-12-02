@@ -128,7 +128,8 @@ export function buildMemoryBlock({
   const looksLikeAppointment = typeof helpers.looksLikeAppointment === 'function' ? helpers.looksLikeAppointment : NOOP_APPT;
   const getLongMeta = typeof helpers.getLongMeta === 'function' ? helpers.getLongMeta : NOOP_META;
   const ttlDays = Math.max(1, Number(cfg.shortTtlDays) || 14);
-  const maxLong = Math.max(1, Number(cfg.longPerMember) || 8);
+  // 与档案层 longCapOf 同口径：不管设置填多大，喂给模型的长期最多 5 条（多出来的留在档案里）
+  const maxLong = Math.min(5, Math.max(1, Number(cfg.longPerMember) || 5));
   const maxShort = Math.max(1, Number(cfg.shortPerMember) || 4);
   const maxLabels = Math.max(1, Number(cfg.labelsPerMember) || 6);
   const forceFullAppointment = cfg.appointmentAlwaysFull !== false;

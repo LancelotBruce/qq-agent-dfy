@@ -95,7 +95,7 @@ function pseudoChain(chatKey, label, entry, msgs, seq) {
   };
 }
 
-export async function runBackfill(api, { from, to, maxCalls = 180, cutoff = '02:00', writeMem = true, only = '', memOnly = false } = {}) {
+export async function runBackfill(api, { from, to, maxCalls = 180, cutoff = '02:00', writeMem = true, only = '', memOnly = false, memCap = 8 } = {}) {
   if (job.running) return { ok: false, error: '已有补录任务在跑' };
   const days = dayList(from, to);
   if (!days.length) return { ok: false, error: '日期范围不合法' };
@@ -161,7 +161,9 @@ export async function runBackfill(api, { from, to, maxCalls = 180, cutoff = '02:
         } catch { /* ignore */ }
 
         if (writeMem) {
-          const cap = 8;
+          // 跟设置里的「每天写进长期记忆的条数上限」走，不再写死 8：
+          // 用户把上限调到 30，补历史还按 8 条走，两边口径不一致。
+          const cap = Math.max(1, Math.min(30, Number(memCap) || 8));
           const cands = allChains
             .filter((c) => c.facts.length || c.decided.length || c.pending.length || c.promises.length)
             .sort((a, b) => infoScore(b) - infoScore(a))

@@ -761,7 +761,8 @@ function buildCaption(post, sum, comments) {
     lines.push('');
     lines.push(sum.summary);
   }
-  if (sum.mode === 'summary') {
+  // 只有真压缩过才标注；原文本来就短、只是照常总结的不加这句，免得文案说谎
+  if (sum.mode === 'summary' && sum.compressed) {
     lines.push(`（原文 ${post.textLen} 字，已压缩）`);
   }
   if (sum.mode === 'vision') {
@@ -875,8 +876,10 @@ async function handlePost({ chatKey, id, url, signal }) {
   const caption = buildCaption(post, sum, comments);
 
   // 默认不发图：图片靠文字描述代替，群里只出一条文案
-  if (s.sendImages && send) {
-    if (!body && imgs.length) {
+  if (s.sendImages) {
+    if (!send) {
+      warn('sendImages 已打开，但没拿到 api.send 发送通道，这条只发文字');
+    } else if (!body && imgs.length) {
       for (let i = 0; i < Math.min(imgs.length, Math.max(1, s.maxImages || 3)); i++) {
         try {
           const file = await downloadCover(imgs[i], id, { signal, tag: `p${i + 1}` });

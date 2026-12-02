@@ -121,6 +121,7 @@ function mirrorPersonShort(chatKey, userId, item, opts = {}) {
 
 /** 数一下档案里被降回短期的条目（面板/诊断用，只读）。 */
 function profileDemotedCount(pdir) {
+  let n = 0;
   try {
     for (const p of listProfiles(pdir)) {
       const d = readProfile(pdir, p.userId);
@@ -424,7 +425,7 @@ function registerTools(api) {
     id: 'promote_impression',
     name: '把短期记忆晋升为长期记忆',
     description: '把反复出现、你判断足够稳定的**短期记忆**晋升为**长期记忆**（写进群友档案，不再自动过期）。'
-      + `先看跨天命中的天数：同一件事至少在 ${Math.max(2, Number(cfg().promoteMinHits) || 2)} 个不同天出现，或被记满同样次数且至少跨 2 天，才可信；只是同一天刷屏、或只出现过一次，一律别晋升（只有人工标注红线 redline 例外）。必须写理由。长期每人最多 ${Math.max(1, Number(cfg().longPerMember) || 5)} 条，满了会把最弱的一条落回短期。`,
+      + `先看跨天命中的天数：同一件事至少在 ${Math.max(2, Number(cfg().promoteMinHits) || 2)} 个不同天出现，或被记满同样次数且至少跨 2 天，才可信；只是同一天刷屏、或只出现过一次，一律别晋升（只有人工标注红线 redline 例外）。必须写理由。每人按 ${Math.max(1, Number(cfg().longPerMember) || 5)} 条注入（超出只在档案里保留，不挤掉旧条目）。`,
     category: 'memory',
     icon: '⬆️',
     parameters: {
@@ -2766,7 +2767,10 @@ export const hooks = {
       if (on('enableMemory')) {
         const cached = sessionId ? blockCache.get(String(sessionId)) : null;
         if (cached?.text) {
-          applyToMessages(messages, cached.text);
+          // touched=false 说明核心提示词里没找到【记忆】+【对群友的印象】那段签名：
+          // 本轮不会注入，而且不报错会看起来"记忆没生效"。留一行日志方便排查格式漂移。
+          const touched = applyToMessages(messages, cached.text);
+          if (!touched) verbose('记忆段未替换：核心提示词里没找到【记忆】段签名（格式可能变了）');
           blockCache.delete(String(sessionId));
           stats.memory = {
             members: Number(cached.members) || 0,
