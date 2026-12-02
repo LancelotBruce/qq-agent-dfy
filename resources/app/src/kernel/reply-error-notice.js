@@ -4,11 +4,14 @@ const QUOTA_MARKS = ['insufficient', 'quota', 'rate limit', 'rate_limit', '余�
 const RATE_MARKS = ['too many requests', 'rate limit', 'rate_limit'];
 const AUTH_MARKS = ['401', '403', 'unauthorized', 'forbidden', 'invalid api key', 'invalid_api_key', 'authentication'];
 const NETWORK_MARKS = ['econnrefused', 'etimedout', 'enotfound', 'eai_again', 'socket hang up', 'network', 'fetch failed'];
+// 上游内容审核：服务商在输出侧拦下整条生成（常见 HTTP 500 + code 20002「返回内容包含非法信息」）。
+const MODERATION_MARKS = ['非法信息', '20002', 'content_filter', 'content filter', 'content policy', 'moderation', '违规内容', 'sensitive content', 'inappropriate'];
 
 const TEXTS = {
   quota: '我这边模型额度用完了，先回不了话。充值或换个模型之后我就正常了。',
   auth: '我这边模型接口鉴权没过（不是余额问题，是配置或密钥有问题），得去检查一下设置。',
   network: '我这边连不上模型服务，网络不太稳定，等下再试一次。',
+  moderation: '这条没发出去：模型服务的内容审核把它拦了，这段内容按规则算违规、不能生成回复。这次会话里这类内容我就不聊了，换个话题或者换个说法吧。',
   generic: '我这边出了点问题，这条没回成。先记在日志里了，稍后重试一下。',
 };
 
@@ -23,6 +26,7 @@ export function classifyModelError(error) {
   if (status === 402) return 'quota';
   if (status === 401 || status === 403) return 'auth';
   if (status === 429) return 'quota';
+  if (MODERATION_MARKS.some((mark) => msg.includes(mark))) return 'moderation';
   if (QUOTA_MARKS.some((mark) => msg.includes(mark))) return 'quota';
   if (RATE_MARKS.some((mark) => msg.includes(mark))) return 'quota';
   if (AUTH_MARKS.some((mark) => msg.includes(mark))) return 'auth';

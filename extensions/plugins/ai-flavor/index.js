@@ -13,7 +13,7 @@ import { CORPUS, TAG_HINT } from './corpus.js';
 const PLUGIN_ID = 'ai-flavor';
 
 let ctxRef = null;
-const stats = { injected: 0, rewrites: 0, lastAt: 0, lastChanges: [], samplesUsed: 0 };
+const stats = { injected: 0, rewrites: 0, bannedHits: 0, lastAt: 0, lastChanges: [], samplesUsed: 0 };
 
 function settings() {
   try { return ctxRef?.config?.all?.() ?? {}; } catch { return {}; }
@@ -59,7 +59,7 @@ function buildCorpus(cfg) {
     const says = splitList(sayRaw);
     if (!tag || !says.length) continue;
     let row = rows.find((item) => item.tag === tag);
-    if (!row) { row = { tag, pairs: [], banned: [], say: [] }; rows.push(row); }
+    if (!row) { row = { tag, pairs: [], banned: [], say: [], custom: true }; rows.push(row); }
     for (const say of says) if (!row.say.includes(say)) row.say.push(say);
   }
   return { rows, bannedOnly };
@@ -80,10 +80,21 @@ function pickFew(list, count, used) {
   return out;
 }
 
+/**
+ * 每轮默认只注入这几类。依据是真实聊天记录（data-v05/messages 34899 条、
+ * bot 自己 15283 条）的实际命中：表态承诺 39 次、算账腔 8 次、称重腔 4 次、
+ * 客服腔 1 次，其余 9 类一次都没出现过。
+ * 改写仍然用全库（rewriteText 不看这个），这里只决定提示词里展示哪些类。
+ * 设 "injectTags": "*" 可恢复全类展示。
+ */
+const DEFAULT_INJECT_TAGS = ['表态承诺', '算账腔', '称重腔', '客服腔'];
+
 function buildDirective(cfg, rows, bannedOnly) {
   const perTag = Math.max(1, Math.min(4, Number(cfg?.samplePerTag) || 2));
+  const onlyTags = splitList(cfg?.injectTags);
+  const tags = onlyTags.includes('*') ? null : (onlyTags.length ? onlyTags : DEFAULT_INJECT_TAGS);
   const used = new Set();
-  const lines = ['【说人话·参考】字数照角色卡：闲聊一行一两句、1-15 字，讨论不受限；不写括号注释。下面是同类意思的现成说法，照着挑，别复述原句。'];
+  const lines = ['【说人话·参考】字数照角色卡：闲聊一行一两句、1-15 字，讨论不受限；不写括号注释。少用直白的肯定否定，也别拿「这话 / 这事 / 我……」起头，给对方的发言称重、记账。下面是同类意思的现成说法，照着挑，别复述原句。'];
   const banned = [];
   const sampleLines = [];
 
@@ -92,7 +103,10 @@ function buildDirective(cfg, rows, bannedOnly) {
   for (const phrase of bannedOnly) banned.push(phrase);
 
   for (const row of rows) {
-    if (row.banned.length) banned.push(row.banned.slice(0, 5).join(' / '));
+    // 不在展示名单、也不是用户自己新建的类，就跳过：禁用句和语料都不写进提示词。
+    // 库本身还在，改写照常能命中——只是不再每轮花 token 提醒它。
+    if (tags && !tags.includes(row.tag) && !row.custom) continue;
+    if (row.banned.length) banned.push(row.banned.slice(0, 3).join(' / '));
     if (row.say.length) {
       const picked = pickFew(row.say, perTag, used);
       if (picked.length) {
@@ -143,22 +157,55 @@ function rewriteText(raw, rows, bannedOnly) {
   }
   pairs.sort((a, b) => b.phrase.length - a.phrase.length);
 
+  // 只换「独立成句」的短语：前后必须是标点、空白或消息边界。
+  // 句中夹在别的词里的（「这视频」+「我记下了」、「记下了」+「没用」）硬换会吐病句，
+  // 实测「这事我记下了 → 这事这话我服」「记下了没用 → 嗯，有道理没用」。
+  // 这类宁可留着八股并告警，也不产出残句——所以句中命中只记录，不动正文。
+  const BLOCK_CHAR = /[^\s，。！？、；：,.!?;:）】"'’”…—-]/;
+  const blocked = [];
   for (const { phrase, say } of pairs) {
-    while (text.includes(phrase)) {
+    let from = 0;
+    let guard = 0;
+    while (guard < 8) {
+      const at = text.indexOf(phrase, from);
+      if (at < 0) break;
+      const before = at > 0 ? text[at - 1] : '';
+      const after = text[at + phrase.length] ?? '';
+      if ((before && BLOCK_CHAR.test(before)) || (after && BLOCK_CHAR.test(after))) {
+        blocked.push(phrase); // 句中夹带：跳过这一处，继续往后找独立出现的
+        from = at + 1;
+        continue;
+      }
       const pool = say.filter((item) => !used.has(item));
-      const candidate = (pool.length ? pool : say)[Math.floor(Math.random() * (pool.length ? pool.length : say.length))];
+      let options = pool.length ? pool : say;
+      // 别和紧邻的前一个分句撞成「行，行」：先看一眼前一句，能换就换个不一样的说法
+      const prevSeg = text.slice(0, at).split(/[，。！？、；：,.!?;:\s]/).filter(Boolean).pop() ?? '';
+      if (options.length > 1 && prevSeg) {
+        const alt = options.filter((item) => item !== prevSeg);
+        if (alt.length) options = alt;
+      }
+      const candidate = options[Math.floor(Math.random() * options.length)];
       if (!candidate) break;
-      // 全句替换，且避免同一句语料在一条消息里出现两次
-      text = text.replace(phrase, candidate);
+      // 按位置切片替换：不再用 text.replace(phrase, …)，那会替换第一个出现处，
+      // 和这里扫描到的位置可能不是同一个。
+      text = text.slice(0, at) + candidate + text.slice(at + phrase.length);
       used.add(candidate);
       changes.push(`${phrase} → ${candidate}`);
+      from = at + candidate.length;
+      guard += 1;
     }
   }
-  for (const phrase of bannedOnly) {
-    // 没有替换语的只做标记，不硬删（删正文比留八股更糟）
-    if (phrase && text.includes(phrase)) changes.push(`${phrase}（无替换语，仅记录）`);
+  const bannedHits = [];
+  for (const phrase of new Set(blocked)) {
+    // 句中夹带、没能整句换掉的，也算命中：进告警，不进 changes（正文没动）
+    bannedHits.push(phrase);
   }
-  return { text, changes };
+  for (const phrase of bannedOnly) {
+    // 没有替换语的（账本这类名词）只计命中，不硬删也不改 changes：
+    // changes 现在只装「真换掉了的」，调用方据此判断正文有没有变。
+    if (phrase && text.includes(phrase)) bannedHits.push(phrase);
+  }
+  return { text, changes, bannedHits };
 }
 
 /**
@@ -178,23 +225,44 @@ function injectStyle(payload = {}) {
   const directive = buildDirective(cfg, rows, bannedOnly);
   if (!directive) return;
   try {
+    const MARK = '【说人话·参考】';
     let userIndex = -1;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       if (messages[i] && messages[i].role === 'user') { userIndex = i; break; }
     }
+    let done = false;
     if (userIndex >= 0) {
       const target = messages[userIndex];
-      if (target.content && typeof target.content !== 'string') return; // 多模态内容，不动
-      const content = typeof target.content === 'string' ? target.content : '';
-      if (content.includes('【说人话·参考】')) return; // 已经注过了，别叠加
-      messages[userIndex] = { ...target, content: `${content.trimEnd()}\n\n${directive}` };
-    } else {
-      // 没有 user 消息（极少数路径）：退回 system 兜底，保证指令一定进得去
+      const parts = Array.isArray(target.content) ? target.content : null;
+      if (parts && parts.length) {
+        // 多模态（图片/文件）轮：这里以前是直接 return，整轮连禁写清单都不挂，
+        // 群里一有图就是漏拦窗口（「账本」那类词就是在这段时间没人管的）。
+        // 改成在这条消息的 content 数组末尾补一个 text 块：语义仍是「挂在当前 user 消息尾部」，
+        // 不动历史消息、不额外破前缀缓存。
+        const marked = parts.some((part) => part && part.type === 'text' && typeof part.text === 'string' && part.text.includes(MARK));
+        if (marked) return; // 已经注过了，别叠加
+        const tail = parts[parts.length - 1];
+        if (tail && tail.type === 'text' && typeof tail.text === 'string') {
+          messages[userIndex] = { ...target, content: [...parts.slice(0, -1), { ...tail, text: `${tail.text.trimEnd()}\n\n${directive}` }] };
+        } else {
+          messages[userIndex] = { ...target, content: [...parts, { type: 'text', text: directive }] };
+        }
+        done = true;
+      } else if (!target.content || typeof target.content === 'string') {
+        const content = typeof target.content === 'string' ? target.content : '';
+        if (content.includes(MARK)) return; // 已经注过了，别叠加
+        messages[userIndex] = { ...target, content: `${content.trimEnd()}\n\n${directive}` };
+        done = true;
+      }
+      // 其余富内容形态（对象而非数组）不硬插，落到下面的 system 兜底
+    }
+    if (!done) {
+      // 没有可挂的 user 文本（极少数路径）：退回 system 兜底，保证指令一定进得去
       const sysIndex = messages.findIndex((message) => message && message.role === 'system');
       if (sysIndex >= 0) {
         const target = messages[sysIndex];
         const content = typeof target.content === 'string' ? target.content : '';
-        if (content.includes('【说人话·参考】')) return;
+        if (content.includes(MARK)) return;
         messages[sysIndex] = { ...target, content: `${content}\n\n${directive}` };
       } else {
         messages.unshift({ role: 'system', content: directive });
@@ -218,13 +286,21 @@ function rewriteDraft(payload = {}) {
   if (Array.isArray(message.tool_calls) && message.tool_calls.length) return;
   try {
     const { rows, bannedOnly } = buildCorpus(cfg);
-    const { text, changes } = rewriteText(message.content, rows, bannedOnly);
-    if (!changes.length) return;
-    message.content = text;
-    stats.rewrites += changes.length;
-    stats.lastChanges = changes.slice(-8);
+    const { text, changes, bannedHits } = rewriteText(message.content, rows, bannedOnly);
+    if (!changes.length && !bannedHits.length) return;
+    if (changes.length) {
+      message.content = text;
+      stats.rewrites += changes.length;
+      stats.lastChanges = changes.slice(-8);
+    }
     stats.lastAt = Date.now();
-    ctxRef?.log?.info?.(`[ai-flavor] 改写 ${changes.length} 处：${changes.slice(0, 4).join('；')}`);
+    if (bannedHits.length) {
+      stats.bannedHits += bannedHits.length;
+      // 命中但没换：要么没有替身（账本/台账这类名词），要么是句中夹带、硬换会吐残句。
+      // 打 warn 是为了下次看到「又在说八股」时，能分清是注入没进去，还是上下文示范太强。
+      ctxRef?.log?.warn?.(`[ai-flavor] 禁写词仍在草稿：${bannedHits.slice(0, 6).join('、')}（未替换）`);
+    }
+    if (changes.length) ctxRef?.log?.info?.(`[ai-flavor] 改写 ${changes.length} 处：${changes.slice(0, 4).join('；')}`);
   } catch (error) {
     ctxRef?.log?.warn?.(`[ai-flavor] 改写失败：${error?.message ?? error}`);
   }
@@ -243,7 +319,7 @@ export function setup(ctx) {
 }
 
 /** 自测/排查用：不启插件也能单独跑一遍改写。 */
-export const internals = { buildCorpus, buildDirective, rewriteText, stats };
+export const internals = { buildCorpus, buildDirective, rewriteText, injectStyle, stats };
 
 /**
  * 供 core-tools 的发送入口调用（flavor-bridge）。
@@ -258,8 +334,12 @@ export function rewriteOutgoingTexts(texts, settingsOverride) {
   let total = 0;
   for (const text of Array.isArray(texts) ? texts : []) {
     if (typeof text !== 'string' || !text.trim()) { out.push(text); continue; }
-    const { text: rewritten, changes } = rewriteText(text, rows, bannedOnly);
+    const { text: rewritten, changes, bannedHits } = rewriteText(text, rows, bannedOnly);
     out.push(rewritten);
+    if (bannedHits.length) {
+      stats.bannedHits += bannedHits.length;
+      ctxRef?.log?.warn?.(`[ai-flavor] 发送前禁写词仍在：${bannedHits.slice(0, 6).join('、')}（未替换，已放行）`);
+    }
     if (changes.length) {
       total += changes.length;
       if (ctxRef) ctxRef?.log?.info?.(`[ai-flavor] 发送前改写 ${changes.length} 处：${changes.slice(0, 4).join('；')}`);

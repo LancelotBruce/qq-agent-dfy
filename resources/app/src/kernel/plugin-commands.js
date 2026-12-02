@@ -6,12 +6,17 @@ export const commandReplyToEntry = Symbol('commandReplyToEntry');
 // A command occupies the entire message. Mentions and reply metadata may
 // address it, but a caption, attachment or quotation cannot execute it.
 export function readSlashCommand(event, selfId) {
-  let text = '', addressed = false;
+  let text = '', addressed = false, atOther = false;
   if (Array.isArray(event?.message)) {
     for (const segment of event.message) {
       const data = segment?.data ?? segment;
       if (segment?.type === 'text') text += String(data.text ?? '');
-      else if (segment?.type === 'at' && selfId && String(data.qq ?? data.id) === String(selfId)) { addressed = true; text += ' '; }
+      else if (segment?.type === 'at') {
+        // 一条消息可以同时 @ 多个机器人：@ 到本机就算点名，@ 别人不会让整条指令失效。
+        if (selfId && String(data.qq ?? data.id) === String(selfId)) addressed = true;
+        else atOther = true;
+        text += ' ';
+      }
       else if (segment?.type === 'reply') text += ' ';
       else return null;
     }
@@ -20,13 +25,16 @@ export function readSlashCommand(event, selfId) {
     if (text.includes('[CQ:')) {
       let foreign = false;
       text = text.replace(/\[CQ:([^,\]]+)([^\]]*)\]/g, (_, type, attrs) => {
-        if (type === 'at' && selfId && /(?:^|,)qq=([^,]+)/.exec(attrs)?.[1] === String(selfId)) addressed = true;
-        else if (type !== 'reply') foreign = true;
+        if (type === 'at') {
+          if (selfId && /(?:^|,)qq=([^,]+)/.exec(attrs)?.[1] === String(selfId)) addressed = true;
+          else atOther = true;
+        } else if (type !== 'reply') foreign = true;
         return ' ';
       });
       if (foreign) return null;
     }
   }
+  if (atOther && !addressed) return null; // 只 @ 别人的指令不归本机执行
   text = text.trim();
   if (!text.startsWith('/')) return null;
   const match = /^(\/[\p{L}\p{N}_-]{1,48})(?:\s+([\s\S]*))?$/u.exec(text);
@@ -40,7 +48,7 @@ export function matchPluginCommand(message, { loader, selfId, config }) {
   const run = loader.commandOf?.(parsed.name);
   if (!run) return null;
   const mute = config().commandMute;
-  if (mute?.enabled !== false && [mute?.command ?? '/安静', mute?.resumeCommand ?? '/活跃'].some(value => String(value).trim() === parsed.text)) return null;
+  if (mute?.enabled !== false && [mute?.command ?? '/休息', mute?.resumeCommand ?? '/活跃'].some(value => String(value).trim() === parsed.text)) return null;
   return { ...parsed, run };
 }
 

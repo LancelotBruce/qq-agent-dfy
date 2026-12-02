@@ -49,13 +49,17 @@ const {
   trimHistorySection, trimSystemSections, measurePrompt
 } = promptMod;
 const { askModel, extractJson, cleanTags, pickTags } = llmMod;
+
+// 喂给模型的聊天行：时间只到「月日 时:分」，模型就不会把年份和秒照抄进记忆。
+const stampHM = (ts) => String(stampOf(ts)).replace(/^\d{4}-/, '');
 const { installHost, removeHost, hostStatus, writeSnapshot, reloadConsole } = hostMod;
 const { resolveMember, applyRename, applyFact } = await import(`./lib/member-edit.js${BUST}`);
 const {
   buildProfileBlock, ingestObservation, addLongTerm, setTags: setProfileTags, addTrait,
   promoteLongToTrait, updateTrait, removeTrait, demoteTraitToLong, demoteLongToCandidate, demoteStale,
   expireProfileShort,
-  profileDir: profileDirOf, readProfile, writeProfile, listProfiles, profileSummary, sim: profileSim
+  profileDir: profileDirOf, readProfile, writeProfile, listProfiles, profileSummary, sim: profileSim,
+  promotionReady
 } = profileMod;
 
 // ── 模块级状态 ──────────────────────────────────────────────────────────
@@ -194,9 +198,9 @@ function autoPromoteIfReady(ctx, userId, item) {
     const c = cfg();
     const minHits = Math.max(1, Number(c.promoteMinHits) || 2);
     const hits = Math.max(0, Number(item.hits) || 0);
-    // 光次数够不算稳：必须跨天（同一天一批消息重复刷出来的次数不算"复现"）
     const days = distinctHitDays(item);
-    if (hits < minHits || days < Math.min(2, minHits)) return null;
+    // 和整理/候选层共用同一套判定：跨天够、次数够、模型把握高，任一即可
+    if (!promotionReady({ days, hits, kind: item.kind, minHits, confidence: 0 })) return null;
     const kind = String(item.kind || 'general');
     if (!AUTO_PROMOTE_KINDS.has(kind)) return null;
     const body = String(item.content || '').trim().slice(0, 300);
@@ -209,7 +213,8 @@ function autoPromoteIfReady(ctx, userId, item) {
       const prof = readProfile(pdir, userId);
       const longs = prof?.longTerm || [];
       dup = longs.some((x) => x.text === body || profileSim(x.text, body) >= 0.78);
-      if (!dup && longs.length >= cap) return null;
+      // 5 条上限只管「喂给模型几条」，不该拦晋升：拦下来等于把已经稳定的事实憋死在短期里
+      if (dup) return null;
     } catch { return null; }
     addLongTerm(pdir, userId, ctx.chatKey, {
       content: body,
@@ -1024,7 +1029,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
         try {
           ingestObservation(pdir, it.userId, chatKey, {
             content: it.content, kind, confidence: Number(it.confidence) || (kind === 'appointment' ? 85 : 65),
-            name: it.name || '', minHits: Number(c.promoteMinHits) || 2, evidence: it.evidence || '',
+            name: it.name || '', trusted: it.nameTrusted === true, minHits: Number(c.promoteMinHits) || 2, evidence: it.evidence || '',
             longCap: longCapOf(c), shortTtlDays: Number(c.shortTtlDays) || 60
           });
         } catch (error2) { verbose(`档案候选写入失败：${error2?.message ?? error2}`); }
@@ -1125,7 +1130,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
         const minHits = Math.max(1, Number(c.promoteMinHits) || 2);
         const manual = s.source === 'manual';
         // 手工记的（人工确认过）可以直接晋升；模型记的看命中次数或不同天数，或模型自己的把握
-        if (!manual && days < minHits && hits < minHits && Number(p.confidence) < 75) continue;
+        if (!promotionReady({ days, hits, confidence: p.confidence, kind: s.kind, manual, minHits })) continue;
         const body = trimText(s.content, 300);
         // 档案层先记：面板任务没有 ctx（也拿不到 memory.append），但档案层不依赖宿主
         if (apply) {
@@ -1498,7 +1503,7 @@ function knownProfileLines(chatKey, budget = 2000) {
 function keyPointMessages(points, known, focus = [], label = '') {
   const list = points.map((p, i) => {
     const ctx = `${p.prev ? `\n     ↑前：${p.prev}` : ''}${p.next ? `\n     ↓后：${p.next}` : ''}`;
-    return `${i + 1}. ${stampOf(p.at)} ${p.name || ''}(${p.uid})【${p.aspect}】${p.text}${ctx}`;
+    return `${i + 1}. ${stampHM(p.at)} ${p.name || ''}(${p.uid})【${p.aspect}】${p.text}${ctx}`;
   }).join('\n');
   const system = '你是聊天机器人的记忆整理模块。下面是从聊天记录里先用规则筛出来的"可能有信息量"的句子（每句带前后各一条上下文）。'
     + '群里绝大多数是玩梗、复读、互相起哄，这些句子是被挑出来的候选。任务：判断哪几条是真的关键事实，绝不联想补全。\n'
@@ -1575,7 +1580,19 @@ function ensureSubject(content, who) {
   if (c.startsWith(who) || c.startsWith('我')) return c;
   const m = c.match(/^(他|她|对方|该用户|这个人|此人|其)(?=[\u4e00-\u9fa5])/);
   if (m) return who + c.slice(m[0].length);
+  // 句首是副词/情态词（"不喜欢热闹""每天晚上九点睡"）：句子确实缺主语，补上
+  if (/^(不|没|别|也|还|都|就|很|挺|太|更|最|常|总|刚|才|已|曾|每|又|再|只|光|真|想|要|会|能|可以|应该|必须)/.test(c)) return who + c;
+  // 句首本来就有主语时不能再拼昵称，否则会叠成"无心野蔷薇蔡哥（无心野蔷薇）""无￥主人（无￥）"
+  if (hasSubject(c)) return c;
   return who + c;
+}
+
+/** 判断句子开头是否已经有主语：名片/别名+括号说明、称谓词、名字+谓语。 */
+function hasSubject(c) {
+  const NAME = '[\\u4e00-\\u9fa5A-Za-z0-9_.·\\-]';
+  return new RegExp(`^${NAME}{1,8}（[^）]{1,24}）`).test(c)
+    || /^(主人|妈妈|爸爸|父皇|母后|父上|母上|姐姐|哥哥|弟弟|妹妹|老师|老板|群主|管理员|群友|大家|有人|某人)/.test(c)
+    || new RegExp(`^${NAME}{1,6}(是|的|在|让|说|叫|也|又|把|被|给|要|会|还|都|就|曾|已经|每|喜欢|爱|常|总|刚|才|陪|帮|跟|和|对|向|不|没)`).test(c);
 }
 
 /** 约定类必须能从话里读出具体时刻，"说好了"这种没时间的事记下来也没法用。 */
@@ -1639,6 +1656,16 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
       return { items: [], note: `聊天记录太少（${rangeText ? rangeText + '只有 ' : '只有 '}${list?.length || 0} 条），这次不提取` };
     }
 
+    // 名字一律以原文为准（模型经常把「无￥」写成「某用户￥」）：按 uid 回查这段时间里真实出现过的 senderName。
+    // 查不到就退回模型给的名字，但它既不进正文主语判断之外的地方、也不进别名。
+    const nameMap = new Map();
+    for (const m of list) {
+      if (!m || m.self) continue;
+      const u = String(m.senderId || '').replace(/\D/g, '');
+      const nm = String(m.senderName || '').trim();
+      if (u && nm) nameMap.set(u, nm.slice(0, 20));
+    }
+
     // 从最新往回装填：字符预算满了就停，保证被丢掉的是最旧的、而不是最新的
     const lines = [];
     let chars = 0;
@@ -1648,7 +1675,7 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
       const who = m.self ? '我' : `${String(m.senderName || '')}(${m.senderId})`;
       const text = trimText(m.text, 160);
       if (!text) continue;
-      const line = `${stampOf(m.ts)} ${who}：${text}`;
+      const line = `${stampHM(m.ts)} ${who}：${text}`;
       if (chars + line.length > 6000) break;
       chars += line.length;
       lines.unshift(line);
@@ -1745,7 +1772,8 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
     const raw = Array.isArray(parsed.items) ? parsed.items : (Array.isArray(parsed) ? parsed : []);
     const items = pickByQuota(raw, focus.length ? 5 : 10).map((it) => ({
       userId: String(it?.userId || '').replace(/\D/g, ''),
-      name: trimText(it?.name, 60),
+      name: nameMap.get(String(it?.userId || '').replace(/\D/g, '')) || trimText(it?.name, 60),
+      nameTrusted: nameMap.has(String(it?.userId || '').replace(/\D/g, '')),
       content: trimText(it?.content, 300),
       kind: String(it?.kind || 'general'),
       aspect: trimText(it?.aspect, 20),
@@ -1962,9 +1990,9 @@ async function deepScanChat(chatKey, { chunk = 500, maxChunks = 4, maxItems = 6,
     const lines = slice.map((m) => {
       const uid = String(m.senderId || '').replace(/\D/g, '');
       const body = trimText(String(m.text || '').replace(/\s+/g, ' '), 220);
-      return `[${stampOf(m.ts)}] ${m.self ? '某机器人(1000000001)' : `${String(m.senderName || '').slice(0, 16)}(${uid})`}：${body}`;
+      return `[${stampHM(m.ts)}] ${m.self ? '某机器人(1000000001)' : `${String(m.senderName || '').slice(0, 16)}(${uid})`}：${body}`;
     });
-    const messages = deepScanMessages(lines, stampOf(slice[0].ts), stampOf(slice[slice.length - 1].ts), cap);
+    const messages = deepScanMessages(lines, stampHM(slice[0].ts), stampHM(slice[slice.length - 1].ts), cap);
     const r = await askModel({ messages, temperature: 0.1, maxTokens: 1400, chatKey, settings: c });
     calls += 1;
     if (!r.ok) {

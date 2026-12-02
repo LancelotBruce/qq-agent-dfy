@@ -61,11 +61,18 @@
         reject(new Error('宿主代理请求超时'));
       }, 20000);
       waiters.set(id, { resolve: resolve, reject: reject, timer: timer });
+      // GET/HEAD 绝不能带 body：宿主 ApiClient 把非 undefined 的 body 一律
+      // JSON.stringify 后塞进 init.body，null 会变成字符串 "null"，
+      // 浏览器直接抛 "Request with GET/HEAD method cannot have body"。
+      var verb = String(method || 'GET').toUpperCase();
+      var payload = (verb === 'GET' || verb === 'HEAD') ? undefined : (body === undefined ? null : body);
+      var params = { method: method, path: path, query: query || {} };
+      if (payload !== undefined) params.body = payload;
       send({
         jsonrpc: '2.0',
         id: id,
         method: 'api.request',
-        params: { method: method, path: path, body: body === undefined ? null : body, query: query || {} },
+        params: params,
         meta: { nonce: state.nonce, panel: state.panel },
       });
     });

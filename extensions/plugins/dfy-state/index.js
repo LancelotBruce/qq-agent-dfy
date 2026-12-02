@@ -5,9 +5,21 @@
  * 不影响判断、权限、拒绝、安全与工具选择；不做医学模拟。
  */
 
-import { apply, sanitize, tick, values, sentence, promptLine, isDefaultish, cloneDefaults } from './lib/state.js';
+import fs from 'node:fs';
+import path from 'node:path';
+// 数据根必须走宿主垫片：0.4 兼容模式会把插件解包到 data-v05/extension-cache 再加载，
+// 用 import.meta.url 往上数目录会落进缓存目录，写出来的文件面板根本读不到。
+import { DATA_DIR } from '../../src/config.js';
+import { apply, sanitize, tick, values, labels, sentence, promptLine, isDefaultish, cloneDefaults } from './lib/state.js';
 
 const BUILD_TAG = 'v0.1.0';
+// 跨插件进度约定：每个插件写 data-v05/plugin-progress/<插件id>.json，「插件工作进度」面板扫这个目录聚合。
+// 这个插件原本刻意不碰外部文件（状态走 api.storage），这里只为让面板看得见，写失败不影响主体。
+const PROGRESS_DIR = path.join(DATA_DIR, 'plugin-progress');
+const PROGRESS_FILE = path.join(PROGRESS_DIR, 'dfy-state.json');
+const PROGRESS_NAME = '某机器人状态灯';
+const PROGRESS_GAP_MS = 60 * 1000; // 一分钟最多刷一次，别把面板目录写成热点
+let progressAt = 0;
 let api = null;
 let state = cloneDefaults();
 const injectedMessages = new WeakSet();
@@ -24,6 +36,44 @@ const warn = (...args) => {
     else log(...args);
   } catch { /* ignore */ }
 };
+
+/**
+ * 把当前四项状态同步到「插件工作进度」面板的数据文件。
+ * 状态不是任务队列，所以 running / history 都留空，另给一块 state 快照，
+ * 面板按 id 特判渲染；写失败只影响面板显示，不影响状态灯本身。
+ */
+function writeProgress(force = false) {
+  const now = Date.now();
+  if (!force && now - progressAt < PROGRESS_GAP_MS) return;
+  try {
+    const s = settings();
+    if (!s.enabled) return;
+    const v = values(state, now, s);
+    const l = labels(v);
+    const stage = `${l.energy}·${l.mood}·${l.discomfort}·${l.sleepy}`;
+    fs.mkdirSync(PROGRESS_DIR, { recursive: true });
+    fs.writeFileSync(PROGRESS_FILE, JSON.stringify({
+      id: 'dfy-state',
+      name: PROGRESS_NAME,
+      updatedAt: now,
+      running: [],
+      history: [],
+      state: {
+        energy: v.energy,
+        mood: v.mood,
+        discomfort: v.discomfort,
+        sleepy: v.sleepy,
+        stage,
+        inject: s.inject === true,
+        at: now
+      }
+    }), 'utf8');
+    progressAt = now;
+  } catch (error) {
+    // 写失败只影响面板显示，但要留一行，否则「面板上没这行」无从排查
+    warn(`写进度失败：${error?.message ?? error}`);
+  }
+}
 
 function settings() {
   let raw = {};
@@ -87,6 +137,7 @@ function ensureTick() {
   const s = settings();
   if (!s.enabled) return state;
   try { tick(state, Date.now(), s); save(); } catch (error) { warn(`结算失败：${error?.message ?? error}`); }
+  writeProgress();
   return state;
 }
 
@@ -180,6 +231,7 @@ function registerTools(a) {
           note: args.note
         }, s);
         save();
+        writeProgress(true);
         return { content: textOf() };
       } catch (error) {
         return { content: `调状态失败：${error?.message ?? error}`, isError: true };
@@ -201,21 +253,25 @@ function registerCommand(a) {
       if (cmd === '累') {
         apply(state, Date.now(), { energyDelta: -Math.min(10, s.maxAdjust), note: '/状态 累' }, s);
         save();
+        writeProgress(true);
         return textOf();
       }
       if (cmd === '困') {
         apply(state, Date.now(), { sleepyBoostDelta: 20, note: '/状态 困' }, s);
         save();
+        writeProgress(true);
         return textOf();
       }
       if (cmd === '难受') {
         apply(state, Date.now(), { discomfortDelta: 1, note: '/状态 难受' }, s);
         save();
+        writeProgress(true);
         return textOf();
       }
       if (cmd === '好了') {
         apply(state, Date.now(), { reset: true, note: '/状态 好了' }, s);
         save();
+        writeProgress(true);
         return textOf();
       }
       return '用法：/状态、/状态 累、/状态 困、/状态 难受、/状态 好了';
@@ -238,6 +294,8 @@ export const hooks = {
       const line = promptLine(v, s.injectMaxChars);
       if (!line) return;
       appendToLastUser(ctx.messages, line);
+      // 注入不落盘，只留一行日志，方便回头确认到底注没注、注了什么
+      log(`[注入] ${line}`);
     } catch (error) {
       warn(`注入状态失败（不影响本轮）：${error?.message ?? error}`);
     }
@@ -250,6 +308,8 @@ export function setup(a) {
   try { registerTools(a); } catch (error) { warn(`注册状态工具失败：${error?.message ?? error}`); throw error; }
   registerCommand(a);
   log(`已加载（${BUILD_TAG}）：${settings().inject ? '注入开' : '注入关'}，主人 ${owners().join(',') || '未设'}`);
+  // 一加载就把进度文件建出来，面板上「某机器人状态灯」这一行才不会显示未接入
+  writeProgress(true);
 }
 
 export function activate() {

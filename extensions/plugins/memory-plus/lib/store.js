@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR } from '../../../src/config.js';
+import { normStamp } from './stamp.js';
 
 // ── 存储布局（v2.6.0 起：按群分文件夹）─────────────────────────────────
 //   <storeDir>/_全局.json                      ← 归档清扫记录 + 累计计数
@@ -489,7 +490,11 @@ export function normalizeContent(raw) {
 // TRI_RATIO  ：3-gram 共享 ≥2 个，且重合占较短句的比例
 // JACCARD_MIN：2-gram Jaccard。0.72 → 0.6 → 0.30（2026-12-01 用本机 155 条真实短期印象
 //              两两比对定档：同一件事换措辞的 Jaccard 集中在 0.28~0.34，0.20 以下开始
-//              把「被称作母后，常发图互动」和「被称作母后，与鱼鱼是母子关系」这类不同事实并掉）
+//              把「被称作母后，常发图互动」和「被称作母后，与某群友是母子关系」这类不同事实并掉）
+// 同一条消息被反复扫（3 小时窗口重叠、连点两次整理、深扫/回填撞车）不算"复现"：
+// 6 小时内再次命中的只刷新确认时间，不累加次数、不记新的一天。
+const HIT_GAP_MS = 6 * 3600 * 1000;
+
 const TRI_RATIO = 0.4;
 const JACCARD_MIN = 0.30;
 
@@ -881,7 +886,7 @@ export function backfillDueAt({ now = Date.now() } = {}) {
  * @returns {{ item: object, merged: boolean }}
  */
 export function addShort(chatKey, userId, name, { content, kind = 'general', tags = [], source = 'tool', note = '', hits = null, noteHit = true } = {}) {
-  const text = String(content || '').trim();
+  const text = normStamp(String(content || '').trim());
   if (!text) throw new Error('记忆内容为空');
   const chat = chatState(chatKey);
   const member = memberOf(chat, userId, name);
@@ -908,8 +913,14 @@ export function addShort(chatKey, userId, name, { content, kind = 'general', tag
     // noteHit=false：批量扫描（回填/深扫）命中同一件事时只刷新时间，不累加 hits、不记新的一天。
     // 否则一次重扫就把"只说过一次"刷成"说过三次"，直接触发自动晋升。
     if (noteHit) {
-      hit.hits = (Number(hit.hits) || 0) + 1;
-      addHitDay(hit, now);
+      // 闸门看的是"上次算次数的时间"（lastCountAt），不是 lastHitAt —— 后者每次命中都会刷新，
+      // 拿它比就会变成"只要扫描间隔小于 6 小时，次数永远不涨"。
+      const gapOk = !(Number(hit.lastCountAt) || 0) || (now - Number(hit.lastCountAt)) >= HIT_GAP_MS;
+      if (gapOk) {
+        hit.hits = (Number(hit.hits) || 0) + 1;
+        hit.lastCountAt = now;
+        addHitDay(hit, now);
+      }
       // 只有"真又提了一次"才续命。批量重扫/回填扫到同一句老话时只刷新 updatedAt
       // （表示这条最近被确认过），不动 lastHitAt —— 否则一次 deepscan 就能让半年前
       // 的记忆再活 60 天，过期清理等于失效。
@@ -939,6 +950,7 @@ export function addShort(chatKey, userId, name, { content, kind = 'general', tag
     createdAt: now,
     updatedAt: now,
     hits: startHits,
+    lastCountAt: now,
     lastHitAt: now,
     hitDays: [dayKeyOf(now)],
     source: src,
@@ -951,10 +963,24 @@ export function addShort(chatKey, userId, name, { content, kind = 'general', tag
   // 被裁的恰好是 hits=1、正等着复现的那批。裁剪排序仍是 hits 优先，跨天命中过的先保。
   if (member.short.length > 120) {
     member.short.sort((a, b) => (b.hits - a.hits) || (b.lastHitAt - a.lastHitAt));
+    const spill = member.short.slice(120);
     member.short = member.short.slice(0, 120);
+    // 溢出的不删：整条写进 _溢出短期留存.jsonl 备查（面板不展示，但可回溯）
+    try { archiveSpill(chatKey, userId, spill); } catch (error) { /* 落盘失败不影响这条写入 */ }
   }
   save();
   return { item: { ...item }, merged: false };
+}
+
+/** 短期超过单人上限时，被挤出来的整条落盘（不删除，便于日后回溯/捞回）。 */
+function archiveSpill(chatKey, userId, records) {
+  if (!records || !records.length) return '';
+  const file = path.join(memRoot(), '_溢出短期留存.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const at = Date.now();
+  const rows = records.map((r) => ({ ...r, chatKey, userId: String(userId), layer: 'chat.short', spilledAt: at, spillReason: 'per-member-overflow' }));
+  fs.appendFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  return file;
 }
 
 export function removeShort(chatKey, userId, shortId) {

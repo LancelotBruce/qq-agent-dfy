@@ -9,6 +9,9 @@ const DIALECT_RULES = [
   { host: /(?:^|\.)googleapis\.com$/i, model: /gemini/i, dialect: 'gemini' },
   { host: /(?:^|\.)openrouter\.ai$/i, model: null, dialect: 'openrouter' },
   { host: /(?:^|\.)x\.ai$/i, model: /grok/i, dialect: 'xai' },
+  // 电信天翼 MaaS（api-maas.teleai.com.cn）：OpenAI 兼容 + 标准 enable_thinking 开关，
+  // 实测关闭后 reasoning_content 完全消失；若某版本不认该字段会被 looksLikeRejection 兜住重试。
+  { host: /(?:^|\.)teleai\.com\.cn$/i, model: null, dialect: 'enable-thinking' },
 ];
 
 export function detectDialect(baseUrl, model) {
@@ -35,7 +38,8 @@ export function buildThinkingParams({ mode, effort = '', on = false, budget = 0,
     case 'deepseek':
     case 'glm':
       return { params: { thinking: { type: on ? 'enabled' : 'disabled' } }, omitTemperature: on };
-    case 'qwen': {
+    case 'qwen':
+    case 'enable-thinking': {
       const p = { enable_thinking: !!on };
       if (on && budget > 0) p.thinking_budget = budget;
       return { params: p, omitTemperature: false };

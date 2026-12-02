@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import net from 'node:net';
-import {spawn} from 'node:child_process';
+import {spawn,execFileSync} from 'node:child_process';
 import {inspectRuntimeArchive,extractRuntimeArchive,assertPlainTree} from '../../scripts/lib/runtime-archive.mjs';
 import {detectProtocolLayouts,configureProtocolConnection,protocolAccounts} from './adapters.js';
 import {terminateOwnedProtocolProcess} from './process-tree.js';
@@ -22,6 +22,26 @@ const hash=value=>crypto.createHash('sha256').update(value).digest('hex').slice(
 const plain=filename=>{const stat=fs.lstatSync(filename);if(stat.isSymbolicLink()||(!stat.isFile()&&!stat.isDirectory()))fail('协议端路径不能是链接或特殊文件');return stat;};
 function containedPath(base,target){const absolute=path.resolve(target);if(absolute!==base&&!inside(base,absolute))fail('协议端路径越界');plain(base);let current=base;for(const part of path.relative(base,absolute).split(path.sep).filter(Boolean)){current=path.join(current,part);plain(current);}const resolved=fs.realpathSync(absolute),anchor=fs.realpathSync(base);if(resolved!==anchor&&!inside(anchor,resolved))fail('协议端路径越界');return resolved;}
 const port=()=>new Promise((resolve,reject)=>{const server=net.createServer();server.once('error',reject);server.listen(0,'127.0.0.1',()=>{const value=server.address().port;server.close(error=>error?reject(error):resolve(value));});});
+// A process marker whose owner and child are gone is a dead record left by a
+// machine that went down too fast for the launch to confirm its own shutdown.
+// Nothing else may decide that: if the scan itself is unavailable, the caller
+// keeps the conservative "check the old process yourself" path.
+function liveProcessesUnder(directory,{platform=process.platform}={}){
+  const needle=directory.toLowerCase();
+  try{
+    if(platform==='win32'){
+      const shell=path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
+      // Only an executable living inside the package, or a node/snowluma host
+      // started from it, counts; a shell that merely mentions the path does not.
+      // A second pass after 1.2s absorbs processes that are still unwinding.
+      const script='$ErrorActionPreference=\'SilentlyContinue\';$needle=\''+needle.replace(/'/g,"''")+'\';$self='+process.pid+';$found=@();for($i=0;$i -lt 2;$i++){$found=@(Get-CimInstance Win32_Process|Where-Object{([string]$_.ProcessId) -ne $self -and ([string]$_.CommandLine).ToLower().Contains($needle) -and (([string]$_.ExecutablePath).ToLower().StartsWith($needle) -or $_.Name -eq \'node.exe\' -or $_.Name -like \'*snowluma*\')}|ForEach-Object{([string]$_.ProcessId).Trim()});if($found.Count -eq 0){break};Start-Sleep -Milliseconds 1200};$found -join \',\'';
+      const out=execFileSync(shell,['-NoProfile','-NonInteractive','-Command',script],{encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','ignore'],timeout:8000});
+      return out.split(',').map(value=>Number(value.trim())).filter(value=>Number.isSafeInteger(value)&&value>0);
+    }
+    const out=execFileSync('ps',['-eo','pid=,args='],{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:5000});
+    return out.split('\n').filter(line=>line.toLowerCase().includes(needle)).map(line=>Number(line.trim().split(/\s+/)[0])).filter(value=>Number.isSafeInteger(value)&&value>0&&value!==process.pid);
+  }catch{return null;}
+}
 export function resolveProtocolRoot({appRoot,env=process.env}={}){return path.resolve(env.QQ_AGENT_PROTOCOL_DIR||path.join(appRoot,'protocols'));}
 
 export function createLocalProtocols({appRoot,dataDir,config,bus,log=console,env=process.env,platform=process.platform,arch=process.arch,
@@ -120,7 +140,21 @@ export function createLocalProtocols({appRoot,dataDir,config,bus,log=console,env
     const lock=path.join(directory,'.qq-agent-runtime.lock'),nonce=crypto.randomUUID();
     const alive=pid=>{if(!Number.isSafeInteger(pid)||pid<=0)return false;try{process.kill(pid,0);return true;}catch(error){return error.code==='EPERM';}};
     try{const fd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,JSON.stringify({ownerPid:process.pid,childPid:null,nonce}));fs.closeSync(fd);}
-    catch(error){if(error.code!=='EEXIST')throw error;plain(lock);let owner;try{owner=JSON.parse(fs.readFileSync(lock,'utf8'));}catch{fail('此发行包的进程标记损坏，请确认旧程序已退出后移开 .qq-agent-runtime.lock',409);}if(owner.uncertainTree)fail('上次未能确认协议端已完全停止，请检查旧进程后移开 .qq-agent-runtime.lock',409);if(alive(owner.ownerPid)||alive(owner.childPid))fail('此发行包正在由另一个实例运行，请先从原实例停止',409);fs.renameSync(lock,lock+'.stale-'+crypto.randomUUID());return acquirePackage(record,directory);}
+    catch(error){
+      if(error.code!=='EEXIST')throw error;
+      plain(lock);
+      let owner;
+      try{owner=JSON.parse(fs.readFileSync(lock,'utf8'));}
+      catch{fail('此发行包的进程标记损坏，请确认旧程序已退出后移开 .qq-agent-runtime.lock',409);}
+      if(alive(owner.ownerPid)||alive(owner.childPid))fail('此发行包正在由另一个实例运行，请先从原实例停止',409);
+      if(owner.uncertainTree){
+        const leftovers=liveProcessesUnder(directory);
+        if(leftovers===null)fail('上次未能确认协议端已完全停止，请检查旧进程后移开 .qq-agent-runtime.lock',409);
+        if(leftovers.length)fail(`上次的协议端仍有进程在运行（PID ${leftovers.join('、')}），请先结束它们再启动`,409);
+        log.info?.(`[protocols] 启动预检：清理上次异常退出留下的失效标记（旧 PID ${owner.ownerPid??'-'}/${owner.childPid??'-'} 均已退出）`);
+      }
+      fs.renameSync(lock,lock+'.stale-'+crypto.randomUUID());return acquirePackage(record,directory);
+    }
     record.releasePackage=()=>{try{if(JSON.parse(fs.readFileSync(lock,'utf8')).nonce===nonce)fs.unlinkSync(lock);}catch{}};
     record.updatePackage=(pid,uncertainTree=false)=>{fs.writeFileSync(lock,JSON.stringify({ownerPid:process.pid,childPid:pid,nonce,uncertainTree}),{mode:0o600});};
   }

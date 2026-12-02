@@ -17,6 +17,11 @@
     </div>
     <div class="head-actions">
       <button id="refresh" class="btn" type="button">刷新</button>
+      <!-- 维护类手动动作收进菜单：平时不占位，一个月点一次的东西不该常驻 -->
+      <div class="menu-wrap">
+        <button id="tools-btn" class="btn ghost" type="button" data-menu-toggle aria-haspopup="true" aria-expanded="false">维护 ▾</button>
+        <div id="tools" class="menu" hidden></div>
+      </div>
       <button id="export" class="btn ghost" type="button">导出快照</button>
     </div>
   </header>
@@ -24,9 +29,6 @@
   <section class="stats" id="stats"></section>
 
   <section class="banner" id="banner"></section>
-
-  <!-- 手动工具条：把后端已有、之前面板点不到的动作接上来（不改任何判定规则） -->
-  <section class="banner" id="tools"></section>
 
   <section class="body">
     <aside class="list" id="chats"></aside>

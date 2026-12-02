@@ -14,7 +14,8 @@ const EXPECT_MS = 75000; // 单次任务预估时长，仅用于进度条推算
 const KNOWN = [
   { id: 'fish-find-chicken', name: '某群友找鸡', hint: '引用图 + /某群友找鸡' },
   { id: 'bili-video', name: 'B站视频转发', hint: '贴 B 站链接' },
-  { id: 'xhh-post', name: '小黑盒转发', hint: '贴小黑盒帖子链接' }
+  { id: 'xhh-post', name: '小黑盒转发', hint: '贴小黑盒帖子链接' },
+  { id: 'dfy-state', name: '某机器人状态灯', hint: '/状态 查看' }
 ];
 
 const st = { nonce: '', seq: 0, pending: new Map(), timer: null, snap: null, fast: false };
@@ -70,6 +71,17 @@ function renderSources(snap) {
   const running = snap.running || [];
   el('sources').innerHTML = KNOWN.map((p) => {
     const src = byId.get(p.id);
+    // 状态灯不是任务队列，显示此刻的四项刻度，而不是「空闲 / 运行中」
+    if (p.id === 'dfy-state') {
+      const led = src && src.state;
+      const state = led ? led.stage : '未接入';
+      const sub = led ? `${clock(led.at)} 更新${led.inject ? ' · 注入开' : ' · 注入关'}` : p.hint;
+      return `<div class="src ${led ? 'src-live' : ''}">
+      <div class="src-name">${esc(p.name)}</div>
+      <div class="src-state">${esc(state)}</div>
+      <div class="src-hint">${esc(sub)}</div>
+    </div>`;
+    }
     const busy = running.filter((r) => r.plugin === p.id).length;
     const last = src && src.last ? `最近活动 ${clock(src.last)}` : '';
     const state = busy ? `运行中 ${busy}` : '空闲';

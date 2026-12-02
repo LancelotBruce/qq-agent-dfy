@@ -8,6 +8,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { normStamp } from './stamp.js';
 
 const CACHE = new Map();          // uid -> { mtimeMs, data }
 const SENSITIVE = ['黄油', '黄游', '小黄游', '成人游戏', '隆胸', '黄图', '色情', '本子', '约炮', '裸聊'];
@@ -215,12 +216,23 @@ export function enforceLongCap(data, { cap = 5, shortTtlDays = 60, now = nowMs()
  * 命中已稳定的长期/画像 -> 只加 hits，不新增。
  * 返回 { status: 'duplicate'|'candidate'|'promoted' }
  */
-export function ingestObservation(dir, uid, chatKey, { content, kind = 'general', confidence = 60, name = '', evidence = '', minHits = 3, longCap = 5, shortTtlDays = 60 } = {}) {
+/** 统一的晋升判定：约定/纠错/手工 直接过；其余「跨天够、次数够、模型把握 ≥75」任一即可。
+ *  三条晋升路径（工具记满、候选转正、整理判定）都走这一处，避免各写一套阈值互相打架。 */
+export function promotionReady({ days = 0, hits = 0, confidence = 0, kind = 'general', manual = false, minHits = 2 } = {}) {
+  const min = Math.max(2, Number(minHits) || 2);
+  if (manual) return true;
+  if (kind === 'appointment' || kind === 'correction') return true;
+  return (Number(days) || 0) >= min || (Number(hits) || 0) >= min || (Number(confidence) || 0) >= 75;
+}
+
+export function ingestObservation(dir, uid, chatKey, { content, kind = 'general', confidence = 60, name = '', trusted = false, evidence = '', minHits = 3, longCap = 5, shortTtlDays = 60 } = {}) {
   const u = uidOf(uid);
   const text = String(content || '').trim();
   if (!u || !text) return { status: 'skip' };
   const data = readProfile(dir, u) || emptyProfile(u);
-  if (name && String(name).trim() && String(name).trim() !== u) {
+  // 别名只认「原文里真的出现过」的名字：模型自己写的名字（"某用户￥"）一旦进别名，
+  // 之后每次补主语都会用它，错名会越传越广，这里直接不收。
+  if (trusted && name && String(name).trim() && String(name).trim() !== u) {
     if (!data.aliases.includes(String(name).trim())) data.aliases.push(String(name).trim());
   }
   touch(data, chatKey);
@@ -286,7 +298,7 @@ export function ingestObservation(dir, uid, chatKey, { content, kind = 'general'
   const min = Math.max(2, Number(minHits) || 3);
   const days = distinctHitDays(cand);
   const hitsN = Math.max(0, Number(cand?.hits) || 0);
-  const shouldPromote = cand && (days >= min || hitsN >= min || cand.kind === 'appointment');
+  const shouldPromote = cand && promotionReady({ days, hits: hitsN, confidence: cand.confidence, kind: cand.kind, minHits: min });
   if (shouldPromote) {
     const promotedItem = {
       id: `lt_${Math.random().toString(36).slice(2, 10)}`, text: cand.text, kind: cand.kind || 'general',
@@ -308,7 +320,7 @@ export function ingestObservation(dir, uid, chatKey, { content, kind = 'general'
 /** 人工/整理确认的一条长期结论（直接写长期，做同义合并）。pinned=红线豁免，不参与 stale 下沉。 */
 export function addLongTerm(dir, uid, chatKey, { content, kind = 'general', confidence = 75, source = 'consolidate', name = '', pinned = false, longCap = 5, shortTtlDays = 60 } = {}) {
   const u = uidOf(uid);
-  const text = String(content || '').trim();
+  const text = normStamp(String(content || '').trim());
   if (!u || !text) return null;
   const data = readProfile(dir, u) || emptyProfile(u);
   if (name && String(name).trim() && String(name).trim() !== u && !data.aliases.includes(String(name).trim())) {
@@ -375,7 +387,7 @@ export function setTags(dir, uid, chatKey, tags = [], { name = '', limit = 12 } 
 /** 画像结论（模型判定稳定的人格/关系句）。 */
 export function addTrait(dir, uid, chatKey, { text, dim = '人格', confidence = 70, name = '' } = {}) {
   const u = uidOf(uid);
-  const body = String(text || '').trim();
+  const body = normStamp(String(text || '').trim());
   if (!u || !body) return null;
   const data = readProfile(dir, u) || emptyProfile(u);
   if (name && String(name).trim() && String(name).trim() !== u && !data.aliases.includes(String(name).trim())) {
@@ -453,7 +465,7 @@ export function updateTrait(dir, uid, { id = '', text, dim, confidence, status }
   if (!data) return null;
   const t = (data.persona?.traits || []).find((x) => String(x.id) === String(id));
   if (!t) return null;
-  if (text != null && String(text).trim()) t.text = String(text).trim().slice(0, 300);
+  if (text != null && String(text).trim()) t.text = normStamp(String(text).trim()).slice(0, 300);
   if (dim != null && String(dim).trim()) t.dim = String(dim).trim().slice(0, 20);
   if (confidence != null && Number.isFinite(Number(confidence))) t.confidence = Math.max(0, Math.min(100, Number(confidence)));
   if (status && ['稳定', '观察', '废弃'].includes(String(status))) t.status = String(status);
@@ -535,8 +547,9 @@ export function demoteLongToCandidate(dir, uid, id = '') {
 const STICKY_KINDS = new Set(['preference', 'relation', 'general']);
 
 export function demoteStale(dir, { longDays = 0, stickyDays = 0, traitDays = 0, shortTtlDays = 60, longCap = 5 } = {}) {
-  const out = { scanned: 0, long: 0, trait: 0, cap: 0 };
+  const out = { scanned: 0, long: 0, trait: 0, cap: 0, candidates: 0 };
   const now = nowMs();
+  try { out.candidates = pruneCandidates(dir, { now }).removed; } catch { /* 清候选失败不影响回落 */ }
   const ttlMs = Math.max(1, Number(shortTtlDays) || 60) * 86400000;
   const cutLong = longDays > 0 ? now - longDays * 86400000 : 0;
   // 属性类窗口：stickyDays 为 0 时跟随 longDays（等于旧行为），两者都给 0 就都不动
@@ -607,6 +620,40 @@ export function demoteStale(dir, { longDays = 0, stickyDays = 0, traitDays = 0, 
  * 档案层短期（state）过期清理：超过 TTL 先逐条写进记忆根的
  * `_过期记忆留存.jsonl`，写成功后才从档案里删；写失败就整批不删。
  */
+/**
+ * 候选层的垃圾场问题：只增不减，冷门人物一年也没人看。
+ * 超过 maxAgeDays 没再命中、或单人超过 maxPerPerson 条的，先整条写进
+ * 记忆根的 _过期候选留存.jsonl，再移出档案（不删）。
+ */
+export function pruneCandidates(dir, { maxAgeDays = 45, maxPerPerson = 120, now = nowMs() } = {}) {
+  const d = profileDir(dir);
+  const cut = maxAgeDays > 0 ? now - maxAgeDays * 86400000 : 0;
+  const gone = [];
+  const touched = [];
+  for (const p of listProfiles(d)) {
+    const cands = Array.isArray(p.candidates) ? p.candidates.slice() : [];
+    if (!cands.length) continue;
+    const keep = [];
+    for (const c of cands) {
+      const ref = Math.max(Number(c.lastSeen) || 0, Number(c.createdAt) || 0);
+      if (cut && ref && ref < cut) { gone.push({ ...c, profileUserId: p.userId, name: p.name || '', layer: 'profile.candidates', expiredAt: now, expiredReason: 'candidate-stale' }); continue; }
+      keep.push(c);
+    }
+    if (keep.length > maxPerPerson) {
+      keep.sort((a, b) => (Number(b.hits) || 0) - (Number(a.hits) || 0) || (Number(b.lastSeen) || 0) - (Number(a.lastSeen) || 0));
+      for (const c of keep.slice(maxPerPerson)) gone.push({ ...c, profileUserId: p.userId, name: p.name || '', layer: 'profile.candidates', expiredAt: now, expiredReason: 'candidate-overflow' });
+      keep.length = maxPerPerson;
+    }
+    if (keep.length !== cands.length) touched.push({ data: p, keep });
+  }
+  if (!gone.length) return { removed: 0, archived: '' };
+  const file = path.join(path.dirname(d), '_过期候选留存.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, gone.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  for (const it of touched) { it.data.candidates = it.keep; audit(it.data, 'prune-candidates', 'candidates', String(it.keep.length)); writeProfile(d, it.data); }
+  return { removed: gone.length, archived: file };
+}
+
 export function expireProfileShort(dir, { ttlDays = 45, now = nowMs() } = {}) {
   const ttl = Math.max(1, Number(ttlDays) || 60) * 86400000;
   const d = profileDir(dir);

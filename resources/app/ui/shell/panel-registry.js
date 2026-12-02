@@ -44,6 +44,9 @@ export class PanelRegistry {
     this.onSubmitCommunity=onSubmitCommunity;this.onOpenCommunityAccount=onOpenCommunityAccount;
     this.onDestructiveProgress=onDestructiveProgress;
     this.defs=new Map();this.current=null;this.viewState=viewState;
+    // 面板 iframe 缓存：切走的面板只从 DOM 摘下、不销毁文档，切回来直接复用，
+    // 省掉重建 iframe + 重跑面板脚本 + 重新拉数据的几百毫秒（插件多时体感最明显）。
+    this.cache=new Map();this.cacheLimit=3;this.cacheTTL=5*60*1000;
     this.viewportWindow=frameHost?.ownerDocument?.defaultView??globalThis.window;
     this.viewportFrame=0;
     this.viewportResize=()=>{
@@ -69,7 +72,19 @@ export class PanelRegistry {
       if(communitySection)active.bridge.event('community-view',{tab:communitySection});
       return active.frame;
     }
-    await this.unmount();
+    // 缓存命中：旧面板的文档还在（只是被摘下），挂回 DOM 即恢复，比新建 iframe 快得多
+    const cached=force?null:this.cache.get(id);
+    if(cached&&!cached.bridge.closed&&Date.now()-cached.at<this.cacheTTL){
+      this.cache.delete(id);
+      await this.parkCurrent();
+      cached.frame.style.visibility='';cached.frame.style.pointerEvents='';cached.frame.style.transform='';cached.frame.style.opacity='';cached.frame.style.zIndex='1';
+      // 不要 appendChild：iframe 节点在 DOM 里挪位置会触发整页重载，只靠层级显示即可。
+      this.current={id,frame:cached.frame,bridge:cached.bridge,definition,lease:cached.lease};
+      try{cached.bridge.event?.('panel-resume',{});}catch{/* 面板没监听这个事件也正常 */}
+      return cached.frame;
+    }
+    await this.parkCurrent();
+    if(this.cache.has(id))this.dropCache(id);
     const frame=document.createElement('iframe');frame.title=definition.title;
     // Animate the host-owned frame only; a plugin's sandbox remains opaque.
     frame.addEventListener('load',()=>{if(this.current?.frame===frame&&document.documentElement?.dataset?.accountHandoff!=='incoming')animateMount(frame);},{once:true});
@@ -81,7 +96,12 @@ export class PanelRegistry {
     // Only the proven default editor may ask for the browser's native unload
     // confirmation before its last queued mirror reaches the host. No origin,
     // storage, token, navigation or backend authority is added to the iframe.
-    frame.sandbox='allow-scripts'+(settingsSaveIdentity(definition)?' allow-modals':'');frame.setAttribute('referrerpolicy','no-referrer');this.frameHost.replaceChildren(frame);
+    frame.sandbox='allow-scripts'+(settingsSaveIdentity(definition)?' allow-modals':'');frame.setAttribute('referrerpolicy','no-referrer');
+    // 首次加载面板要 0.4~1.4 秒，期间给一层轻量占位，避免白屏顿感；load 后立即撤掉。
+    const veil=document.createElement('div');veil.className='panel-loading';veil.textContent='正在打开 '+definition.title+'…';
+    const veilTimer=setTimeout(()=>veil.remove(),5000);
+    frame.addEventListener('load',()=>{clearTimeout(veilTimer);veil.remove();},{once:true});
+    this.frameHost.appendChild(frame);this.frameHost.appendChild(veil);
     // 面板是 opaque origin，读不到 localStorage、也拿不到宿主 DOM，
     // 所以主题必须由宿主推给它：ready 时推一次，之后变更再广播。
     // 面板请求换肤走 theme.apply RPC（tokens 经此校验后落地）。
@@ -94,7 +114,7 @@ export class PanelRegistry {
       onTheme:(tokens)=>{ this.applyThemeEverywhere(tokens); },
     });
     bridge.onAppearance=this.onAppearance;
-    this.current={id,frame,bridge,definition};return frame;
+    this.current={id,frame,bridge,definition,lease:stateLease};return frame;
   }
   emit(name,payload) { if(this.current)this.current.bridge.event(name,payload); }
   /** 落地主题并同步到当前面板（shell 自己 + 面板 iframe）。 */
@@ -116,17 +136,54 @@ export class PanelRegistry {
     // Revoke removed/replaced scopes before awaiting an old frame's flush.
     this.viewState.reconcile([...next.values()]);
     if(active&&(!replacement||JSON.stringify(active)!==JSON.stringify(replacement)))await this.unmount({revoke:true});
+    // 缓存里的面板若被移除或定义变了，同样作废，避免挂回过期页面
+    for(const id of [...this.cache.keys()]){const fresh=next.get(id);const entry=this.cache.get(id);if(!fresh||JSON.stringify(fresh)!==JSON.stringify(entry.definition))this.dropCache(id);}
     if(isCurrent())this.defs=next;
   }
   async flush() { if(this.current)await this.current.bridge.flush(); }
   whenContentReady(options={}) { return this.current?.bridge.whenContentReady(options)??Promise.resolve({status:'empty'}); }
   beforeUnload(event){return this.current?.bridge.beforeUnload(event)??false;}
-  dispose(){this.viewportWindow?.removeEventListener?.('resize',this.viewportResize);if(this.viewportFrame)this.viewportWindow?.cancelAnimationFrame?.(this.viewportFrame);this.viewportFrame=0;const current=this.current;this.current=null;if(current){current.bridge.close();current.frame.remove();}}
+  dispose(){this.viewportWindow?.removeEventListener?.('resize',this.viewportResize);if(this.viewportFrame)this.viewportWindow?.cancelAnimationFrame?.(this.viewportFrame);this.viewportFrame=0;this.clearCache();const current=this.current;this.current=null;if(current){current.bridge.close();current.frame.remove();}}
+  /** 切换面板时把当前面板摘下寄存（不销毁文档），切回来重新挂上即可。 */
+  async parkCurrent() {
+    const current=this.current;
+    if(!current)return;
+    // 未握手完成的面板没有待落地内容，flush 会一直挂着、把切换拖慢；最多等 150ms。
+    if(current.bridge.ready&&!current.bridge.closed){
+      try{await Promise.race([current.bridge.flush(),new Promise(r=>setTimeout(r,150))]);}catch{/* 失联面板按可用性丢弃 */}
+    }
+    if(this.current!==current)return;
+    this.current=null;
+    // 失联的面板直接销毁；其余（含自装面板）都寄存在缓存里等回切。
+    // 自装面板换代会改 definition，replace() 里比对到差异即作废，不会挂回旧页面。
+    if(current.bridge.closed){current.bridge.close();current.frame.remove();return;}
+    // 关键：不能从 DOM 摘下，也不能 display:none —— 前者会卸载文档，后者在部分
+    // Chromium 版本里重新显示时又会整页重载。用 visibility 隐藏，帧始终留在渲染树上。
+    current.frame.style.visibility='hidden';current.frame.style.pointerEvents='none';current.frame.style.zIndex='0';
+    this.cache.set(current.id,{frame:current.frame,bridge:current.bridge,definition:current.definition,lease:current.lease,at:Date.now()});
+    this.trimCache(current.id);
+  }
+  trimCache(keep=null) {
+    for(const [id,entry] of this.cache){
+      if(id!==keep&&(Date.now()-entry.at>this.cacheTTL||entry.bridge.closed))this.dropCache(id);
+    }
+    while(this.cache.size>this.cacheLimit){
+      const stale=[...this.cache.entries()].filter(([id])=>id!==keep).sort((a,b)=>a[1].at-b[1].at)[0];
+      if(!stale)break;this.dropCache(stale[0]);
+    }
+  }
+  dropCache(id) {
+    const entry=this.cache.get(id);if(!entry)return;this.cache.delete(id);
+    try{entry.bridge.close();}catch{/* 已关闭 */ }
+    try{entry.frame.remove();}catch{/* 已移除 */ }
+  }
+  clearCache(){for(const id of [...this.cache.keys()])this.dropCache(id);}
   async unmount({revoke=false}={}) {
     if(!this.current)return;
     const current=this.current;
     try{await current.bridge.flush();}catch(error){if(!revoke)throw error;this.onNotify?.(`面板来源已撤销：${error.message}`);}
     if(this.current===current)this.current=null;current.bridge.close();current.frame.remove();
+    this.dropCache(current.id);
   }
   list() { return [...this.defs.values()]; }
 }

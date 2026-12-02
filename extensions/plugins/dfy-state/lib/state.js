@@ -134,7 +134,9 @@ export function sentence(v) {
 export function promptLine(v, maxChars = 40) {
   const l = labels(v);
   const bits = [];
-  if (l.energy !== '正常') bits.push(l.energy);
+  // 只有精力不足才提示；「精神足」是睡醒后的常态，写进提示词会变成每轮噪音，
+  // 还会和后面「别硬撑」自相矛盾。
+  if (v.energy < 60) bits.push(l.energy);
   if (l.sleepy !== '不困') bits.push(l.sleepy);
   if (v.mood <= -1) bits.push(l.mood);
   if (v.discomfort > 0) bits.push(l.discomfort);
@@ -143,12 +145,12 @@ export function promptLine(v, maxChars = 40) {
   return text.slice(0, Math.max(20, maxChars));
 }
 
-/** 默认状态附近不注入，省 token。 */
+/** 默认状态附近不注入，省 token。困意阈值与 labels 的 40 对齐：一「有点困」就提示。 */
 export function isDefaultish(state, v) {
-  return Math.abs(v.energy - 70) < 8
+  return v.energy >= 60
     && Math.abs(v.mood) < 0.5
     && v.discomfort === 0
-    && v.sleepy < 55;
+    && v.sleepy < 40;
 }
 
 export function apply(state, now, patch = {}, settings = {}) {

@@ -48,17 +48,20 @@
     </div>
   </header>
 
-  <section id="sources" class="sources"></section>
+  <div class="layout">
+    <aside class="col-left">
+      <section id="sources" class="sources"></section>
+      <section id="running" class="running-wrap"></section>
+    </aside>
 
-  <section id="running" class="running-wrap"></section>
-
-  <section class="card">
-    <div class="card-head">
-      <h3>最近任务</h3>
-      <button id="refresh" class="btn ghost" type="button">刷新</button>
-    </div>
-    <div id="history" class="history"><div class="empty">还没有任务记录。群里发 <code>/某群友找鸡</code>、贴 B 站链接或小黑盒帖子试试。</div></div>
-  </section>
+    <section class="card col-right">
+      <div class="card-head">
+        <h3>最近任务</h3>
+        <button id="refresh" class="btn ghost" type="button">刷新</button>
+      </div>
+      <div id="history" class="history"><div class="empty">还没有任务记录。群里发 <code>/某群友找鸡</code>、贴 B 站链接或小黑盒帖子试试。</div></div>
+    </section>
+  </div>
 
   <footer class="foot">
     <span id="note" class="muted"></span>

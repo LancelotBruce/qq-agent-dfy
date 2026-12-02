@@ -102,7 +102,7 @@ export function buildDefaultConfig({ portOffset = 0, personaText = '' } = {}) {
         valley: { sliderPos: 100 },   // 只认 sliderPos；start/end 已废弃剔除（R-21）
       },
     },
-    commandMute: { enabled: true, command: '/安静', resumeCommand: '/活跃', durationMin: 30, active: {} },
+    commandMute: { enabled: true, command: '/休息', resumeCommand: '/活跃', durationMin: 20, active: {} },
     memory: {
       consolidateEnabled: true, consolidateMinIntervalMs: 21600000, useChatModel: true,
       provider: '', model: '', maxImpressionsPerMember: 5,

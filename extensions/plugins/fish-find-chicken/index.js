@@ -51,7 +51,7 @@ export function setup(api) {
   try {
     const toolId = api.registerTool?.({
       name: 'panel_api',
-      description: '插件工作进度面板数据：某群友找鸡 / B站视频转发 / 小黑盒转发的进行中任务与最近记录',
+      description: '插件工作进度数据：某群友找鸡 / B站视频转发 / 小黑盒转发的进行中任务与最近记录，附带某机器人状态灯的当前刻度',
       params: { type: 'object', properties: {} },
       scopes: [],
       async handler() {
@@ -418,7 +418,7 @@ function panelSnapshot() {
     engines: loadBridgeConfig().engines ?? [],
     running,
     history: history.slice(0, 24),
-    sources: sources.map((s) => ({ id: s.id, name: s.name || s.id, last: s.updatedAt || 0, count: (s.history ?? []).length })),
+    sources: sources.map((s) => ({ id: s.id, name: s.name || s.id, last: s.updatedAt || 0, count: (s.history ?? []).length, state: s.state ?? null })),
   };
 }
 

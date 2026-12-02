@@ -10,55 +10,93 @@
     --text:#e6e9ef; --dim:#8a93a3; --accent:#4c8dff; --danger:#e05555; --ok:#3fbf77;
   }
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--text);font:13px/1.6 "Microsoft YaHei",system-ui,sans-serif}
-  header{display:flex;align-items:center;gap:14px;padding:14px 20px;border-bottom:1px solid var(--line);background:var(--panel);position:sticky;top:0;z-index:5}
-  header h1{font-size:15px;margin:0;font-weight:600}
-  header .stat{color:var(--dim);font-size:12px}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--text);font:13px/1.6 "Microsoft YaHei",system-ui,sans-serif;
+       display:flex;flex-direction:column;overflow:hidden}
+
+  /* 滚动条统一处理，避免两栏各自出条时视觉跳动 */
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-thumb{background:#313844;border-radius:6px;border:2px solid transparent;background-clip:padding-box}
+  ::-webkit-scrollbar-thumb:hover{background:#404a59;background-clip:padding-box;border:2px solid transparent}
+  ::-webkit-scrollbar-track{background:transparent}
+
+  header{display:flex;align-items:center;gap:12px;padding:0 20px;height:56px;flex:0 0 56px;
+         border-bottom:1px solid var(--line);background:var(--panel);z-index:5}
+  header h1{font-size:15px;margin:0;font-weight:600;flex:none}
+  header .stat{color:var(--dim);font-size:12px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   header .stat b{color:var(--text);font-weight:600}
-  header .sp{flex:1}
+  header .sp{flex:1;min-width:8px}
+  header button{flex:none}
   button{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px 11px;font-size:12px;cursor:pointer}
   button:hover{border-color:#3b4350}
   button.primary{background:#2b5fae;border-color:#2b5fae}
   button.primary:hover{background:#336dcb}
   button.danger{color:var(--danger);border-color:#4a2a2a}
   button.danger:hover{background:#2a1d1d}
-  main{display:grid;grid-template-columns:330px 1fr;gap:14px;padding:14px 20px 40px}
-  .left{display:flex;flex-direction:column;gap:8px;min-height:0}
-  .filters{display:flex;gap:6px}
-  .filters input,.filters select{background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:6px;padding:6px 8px;font-size:12px;min-width:0}
+
+  /* 主体：整页不滚动，两栏各自内部滚动 */
+  main{flex:1;min-height:0;display:grid;grid-template-columns:clamp(320px,26vw,380px) minmax(0,1fr);
+       gap:12px;padding:14px 20px 16px;overflow:hidden}
+  .left{display:flex;flex-direction:column;gap:12px;min-height:0;min-width:0}
+  .filters{display:flex;gap:6px;flex:none;height:40px}
+  .filters input,.filters select{background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:6px;height:40px;padding:0 10px;font-size:12px;min-width:0}
   .filters input{flex:1}
-  .list{flex:1;overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--panel);min-height:320px}
-  .item{padding:8px 10px;border-bottom:1px solid var(--line);cursor:pointer}
+  .list{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;
+        border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+  .item{padding:8px 10px;border-bottom:1px solid var(--line);border-left:3px solid transparent;cursor:pointer;word-break:break-word}
+  .item:last-child{border-bottom:0}
   .item:hover{background:#20242b}
-  .item.on{background:#26303f;border-left:3px solid var(--accent)}
+  .item.on{background:#26303f;border-left-color:var(--accent)}
   .item .t{font-weight:600;font-size:12.5px}
   .item .m{color:var(--dim);font-size:11.5px;margin-top:2px}
   .item .x{color:#b9c1cf;font-size:11.5px;margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-  .editor{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;display:flex;flex-direction:column;gap:10px}
+
+  .right{display:flex;flex-direction:column;gap:12px;min-height:0;min-width:0;
+         overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding-right:6px}
+  .right > *{flex:none}
+
+  .editor{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px}
   .row{display:flex;gap:10px}
   .row > label{flex:1;display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--dim)}
+  .row > label > input{margin-top:auto}
   label span{color:var(--dim)}
   input,textarea,select{background:#12151a;border:1px solid var(--line);color:var(--text);border-radius:6px;padding:7px 9px;font-size:12.5px;font-family:inherit;width:100%}
-  textarea{resize:vertical}
+  textarea{resize:vertical;min-height:120px}
   .hint{color:var(--dim);font-size:11.5px}
   .bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   .bar .sp{flex:1}
   .badge{display:inline-block;padding:1px 7px;border-radius:999px;background:#2a303a;color:#aab3c2;font-size:11px;margin-right:4px}
-  .importbox{border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:12px;display:none;flex-direction:column;gap:8px}
+  .importbox{border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:12px;display:none;flex-direction:column;gap:8px}
   .toast{position:fixed;right:20px;bottom:20px;background:#24303f;border:1px solid #35507a;color:#d6e4ff;padding:10px 14px;border-radius:8px;opacity:0;transition:.2s;font-size:12.5px;max-width:420px}
   .toast.show{opacity:1}
   .toast.bad{background:#3a2020;border-color:#6a2f2f;color:#ffd7d7}
   .empty{color:var(--dim);padding:18px;text-align:center;font-size:12px}
-  .guide{background:#1d2330;border:1px solid #2b3a52;border-radius:8px;padding:10px 12px;color:#b8c8e2;font-size:12px;line-height:1.7}
+
+  .guide{background:#1d2330;border:1px solid #2b3a52;border-radius:10px;padding:0 12px;color:#b8c8e2;font-size:12px;line-height:1.7}
+  .guide summary{cursor:pointer;padding:10px 0;list-style:none;color:#dbe7fb;font-weight:600}
+  .guide summary::-webkit-details-marker{display:none}
+  .guide summary::before{content:"▸ ";color:#7f93b5}
+  .guide[open] summary::before{content:"▾ "}
+  .guide .body{padding:0 0 10px;border-top:1px solid #2b3a52;padding-top:9px}
   .guide b{color:#dbe7fb}
-  .bakbox{border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:12px;display:flex;flex-direction:column;gap:9px}
+
+  .bakbox{border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:12px;display:flex;flex-direction:column;gap:9px}
   .baktabs{display:flex;gap:6px}
   .baktabs .tab{border-radius:6px}
   .baktabs .tab.on{background:#26303f;border-color:#35507a;color:#d6e4ff}
   .bakrow{display:flex;align-items:center;gap:10px;padding:7px 9px;border:1px solid var(--line);border-radius:6px;background:#12151a}
   .bakrow .meta{flex:1;min-width:0;font-size:12px;color:#b9c1cf}
   .bakrow .meta b{color:var(--text);font-weight:600}
-  .stagebox{border:1px solid #4a3f22;border-radius:8px;background:#241f14;padding:12px;display:none;flex-direction:column;gap:8px}
+  /* 备份 / 借阅 / 模拟结果过长时在卡片内部滚动，不把整列撑长 */
+  #baklist,#log-list,#simout{max-height:260px;overflow-y:auto;overscroll-behavior:contain}
+
+  .foldsum{cursor:pointer;list-style:none;display:flex;align-items:center;gap:10px;padding:2px 0}
+  .foldsum::-webkit-details-marker{display:none}
+  .foldsum::before{content:"▸";color:#7f93b5;flex:none}
+  details[open] > .foldsum::before{content:"▾"}
+  .foldbody{display:flex;flex-direction:column;gap:9px}
+
+  .stagebox{border:1px solid #4a3f22;border-radius:10px;background:#241f14;padding:12px;display:none;flex-direction:column;gap:8px}
   .stagerow{display:flex;gap:10px;padding:8px 9px;border:1px solid #3a3320;border-radius:6px;background:#191610;align-items:flex-start}
   .stagerow .meta{flex:1;min-width:0}
   .stagerow .t{font-weight:600;font-size:12.5px}
@@ -70,6 +108,9 @@
   .src-owner{background:#332b48;color:#c0b0ea}
   .src-inf{background:#3d2020;color:#f0a0a0}
   .src-none{background:#2a303a;color:#8a93a3}
+
+  /* 底部两块：宽屏并排，窄屏自动落回单列 */
+  .duo{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;align-items:start}
 </style>
 </head>
 <body>
@@ -93,14 +134,14 @@
     <div class="list" id="list"><div class="empty">加载中…</div></div>
   </section>
 
-  <section style="display:flex;flex-direction:column;gap:12px;min-width:0">
-    <div class="guide">
-      <b>三步初始化（装到新机器时）</b><br>
-      ① 在 QQ 里让机器人「整理一下你的人设细节」——它会读角色卡并拆成条目；<br>
-      ② 档案文件由插件自动在存档目录创建（<code>store.json</code>），无需手动建；<br>
-      ③ 整理结果由它调用批量导入写进来，写完这里立刻能看到。<br>
-      <b>日常调试</b>：本页可直接改分类 / 标题 / 正文 / 关键词，保存即写盘（写前自动留 <code>store.json.bak</code>）。
-    </div>
+  <section class="right">
+    <details class="guide">
+      <summary>三步初始化 / 日常调试说明</summary>
+      <div class="body">
+        <b>装到新机器时</b>：① 在 QQ 里让机器人「整理一下你的人设细节」——它会读角色卡并拆成条目；② 档案文件由插件自动在存档目录创建（<code>store.json</code>），无需手动建；③ 整理结果由它调用批量导入写进来，写完这里立刻能看到。<br>
+        <b>日常调试</b>：本页可直接改分类 / 标题 / 正文 / 关键词，保存即写盘（写前自动留 <code>store.json.bak</code>）。
+      </div>
+    </details>
 
     <div class="editor">
       <div class="bar">
@@ -120,20 +161,22 @@
         </label>
       </div>
       <label>正文<span>用自己的口吻写，控在 300 字内</span>
-        <textarea id="e-text" rows="9" placeholder="例：蓝鲸拟人形态，生日是4月12日。"></textarea>
+        <textarea id="e-text" rows="6" placeholder="例：蓝鲸拟人形态，生日是4月12日。"></textarea>
       </label>
-      <label>关键词<span>逗号或空格分隔，最多 10 个</span>
-        <input id="e-kw" placeholder="例：生日, 4月12日, 种族">
-      </label>
-      <label style="max-width:180px">来源<span>可空</span>
-        <input id="e-src" list="srclist" placeholder="例：角色卡原文">
-        <datalist id="srclist">
-          <option value="角色卡原文"></option>
-          <option value="聊天记录"></option>
-          <option value="主人手写"></option>
-          <option value="推断"></option>
-        </datalist>
-      </label>
+      <div class="row">
+        <label>关键词<span>逗号或空格分隔，最多 10 个</span>
+          <input id="e-kw" placeholder="例：生日, 4月12日, 种族">
+        </label>
+        <label style="max-width:180px">来源<span>可空</span>
+          <input id="e-src" list="srclist" placeholder="例：角色卡原文">
+          <datalist id="srclist">
+            <option value="角色卡原文"></option>
+            <option value="聊天记录"></option>
+            <option value="主人手写"></option>
+            <option value="推断"></option>
+          </datalist>
+        </label>
+      </div>
       <div class="hint" id="e-meta"></div>
     </div>
 
@@ -163,42 +206,42 @@
       <div class="hint" id="im-result"></div>
     </div>
 
-    <div class="bakbox" id="bakbox">
-      <div class="bar">
-        <b>备份与回退</b>
-        <span class="hint">备份文件带时间戳，直接落在 <code>store.json</code> 旁边；改坏了点「退回」就回到那一版</span>
-        <div class="sp"></div>
-        <button id="btn-backup-persona">备份当前人设</button>
-        <button id="btn-backup-store">备份当前档案</button>
+    <div class="duo">
+      <div class="bakbox" id="bakbox">
+        <div class="bar">
+          <b>备份与回退</b>
+          <span class="hint">备份带时间戳，落在 <code>store.json</code> 旁边；改坏了点「退回」回到那一版</span>
+          <div class="sp"></div>
+          <button id="btn-backup-persona">备份人设</button>
+          <button id="btn-backup-store">备份档案</button>
+        </div>
+        <div class="baktabs">
+          <button class="tab on" data-tab="persona">人设备份<b id="b-persona-n">0</b></button>
+          <button class="tab" data-tab="store">档案备份<b id="b-store-n">0</b></button>
+        </div>
+        <div id="baklist"><div class="empty">加载中…</div></div>
       </div>
-      <div class="baktabs">
-        <button class="tab on" data-tab="persona">人设备份（角色卡 + 模板）<b id="b-persona-n">0</b></button>
-        <button class="tab" data-tab="store">档案备份<b id="b-store-n">0</b></button>
+
+      <div class="bakbox" id="simbox">
+        <div class="bar">
+          <b>模拟提问</b>
+          <span class="hint">按真实检索走一遍：看问这句话会借到哪几条</span>
+          <div class="sp"></div>
+          <input id="sim-q" placeholder="例：你生日几号" style="max-width:200px" />
+          <button id="btn-sim" class="primary">试一下</button>
+        </div>
+        <div id="simout"><div class="empty">还没试过</div></div>
       </div>
-      <div id="baklist"><div class="empty">加载中…</div></div>
     </div>
 
-    <div class="bakbox" id="simbox">
-      <div class="bar">
-        <b>模拟提问</b>
-        <span class="hint">按真实检索走一遍：看问这句话会借到哪几条，有没有借错书（整句会自动拆成名词）</span>
-        <div class="sp"></div>
-        <input id="sim-q" placeholder="例：你生日几号" style="max-width:240px" />
-        <button id="btn-sim" class="primary">试一下</button>
+    <details class="bakbox" id="logbox">
+      <summary class="foldsum"><b>借阅记录</b><span class="hint">每次查档案都记在这里；反复查空的词，说明档案里可能真没有</span></summary>
+      <div class="foldbody">
+        <div class="bar"><div class="sp"></div><button id="btn-log-refresh">刷新</button></div>
+        <div id="log-head"></div>
+        <div id="log-list"><div class="empty">加载中…</div></div>
       </div>
-      <div id="simout"><div class="empty">还没试过</div></div>
-    </div>
-
-    <div class="bakbox" id="logbox">
-      <div class="bar">
-        <b>借阅记录</b>
-        <span class="hint">每次查档案都记在这里；反复查空的词，说明档案里可能真没有</span>
-        <div class="sp"></div>
-        <button id="btn-log-refresh">刷新</button>
-      </div>
-      <div id="log-head"></div>
-      <div id="log-list"><div class="empty">加载中…</div></div>
-    </div>
+    </details>
   </section>
 </main>
 

@@ -397,7 +397,7 @@ accountSwitcher=createAccountSwitcher({host:document.querySelector('#account-con
   if(!initialAccountSelection){initialAccountSelection=true;const target=!context&&actual.find(row=>row.connected===true&&row.wanted!==false&&row.status==='running');if(target)void Promise.resolve().then(()=>accountSwitcher?.switchTo(target.id));}
 },openConnections:account=>open('settings',{section:'onebot',connectQQ:account?.accountId||true}),beforeDisconnect:async()=>{
   await visualEditor?.close();
-  await panelTransition;const previous=registry.current?.id;await registry.unmount();return async()=>{if(previous)await registry.mount(previous);};
+  await panelTransition;const previous=registry.current?.id;await registry.unmount();registry.clearCache?.();return async()=>{if(previous)await registry.mount(previous);};
 },beforeSwitch:async()=>{
   await visualEditor?.close();
   await panelTransition;await registry.flush();

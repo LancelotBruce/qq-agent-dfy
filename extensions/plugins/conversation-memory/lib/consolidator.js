@@ -8,6 +8,7 @@ import { Hippocampus, buildHit } from './hippocampus.js';
 import { tokenize } from './tokenize.js';
 import { ingestSemanticFromChunk } from './arch.js';
 import { clipText } from './textsafe.js';
+import { isStyleWord } from './stopwords.js';
 
 function messagesFile(messagesDir, chatKey) {
   const safe = String(chatKey).replace(/[^a-z0-9_]/gi, '_');
@@ -209,7 +210,8 @@ export class Consolidator {
       }
     }
     const keywords = [...freq.entries()]
-      .filter(([t, n]) => n >= 2 && t.length >= 2)
+      // 说话腔调词不进检索键，否则同类八股会被反复捞回上下文（见 stopwords.js）
+      .filter(([t, n]) => n >= 2 && t.length >= 2 && !isStyleWord(t))
       .sort((a, b) => b[1] - a[1])
       .slice(0, 16)
       .map(([t]) => t);

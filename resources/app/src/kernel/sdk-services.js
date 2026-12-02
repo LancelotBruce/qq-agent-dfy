@@ -422,8 +422,15 @@ export function createSdkAccess({ config, permissions, loaderOf = () => null, fa
       transport: Object.freeze({ actions: access('transport.actions') }),
     };
   }
-  function callbackContext(payload = {}, entry, _kind) {
+  function callbackContext(payload = {}, entry, kind) {
     const context = toolContext(payload, entry);
+    // 入站钩子（before-incoming）拿不到 entry/isPrivate 就无法统计群聊节奏：
+    // 只在这一类钩子上补回只读入站数据，其余钩子继续走原白名单。
+    if (kind === 'before-incoming') {
+      if (Object.hasOwn(payload, 'entry')) context.entry = callbackEntry(payload.entry);
+      if (Object.hasOwn(payload, 'isPrivate')) context.isPrivate = payload.isPrivate === true;
+      if (Array.isArray(payload.ownerIds)) context.ownerIds = payload.ownerIds.map(String);
+    }
     // Hooks observe session state; only tools from named defaults retain the
     // original session object used by finish/send runtime operations.
     context.session = sanitizeSdkValue(payload.session);

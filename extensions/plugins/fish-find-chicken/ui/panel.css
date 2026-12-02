@@ -13,7 +13,14 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); }
 body { font: 14px/1.5 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }
-main { padding: 18px 20px 26px; max-width: 980px; margin: 0 auto; }
+main { padding: 18px 20px 26px; max-width: 1200px; margin: 0 auto; }
+
+/* 左栏插件清单 / 右栏任务日志；窄屏退回上下排列 */
+.layout { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 14px; align-items: start; }
+.col-left { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.col-right { min-width: 0; }
+/* .card 自带 14px 下边距，这里要压掉，所以提到 .card.col-right 一起写 */
+.card.col-right { margin-bottom: 0; display: flex; flex-direction: column; }
 
 .head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
 .eyebrow { font-size: 11px; letter-spacing: .14em; color: var(--muted); margin-bottom: 4px; }
@@ -32,14 +39,18 @@ h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .btn { font: inherit; font-size: 12px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--text); cursor: pointer; }
 .btn.ghost:hover { border-color: var(--accent); color: var(--accent); }
 
-.sources { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.sources { display: grid; grid-template-columns: 1fr; gap: 10px; }
 .src { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
 .src-busy { border-color: #3a5d4a; background: linear-gradient(180deg, #1d2620, #1c1f25); }
 .src-name { font-size: 13px; font-weight: 600; }
 .src-state { font-size: 11px; color: var(--muted); margin-top: 2px; }
 .src-busy .src-state { color: var(--accent); }
 .src-hint { font-size: 11px; color: var(--muted); margin-top: 6px; opacity: .8; }
+/* 状态灯那张卡：刻度是正文，不该按「空闲」的灰度压下去 */
+.src-live { border-color: #35465d; background: linear-gradient(180deg, #1b2130, #1c1f25); }
+.src-live .src-state { color: var(--text); font-size: 12px; }
 
+.running-wrap { display: flex; flex-direction: column; gap: 10px; }
 .running { border-color: #33513f; background: linear-gradient(180deg, #1d2620, #1c1f25); }
 .hidden { display: none !important; }
 .run-top { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; }
@@ -58,7 +69,7 @@ h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .eng.fail { color: var(--bad); border-color: #5d3a38; }
 .eng.run { color: var(--warn); border-color: #5d4d38; }
 
-.history { display: flex; flex-direction: column; }
+.history { display: flex; flex-direction: column; overflow-y: auto; max-height: calc(100vh - 250px); }
 .empty { color: var(--muted); font-size: 13px; padding: 18px 4px; }
 .empty code { background: #23272e; padding: 1px 6px; border-radius: 5px; }
 
@@ -73,3 +84,9 @@ h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .out.bad { color: var(--bad); }
 
 .foot { margin-top: 6px; }
+
+/* 面板被塞进窄区域时退回单栏，清单在上、日志在下 */
+@media (max-width: 820px) {
+  .layout { grid-template-columns: 1fr; }
+  .history { max-height: none; }
+}

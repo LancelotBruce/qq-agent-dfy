@@ -19,26 +19,36 @@ export function isChatQuiet(commandMute,chatKey,now=Date.now()){
 export function resolveQuietCommand({cfg,kind,id,event,entry,selfId,now=Date.now()}){
   const settings=cfg?.commandMute,chatKey=`${kind}:${id}`,key=commandMuteKey(chatKey);
   if(!key||settings?.enabled===false||selfId!=null&&String(entry?.senderId)===String(selfId))return null;
-  const quiet=String(settings?.command??'/安静').trim(),resume=String(settings?.resumeCommand??'/活跃').trim();
+  const quiet=String(settings?.command??'/休息').trim(),resume=String(settings?.resumeCommand??'/活跃').trim();
   if(quiet&&quiet===resume)return null;
   const parts=Array.isArray(event?.message)?event.message:null;
   let text='';
+  // 一条消息可以同时 @ 两个机器人：只要 @ 到本机就算被点名，不能因为还 @ 了别人就整条丢掉。
+  // 只 @ 别人（没 @ 本机）的指令仍不归本机执行。
+  let atSelf=false,atOther=false;
   if(parts){
     for(const segment of parts){
       const data=segment?.data??segment;
       if(segment?.type==='text')text+=String(data?.text??'');
-      else if(segment?.type==='at'){if(!selfId||String(data?.qq)!==String(selfId))return null;}
+      else if(segment?.type==='at'){
+        const qq=String(data?.qq??data?.id??'');
+        if(selfId&&qq===String(selfId))atSelf=true;else atOther=true;
+      }
       else if(segment?.type!=='reply')return null;
     }
   }else text=String(event?.raw_message??entry?.text??'');
-  let addressedElsewhere=false;
+  if(atOther&&!atSelf)return null;
+  let foreign=false,atOtherCq=false;
   text=text.replace(/\[CQ:([a-z_]+)([^\]]*)\]/gi,(raw,type,attributes)=>{
     if(type==='reply')return '';
     const qq=/(?:^|,)qq=([^,]+)/.exec(attributes)?.[1];
-    if(type!=='at'||!selfId||qq!==String(selfId))addressedElsewhere=true;
+    if(type==='at'){if(!selfId||qq!==String(selfId))atOtherCq=true;}
+    else foreign=true;
     return '';
   }).trim();
-  if(addressedElsewhere)return null;
+  if(foreign)return null;
+  // 同时 @ 本机和别人的，仍算点名本机；只 @ 别人的不执行
+  if(atOtherCq&&entry?.atMe!==true)return null;
   if(entry?.atMe===true){
     const names=[...(entry.atNames??[]),...['selfNickname','botName'].map(field=>cfg?.persona?.[field]).filter(Boolean).map(name=>'@'+name)].sort((a,b)=>b.length-a.length);
     for(const name of names)if(name&&text.startsWith(name))text=text.slice(name.length).trimStart();

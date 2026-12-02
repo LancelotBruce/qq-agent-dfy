@@ -11,6 +11,7 @@ import path from 'node:path';
 import { getArchMemory } from './arch.js';
 import { dayKeyOf, hourKeyOf } from './longterm.js';
 import { clipText } from './textsafe.js';
+import { isStyleWord } from './stopwords.js';
 
 const STATE_VERSION = 1;
 const FENCE = String.fromCharCode(96, 96, 96);
@@ -53,12 +54,14 @@ function clamp(n, min, max, fb) {
   return Math.min(max, Math.max(min, v));
 }
 
-function cleanList(v, max, len) {
+function cleanList(v, max, len, { dropStyle = false } = {}) {
   if (!Array.isArray(v)) return [];
   const out = [];
   for (const x of v) {
     const s = String(x || '').trim();
     if (!s || s.length > len || out.includes(s)) continue;
+    // 关键词不做检索键：账本/台账这类语气词会续命八股，见 stopwords.js
+    if (dropStyle && isStyleWord(s)) continue;
     out.push(s);
     if (out.length >= max) break;
   }
@@ -90,14 +93,14 @@ export function parseAnalysis(text) {
       type: TYPES.has(p?.type) && p.type !== 'chitchat' ? p.type : 'topic',
       text: clipText(p?.text, 80),
       importance: clamp(p?.importance, 0, 5, 2),
-      keywords: cleanList(p?.keywords, 5, 14)
+      keywords: cleanList(p?.keywords, 5, 14, { dropStyle: true })
     }))
     .filter((p) => p.text.length >= 4);
   return {
     summary: clipText(obj.summary, 80),
     type,
     importance: clamp(obj.importance, 0, 5, 1),
-    keywords: cleanList(obj.keywords, 6, 14),
+    keywords: cleanList(obj.keywords, 6, 14, { dropStyle: true }),
     people: cleanList(obj.people, 5, 20),
     points
   };

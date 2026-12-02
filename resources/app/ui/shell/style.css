@@ -136,7 +136,8 @@ body[data-bg-media="video"]::before{display:none}
 .readiness-item[data-state="warn"] .readiness-icon { color: var(--warn); }
 .readiness-item[data-state="bad"] .readiness-icon { color: var(--bad); }
 #panel-host { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
-#panel-host iframe { display: block; width: 100%; height: 100%; min-width: 0; border: 0; background: transparent; }
+#panel-host iframe { display: block; position: absolute; inset: 0; width: 100%; height: 100%; min-width: 0; border: 0; background: transparent; z-index: 1; }
+.panel-loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 13px; letter-spacing: .02em; background: var(--surface); z-index: 1; pointer-events: none; }
 #panel-host:empty::after { content: '暂无已注册的工作面板'; position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 13px; }
 #panel-host:has(.panel-recovery) { overflow: auto; }
 .panel-recovery { width: min(540px, calc(100% - 32px)); margin: clamp(16px, 8vh, 80px) auto; padding: clamp(16px, 3vw, 28px); box-sizing: border-box; border: 1px solid var(--line); border-top: 2px solid var(--accent); background: var(--surface); }

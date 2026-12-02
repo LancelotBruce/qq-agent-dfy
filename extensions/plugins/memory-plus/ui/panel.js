@@ -23,6 +23,7 @@ const state = {
   activeChat: '',
   longs: [],
   sort: 'count',
+  diagText: '',
   busy: false
 };
 
@@ -187,35 +188,38 @@ function renderStats() {
   el('meta').textContent = snap.readAt ? `读取于 ${stamp(snap.readAt)}` : '已连接';
 }
 
-/** 顶部横幅：把「画像调试」这个主入口直接摆在最显眼的位置。 */
+/** 顶部一行提示：只留一句灰字，入口本来就在左栏，不用再放一个按钮抢位置。 */
 function renderBanner() {
   const host = el('banner');
   if (!host) return;
   const n = Number((state.snapshot?.stats || {}).members) || 0;
-  host.innerHTML = `<div class="tip banner-tip">
-    <span class="tip-text">人物画像和三层记忆都在「按 QQ 号档案」里${n ? `（${n} 人）` : ''}，点开某人就能改画像</span>
-    <button class="btn xs primary" type="button" data-open-profiles>打开画像调试 →</button>
-  </div>`;
+  host.innerHTML = `<div class="muted banner-line">人物画像和三层记忆都在左栏「按 QQ 号档案」里${n ? `（${n} 人）` : ''}，点开某人就能改文字 / 维度 / 置信度。</div>`;
 }
 
-/** 左侧工具条：立刻提取 / 清理过期短期 / 刷新群名片。
- *  这三个后端早就有（handleAction 里），0.5 面板从来没接过按钮，等于只能等定时器。 */
+/** 维护菜单：立刻提取 / 刷新群名片 / 自检。
+ *  这些都是"一个月点一次"的动作，和日常的整理并排常驻只会让面板看着乱。
+ *  清理过期短期 2.13.19 起移除：短期留存 60 天、到期自动过期，纯文本不值得手动去清。 */
 function renderTools() {
   const host = el('tools');
   if (!host) return;
   const chatKey = String(state.activeChat || '');
   const isGroup = /^group:\d+$/.test(chatKey);
-  host.innerHTML = `<div class="tip banner-tip">
-    <span class="dot">◆</span>
-    <span class="tip-text">手动工具：只触发后端已有的动作，不改判定规则；原始聊天存档保留 45 天、到期自动清理（清理前先备份），面板不提供手动删档</span>
-    <div class="row-actions">
-      <button class="btn xs ghost" type="button" data-tool="extract-now" title="不等定时器，马上跑一次自动提取（会花一次模型调用）">立刻提取</button>
-      <button class="btn xs ghost" type="button" data-tool="expire-now" title="把超过设定天数（默认 60 天）的短期记忆先写进过期留存，再移出档案">清理过期短期</button>
-      <button class="btn xs ghost" type="button" data-tool="refresh-names"${isGroup ? '' : ' disabled'} title="${isGroup ? '拉一次群成员实时名单，把档案里的旧昵称对齐（只改称呼）' : '只有群聊有群名片：先在左侧选中一个群'}">刷新群名片</button>
-      <button class="btn xs ghost" type="button" data-tool="diag" title="零成本自查：长期/画像/候选/短期各几条、每个会话上次提取是什么时候，一眼看出记忆是不是停摆了">自检</button>
-    </div>
-  </div>
-  <div id="diag-out" class="muted" style="white-space:pre-wrap;line-height:1.75;margin-top:6px"></div>`;
+  host.innerHTML = `
+    <button class="menu-item" type="button" data-tool="extract-now">
+      <span class="mi-t">立刻提取</span>
+      <span class="mi-d">不等定时器，马上跑一次自动提取（花 1 次模型调用）</span>
+    </button>
+    <button class="menu-item" type="button" data-tool="refresh-names"${isGroup ? '' : ' disabled'}>
+      <span class="mi-t">刷新群名片</span>
+      <span class="mi-d">${isGroup ? '拉一次群成员实时名单，把档案里的旧昵称对齐（只改称呼）' : '先在左侧选中一个群：只有群聊有群名片'}</span>
+    </button>
+    <div class="menu-sep"></div>
+    <button class="menu-item" type="button" data-tool="diag">
+      <span class="mi-t">自检</span>
+      <span class="mi-d">零成本：长期 / 画像 / 候选 / 短期各几条、各会话上次提取时间，附当前任务状态</span>
+    </button>
+    <div class="menu-foot">短期留存 60 天，到期自动过期，不需要手动清理。</div>
+    <div id="diag-out" class="muted"${state.diagText ? '' : ' hidden'}>${esc(state.diagText || '')}</div>`;
 }
 
 function renderChats() {
@@ -484,21 +488,55 @@ function memberBlock(m, longEntry) {
   return `<div class="member" data-uid="${uid}" data-name="${name}">
     <div class="top"><span class="name">${name}</span><span class="uid">${uid}</span><button class="btn xs ghost" style="margin-left:auto" type="button" data-act="consolidate-one" title="只整理这个人（回看天数用上面的范围）">整理他</button><button class="btn xs" type="button" data-prof-jump="${uid}" title="打开他的人物画像，可改文字 / 维度 / 置信度、升到画像或降级">画像</button></div>
     ${labels ? `<div class="chips">${labels}</div>` : ''}
-    <div class="bar"><span class="bar-title">印象（核心长期）</span><button class="btn xs" type="button" data-act="long-all">全选</button><button class="btn xs ghost" type="button" data-act="long-del">删除选中</button><span class="bar-count" data-count="long"></span></div>
+    <div class="bar"><span class="bar-title">印象（核心长期）</span><span class="bar-count" data-count="long"></span></div>
     ${longHtml}
-    <div class="bar"><span class="bar-title">短期记忆</span><button class="btn xs" type="button" data-act="short-all">全选</button><button class="btn xs ghost" type="button" data-act="promote">晋升选中</button><button class="btn xs ghost" type="button" data-act="short-del">删除选中</button><span class="bar-count" data-count="short"></span></div>
+    <div class="bar"><span class="bar-title">短期记忆</span><span class="bar-count" data-count="short"></span></div>
     ${shortHtml}
+    <div class="pickbar" data-pickbar hidden>
+      <span class="pickbar-sum" data-pick-sum></span>
+      <button class="btn xs" type="button" data-act="promote" hidden></button>
+      <button class="btn xs ghost" type="button" data-act="short-del" hidden></button>
+      <button class="btn xs ghost" type="button" data-act="long-del" hidden></button>
+      <button class="btn xs ghost" type="button" data-act="pick-all">全选本区</button>
+      <button class="btn xs ghost" type="button" data-act="pick-clear">取消</button>
+    </div>
   </div>`;
 }
 
+/** 刷新一张卡的计数和浮条：没勾选时只写"共 n 条"，勾了才浮出批量条。
+ *  勾选一变也在这里复位"确认删除"的上膛态——条数变了，原来的数字就不对了。 */
 function syncCounts(card) {
   if (!card) return;
-  for (const kind of ['long', 'short']) {
-    const boxes = [...card.querySelectorAll(kind === 'long' ? 'input[data-long]' : 'input[data-short]')];
-    const picked = boxes.filter((box) => box.checked).length;
-    const label = card.querySelector(`[data-count="${kind}"]`);
-    if (label) label.textContent = boxes.length ? `已选 ${picked} / ${boxes.length}` : '';
+  const longBoxes = [...card.querySelectorAll('input[data-long]')];
+  const shortBoxes = [...card.querySelectorAll('input[data-short]')];
+  const nLong = longBoxes.filter((box) => box.checked).length;
+  const nShort = shortBoxes.filter((box) => box.checked).length;
+  for (const box of [...longBoxes, ...shortBoxes]) {
+    const pick = box.closest('.pick');
+    if (pick) pick.classList.toggle('on', box.checked);
   }
+  const longLabel = card.querySelector('[data-count="long"]');
+  if (longLabel) longLabel.textContent = longBoxes.length ? (nLong ? `已选 ${nLong} / ${longBoxes.length}` : `共 ${longBoxes.length} 条`) : '';
+  const shortLabel = card.querySelector('[data-count="short"]');
+  if (shortLabel) shortLabel.textContent = shortBoxes.length ? (nShort ? `已选 ${nShort} / ${shortBoxes.length}` : `共 ${shortBoxes.length} 条`) : '';
+
+  const bar = card.querySelector('[data-pickbar]');
+  if (!bar) return;
+  for (const btn of bar.querySelectorAll('[data-act="long-del"],[data-act="short-del"]')) {
+    delete btn.dataset.armed;
+    btn.classList.remove('danger');
+  }
+  const any = nLong + nShort > 0;
+  bar.hidden = !any;
+  if (!any) return;
+  const sum = bar.querySelector('[data-pick-sum]');
+  if (sum) sum.innerHTML = `已选 ${[nLong ? `长期 <b>${nLong}</b>` : '', nShort ? `短期 <b>${nShort}</b>` : ''].filter(Boolean).join(' · ')}`;
+  const promote = bar.querySelector('[data-act="promote"]');
+  if (promote) { promote.hidden = !nShort; promote.textContent = `晋升 ${nShort} 条`; }
+  const shortDel = bar.querySelector('[data-act="short-del"]');
+  if (shortDel) { shortDel.hidden = !nShort; shortDel.textContent = `删除短期 ${nShort} 条`; }
+  const longDel = bar.querySelector('[data-act="long-del"]');
+  if (longDel) { longDel.hidden = !nLong; longDel.textContent = `删除长期 ${nLong} 条`; }
 }
 
 async function onBatch(btn) {
@@ -516,30 +554,42 @@ async function onBatch(btn) {
     await load().catch(() => {});
     return;
   }
-  if (action === 'long-all' || action === 'short-all') {
-    const selector = action === 'long-all' ? 'input[data-long]' : 'input[data-short]';
-    const boxes = [...card.querySelectorAll(selector)];
-    const all = boxes.length > 0 && boxes.every((box) => box.checked);
-    boxes.forEach((box) => { box.checked = !all; });
+  if (action === 'pick-all' || action === 'pick-clear') {
+    const longBoxes = [...card.querySelectorAll('input[data-long]')];
+    const shortBoxes = [...card.querySelectorAll('input[data-short]')];
+    if (action === 'pick-clear') {
+      longBoxes.forEach((box) => { box.checked = false; });
+      shortBoxes.forEach((box) => { box.checked = false; });
+    } else {
+      // 只全选"已经动过的那一区"；一区都没勾就两区一起全选
+      const groups = [];
+      if (shortBoxes.some((box) => box.checked)) groups.push(shortBoxes);
+      if (longBoxes.some((box) => box.checked)) groups.push(longBoxes);
+      if (!groups.length) groups.push(longBoxes, shortBoxes);
+      for (const group of groups) {
+        const all = group.length > 0 && group.every((box) => box.checked);
+        group.forEach((box) => { box.checked = !all; });
+      }
+    }
     syncCounts(card);
     return;
   }
   const pickedLong = [...card.querySelectorAll('input[data-long]:checked')].map((box) => box.dataset.text || '');
   const pickedShort = [...card.querySelectorAll('input[data-short]:checked')].map((box) => box.dataset.id || '');
   if (action === 'long-del' || action === 'short-del') {
-    if (!pickedLong.length && !pickedShort.length) { toast('先勾选要删除的条目', true); return; }
+    const n = action === 'long-del' ? pickedLong.length : pickedShort.length;
+    if (!n) { toast('先勾选要删除的条目', true); return; }
     if (!btn.dataset.armed) {
       // 第一次点击只是"上膛"：按钮变红并写清要删几条。不设自动复位——
       // 4 秒后自己还原会让用户以为没点上，反而点第三次。
       btn.dataset.armed = '1';
       btn.classList.add('danger');
-      const n = action === 'long-del' ? pickedLong.length : pickedShort.length;
       btn.textContent = `确认删除 ${n} 条`;
       return;
     }
     delete btn.dataset.armed;
     btn.classList.remove('danger');
-    btn.textContent = '删除选中';
+    btn.textContent = action === 'long-del' ? `删除长期 ${n} 条` : `删除短期 ${n} 条`;
   }
   if (action === 'long-del') {
     await run('long-delete', { chatKey, userId: uid, name, contents: pickedLong }, `已删除 ${pickedLong.length} 条长期印象`);
@@ -612,28 +662,43 @@ function renderDetail() {
     <div class="detail-head">
       <h3>${esc(chat.chatKey)}</h3>
       <div class="row-actions">
-        <select id="member-sort" class="sel" title="成员排序">
-          <option value="count">成员：按条数</option>
-          <option value="qq">成员：按 QQ 号</option>
-          <option value="name">成员：按昵称</option>
-        </select>
         <select id="chat-days" class="sel" title="整理时回看几天聊天记录">
           <option value="1">范围：1 天（今天）</option>
           <option value="3" selected>范围：3 天</option>
           <option value="7">范围：7 天</option>
         </select>
-        <button class="btn" id="chat-consolidate" type="button">整理这个会话</button>
-        <button class="btn ghost" id="chat-keypoints" type="button">这次能捞到什么</button>
-        <button class="btn ghost" id="chat-backfill" type="button">回填整段历史</button>
-        <button class="btn ghost" id="chat-status" type="button">看任务状态</button>
-        <button class="btn ghost" id="chat-backups" type="button">看存档备份</button>
+        <button class="btn primary" id="chat-consolidate" type="button">整理这个会话</button>
+        <div class="menu-wrap">
+          <button class="btn ghost" type="button" data-menu-toggle aria-haspopup="true" aria-expanded="false">更多 ▾</button>
+          <div class="menu" hidden>
+            <button class="menu-item" id="chat-keypoints" type="button">
+              <span class="mi-t">这次能捞到什么</span>
+              <span class="mi-d">零成本预览：只显示规则筛出的候选句，不写任何记忆</span>
+            </button>
+            <button class="menu-item" id="chat-backfill" type="button">
+              <span class="mi-t">回填整段历史</span>
+              <span class="mi-d">把整段存档过一遍模型，给老会话补课（1~3 次调用）</span>
+            </button>
+            <div class="menu-sep"></div>
+            <button class="menu-item" id="chat-backups" type="button">
+              <span class="mi-t">看存档备份</span>
+              <span class="mi-d">列出这个会话的备份（时间 / 条数 / 大小），可回档，回档前再留一份</span>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
-    <div class="section-title">成员</div>${memberHtml}
+    <div class="section-title section-row" style="margin-top:6px">
+      <span>成员</span>
+      <select id="member-sort" class="sel sel-mini" title="成员排序">
+        <option value="count">按条数</option>
+        <option value="qq">按 QQ 号</option>
+        <option value="name">按昵称</option>
+      </select>
+    </div>${memberHtml}
     <div class="section-title">长期记忆（晋升旁注）</div>${metaHtml}
     <div class="section-title">待裁决（模型拿不准，等你定）</div>${questionHtml}
-    <div class="section-title">存档备份（可回档）</div>
-    <div id="backup-slot"><div class="muted">清理存档、回档之前都会先留一份备份。原始记录不会因为点这里被删。</div></div>
+    <div id="backup-slot"><div class="muted" style="font-size:11px;margin-top:14px">存档备份（可回档）收进「更多 ▾ → 看存档备份」：清理或回档之前都会先留一份，原始记录不会因为点这里被删。</div></div>
   `;
   for (const card of el('detail').querySelectorAll('.member')) syncCounts(card);
 
@@ -652,6 +717,7 @@ function renderDetail() {
     } catch { /* 已提示 */ }
   });
   el('chat-keypoints').addEventListener('click', async () => {
+    closeMenus();
     // 整理之前先看规则筛出了什么：噪声多就说明这回没东西可记，不是"漏记"
     const days = Number((el('chat-days') || {}).value) || 3;
     try {
@@ -665,6 +731,7 @@ function renderDetail() {
     }
   });
   el('chat-backfill').addEventListener('click', async () => {
+    closeMenus();
     // 自动提取每次只看最近 120 条，老会话的历史永远进不了模型；这里把整段存档过一遍
     if (!confirm(`把 ${chat.chatKey} 的整段存档都扫一遍（不只最近几天），会花 1~3 次小的模型调用。继续？`)) return;
     try {
@@ -681,14 +748,10 @@ function renderDetail() {
       toast(String(error?.message ?? error), true);
     }
   });
-  el('chat-status').addEventListener('click', async () => {
-    try {
-      const out = await run('status', { chatKey: chat.chatKey }, '状态已读取');
-      el('note').textContent = JSON.stringify(out).slice(0, 600);
-    } catch { /* 已提示 */ }
-  });
+  // 「看任务状态」已并入「维护 ▾ → 自检」的输出，不再单独留按钮
   // 存档备份：自动清档会先备份，这里把备份列出来并支持一键回档（回档本身也会先留一份安全备份）
   el('chat-backups').addEventListener('click', async () => {
+    closeMenus();
     const slot = el('backup-slot');
     slot.innerHTML = '<div class="muted">读取中…</div>';
     try {
@@ -750,10 +813,37 @@ async function load() {
   el('note').textContent = '就绪';
 }
 
-el('banner').addEventListener('click', (event) => {
-  if (!event.target.closest('[data-open-profiles]')) return;
-  void openProfiles().catch((error) => toast(String(error?.message ?? error), true));
+/** 收起所有下拉菜单。面板每次重绘都会换新的菜单节点，靠委托开合，不用逐个绑定。 */
+function closeMenus() {
+  for (const wrap of document.querySelectorAll('.menu-wrap.open')) {
+    wrap.classList.remove('open');
+    const menu = wrap.querySelector('.menu');
+    if (menu) menu.hidden = true;
+  }
+  for (const btn of document.querySelectorAll('[data-menu-toggle]')) btn.setAttribute('aria-expanded', 'false');
+}
+
+// 菜单开合：点按钮开合，点菜单外面或按 Esc 收起。菜单内部的点击不算"点外面"，
+// 否则自检结果刚写出来，点一下空白就被连带收起了。
+document.addEventListener('click', (event) => {
+  const toggle = event.target.closest('[data-menu-toggle]');
+  if (toggle) {
+    const wrap = toggle.closest('.menu-wrap');
+    const menu = wrap && wrap.querySelector('.menu');
+    if (!menu) return;
+    const willOpen = menu.hidden;
+    closeMenus();
+    if (willOpen) {
+      menu.hidden = false;
+      wrap.classList.add('open');
+      toggle.setAttribute('aria-expanded', 'true');
+    }
+    return;
+  }
+  if (event.target.closest('.menu')) return;
+  closeMenus();
 });
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeMenus(); });
 
 el('detail').addEventListener('click', (event) => {
   const btn = event.target.closest('[data-act]');
@@ -773,18 +863,13 @@ el('detail').addEventListener('click', (event) => {
   if (btn && btn.dataset.open !== '1') void expandProf(btn).catch((error) => toast(String(error?.message ?? error), true));
 });
 
-// 勾选状态一变就刷新计数，并把"确认删除 N 条"复位：
-// 选择变了之后原来那个数字就不对了，留着会让人以为只删旧的几条。
+// 勾选状态一变就刷新计数和浮条；上膛态的复位也在 syncCounts 里做
+// （选择变了之后原来那个"确认删除 N 条"就不对了）
 el('detail').addEventListener('change', (event) => {
   if (!event.target.matches('input[data-long],input[data-short]')) return;
   const card = event.target.closest('.member');
   if (!card) return;
   syncCounts(card);
-  for (const btn of card.querySelectorAll('[data-act="long-del"],[data-act="short-del"]')) {
-    delete btn.dataset.armed;
-    btn.classList.remove('danger');
-    btn.textContent = '删除选中';
-  }
 });
 
 // 长期结论「升到画像」：升完直接在他自己的卡里重画，不用整页刷新
@@ -900,16 +985,18 @@ el('detail').addEventListener('click', async (event) => {
   if (btn) void onTraitAction(btn).catch((error) => toast(String(error?.message ?? error), true));
 });
 
-// 手动工具条：立刻提取 / 清理过期短期 / 刷新群名片
-// 这里做存在性判断：浏览器万一缓存了没有 #tools 的旧 index.html，也不能让整个面板脚本崩掉
+// 维护菜单：立刻提取 / 刷新群名片 / 自检（任务状态也并进自检输出）
+// 存在性判断：浏览器万一缓存了没有 #tools 的旧 index.html，也不能让整个面板脚本崩掉
 const toolsHost = el('tools');
 toolsHost && toolsHost.addEventListener('click', async (event) => {
+  event.stopPropagation();   // 菜单内部的点击不冒到 document，否则菜单会被自己立刻收起
   const btn = event.target.closest('[data-tool]');
   if (!btn || btn.disabled) return;
   const tool = btn.dataset.tool;
-  const label = btn.textContent;
+  const title = btn.querySelector('.mi-t');
+  const label = title ? title.textContent : btn.textContent;
   btn.disabled = true;
-  btn.textContent = '执行中…';
+  if (title) title.textContent = '执行中…';
   try {
     if (tool === 'diag') {
       const out = await act('diag', { chatKey: state.activeChat }, { timeout: 30000 });
@@ -920,6 +1007,14 @@ toolsHost && toolsHost.addEventListener('click', async (event) => {
         `累计：已晋升 ${c.promoted ?? 0} · 已过期 ${c.expired ?? 0} · 已清存档 ${c.purged ?? 0}`,
         `提取：${st.autoExtractEnabled ? '开' : '关'}｜每 ${st.intervalHours ?? '?'}h｜攒 ${st.minNew ?? '?'} 条触发｜扫 ${st.scan ?? '?'} 条｜镜像 ${st.mirrorCoreAppend ? '开' : '关'}｜${out.busy ? '正在提取' : '空闲'}${out.backoffUntil ? '｜限流退避中' : ''}`
       ];
+      // 「看任务状态」原来单独占一个按钮，看的其实是同一批数据，并进来就够了
+      try {
+        const job = await act('status', { chatKey: state.activeChat }, { timeout: 20000 });
+        const q = (job && job.queue) || {};
+        lines.push(`任务：${job && job.running ? '进行中' : '空闲'}${q.active ? `｜整理队列剩 ${q.remaining || 0} / ${q.total || 0}，${q.nextInSec || 0}s 后继续` : '｜整理队列空'}`);
+      } catch {
+        lines.push('任务：状态没读出来（不影响上面几行结论）');
+      }
       const rows = (out.chats || []).slice(0, 6).map((x) => `  ${x.chatKey}｜${x.rows} 行｜最新 ${x.newest || '—'}｜上次提取 ${x.lastAutoExtractAt ? stamp(x.lastAutoExtractAt) : '从未'}`);
       if (rows.length) lines.push('会话：', ...rows);
       if (out.lastExtractError) lines.push(`上次提取报错：${out.lastExtractError}`);
@@ -927,8 +1022,9 @@ toolsHost && toolsHost.addEventListener('click', async (event) => {
         ? `结论：长期层 ${c.long} 条，注入链路在跑。`
         : `结论：长期层 0 条 —— 现有的 ${c.short || 0} 条短期和 ${c.traits || 0} 条画像都没转上去，要么没一条攒够门槛，要么整理一次都没跑。`);
       lines.push(`目录：${out.dataDir || ''}`);
+      state.diagText = lines.join('\n');
       const box = el('diag-out');
-      if (box) box.textContent = lines.join('\n');
+      if (box) { box.hidden = false; box.textContent = state.diagText; }
       el('note').textContent = '自检完成';
       toast('自检完成');
     } else if (tool === 'extract-now') {
@@ -949,14 +1045,6 @@ toolsHost && toolsHost.addEventListener('click', async (event) => {
         toast(msg);
         await load().catch(() => {});
       }
-    } else if (tool === 'expire-now') {
-      const out = await act('expire-now', {}, { timeout: 60000 });
-      const removed = Number(out && out.removed) || 0;
-      const prof = Number(out && out.profileRemoved) || 0;
-      const msg = `已清理过期短期 ${removed} 条${prof ? `，档案层 ${prof} 条` : ''}（先写过期留存再移出）`;
-      el('note').textContent = msg;
-      toast(msg);
-      await load().catch(() => {});
     } else if (tool === 'refresh-names') {
       const chatKey = String(state.activeChat || '');
       if (!/^group:\d+$/.test(chatKey)) { toast('只有群聊有群名片：先在左侧选中一个群', true); return; }
@@ -973,7 +1061,8 @@ toolsHost && toolsHost.addEventListener('click', async (event) => {
     toast(String(error?.message ?? error), true);
   } finally {
     btn.disabled = false;
-    btn.textContent = label;
+    if (title) title.textContent = label;
+    if (tool !== 'diag') closeMenus();   // 自检结果要留在菜单里看，别的动作点完就收起
   }
 });
 
