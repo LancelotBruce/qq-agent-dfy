@@ -57,20 +57,48 @@ function New-DirNodeDisk([string]$full, [string]$name) {
   return [pscustomobject]@{ n = $name; t = 'd'; s = $sum; k = $count; c = $children }
 }
 
-# 主用：从 `git ls-tree -r -l HEAD` 取「路径 -> blob 字节数」
-function Get-GitBlobMap([string]$git) {
-  $out = & $git -C $RepoRoot -c core.quotepath=false ls-tree -r -l HEAD 2>$null
-  if ($LASTEXITCODE -ne 0) { throw "git ls-tree 失败：$out" }
-  $map = @{}
-  foreach ($line in @($out)) {
-    if (-not $line) { continue }
-    $tab = $line.IndexOf("`t")
-    if ($tab -lt 0) { continue }
-    $meta = @($line.Substring(0, $tab) -split '\s+' | Where-Object { $_ -ne '' })
-    if ($meta.Count -lt 4) { continue }
-    $map[$line.Substring($tab + 1)] = [int64]$meta[3]
+# 主用：把工作树按「一次 git add -A」的口径塞进临时索引，读每个文件真正的 blob 字节数。
+# 不读 HEAD，是为了让「同一次提交里刚改过的文件」（比如本脚本自己）也按提交后的实际大小计入，
+# 否则文档永远落后一次提交。GIT_INDEX_FILE 指到临时文件，不动仓库真正的暂存区。
+function Get-StagedBlobMap([string]$git) {
+  $tmpIdx = Join-Path ([IO.Path]::GetTempPath()) ('gendocs-' + [guid]::NewGuid().ToString('N') + '.idx')
+  $oldIdx = $env:GIT_INDEX_FILE
+  try {
+    $env:GIT_INDEX_FILE = $tmpIdx
+    & $git -C $RepoRoot -c core.quotepath=false add -A -- . 2>$null | Out-Null
+    $entries = & $git -C $RepoRoot -c core.quotepath=false ls-files -s
+    $paths = @{}
+    $shas = @()
+    foreach ($line in @($entries)) {
+      if (-not $line) { continue }
+      $tab = $line.IndexOf("`t")
+      if ($tab -lt 0) { continue }
+      $meta = @($line.Substring(0, $tab) -split '\s+' | Where-Object { $_ -ne '' })
+      if ($meta.Count -lt 2) { continue }
+      $sha = $meta[1]
+      $paths[$sha] = $line.Substring($tab + 1)
+      $shas += $sha
+    }
+    $sizes = @{}
+    if ($shas.Count -gt 0) {
+      # cat-file 从 stdin 批量读，避免 660+ 次进程启动
+      $batch = $shas | & $git -C $RepoRoot cat-file --batch-check
+      foreach ($line in @($batch)) {
+        if (-not $line) { continue }
+        $f = @($line -split '\s+')
+        if ($f.Count -lt 3) { continue }
+        $sizes[$f[0]] = [int64]$f[2]
+      }
+    }
+    $map = @{}
+    foreach ($sha in $shas) {
+      if ($sizes.ContainsKey($sha)) { $map[$paths[$sha]] = $sizes[$sha] }
+    }
+    return $map
+  } finally {
+    if ($oldIdx) { $env:GIT_INDEX_FILE = $oldIdx } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $tmpIdx) { Remove-Item -LiteralPath $tmpIdx -Force -ErrorAction SilentlyContinue }
   }
-  return $map
 }
 
 function New-TreeFromBlobMap([hashtable]$map) {
@@ -122,10 +150,10 @@ $srcMode = 'disk'
 $root = $null
 if ($Git -and (Test-Path -LiteralPath $Git)) {
   try {
-    $blobMap = Get-GitBlobMap $Git
+    $blobMap = Get-StagedBlobMap $Git
     if ($blobMap.Count -gt 0) { $root = New-TreeFromBlobMap $blobMap; $srcMode = 'git' }
   } catch {
-    Write-Warning ("取 Git 树失败，退回扫描工作树：" + $_.Exception.Message)
+    Write-Warning ("按提交口径取 blob 大小失败，退回扫描工作树：" + $_.Exception.Message)
   }
 }
 if (-not $root) { $root = New-DirNodeDisk $RepoRoot 'qq-agent-dfy' }
