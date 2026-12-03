@@ -46,7 +46,7 @@ QQ Agent 是一套「薄内核 + 全插件」架构的 QQ 机器人桌面端：E
 |---|---|---|---|
 | `resources/app/` | 约 520 | 上游内核源码快照（对应安装根的 `resources\app`） | 只有改内核才动 |
 | `extensions/` | 127 | 15 个插件 + 3 个技能（实际启用位置） | 日常改插件就在这里 |
-| `tools/` | 1 | `pack-split.ps1`，核心 / 插件 / 单插件三种打包 | 改打包规则才动 |
+| `tools/` | 3 | `pack-split.ps1` 打包、`apply-package.ps1` 安全覆盖安装、`apply-package.keep.json` 运行期保留规则 | 改打包 / 安装规则才动 |
 | `docs/` | 2 | 自动生成的目录树与可视化页 | 每次提交后重生成，不用手改 |
 
 根目录只放 `README.md`、`LICENSE`、`NOTICE`、`.gitignore` 四份文件，不放别的东西；插件自带的 `README.md` / `CHANGELOG.md` 留在各自插件目录里，跟插件一起走。内核内部结构：
@@ -165,6 +165,24 @@ resources/app/
 
 安装顺序：先把运行时包解压到一个目录，再把应用包解压到**同一目录**（覆盖 `resources/app`），最后把插件包解压到**同一目录**（包内已保留 `extensions/` 层级）。三者都不含协议端、账号、聊天记录与任何个人数据。
 
+### 覆盖安装与旧文件清理
+
+直接解压覆盖只会“只增不删”：旧版插件里的 `c.js`、`*.bak`、已经下架的整个插件目录，都会一直留在 `extensions/plugins/` 里。多数文件没人 import 只是脏；但扫目录自动注册的插件会把 `lib/*.js` 全量加载，残留文件可能被当成现行代码跑，出现同一功能两份实现、加载旧逻辑或面板多一个失效页。
+
+插件包和单插件包现在都在包根带一份 `__manifest__.json`：当前版本全部文件（含大小与 SHA256）、本版相对上一发布 tag 删掉的文件、整插件下架列表。安装时不要直接解压覆盖，走：
+
+```powershell
+# 默认 dry-run：只打印将复制、将隔离、将保留的文件，不改任何东西
+pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-0.5.1-dfy.2-extensions-20261203.zip -Target D:\desktop\怀瑾\程序\QQAgent-0.5.1
+
+# 确认无误后再真正执行
+pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-0.5.1-dfy.2-extensions-20261203.zip -Target D:\desktop\怀瑾\程序\QQAgent-0.5.1 -Apply
+```
+
+脚本以**包内实际文件**为准扫描目标插件目录：包内没有、目标多出来的文件不直接删，移到 `_install-backup/<时间戳>/`；`config.json`、`data/**`、`*.local.json`、`.env`、`node_modules/**` 默认保留，规则在 `tools/apply-package.keep.json`。清单里的 `removedPlugins` 整目录移入备份。单插件包同样适用，把 `-Package` 换成对应的单插件 zip 即可。
+
+打包时 `tools/pack-split.ps1` 会自动生成清单，并在输出目录留一份 `*.manifest.json` 和 `*.deletions.md`，Release 正文的“本次删除 / 下架”直接贴后者。默认用 `git describe --tags --abbrev=0 HEAD^` 找上一发布 tag；要指定基准就加 `-PrevRef v0.5.1-dfy.2`。
+
 ### 单插件包
 
 每个插件另有一个独立小包，只更新某一个插件时不必拿整个插件合集：
@@ -227,3 +245,4 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-12-03：插件侧一轮「审查收尾」与新增。`ai-flavor` **1.0.4**：`rewriteText` 刷屏不再卡 8 次上限（改成扫到没有为止，十连刷屏 10/10 全换）、引用包裹（`「」`「（）」「《》」）不再被误判成句中夹带、写明「say 不许是另一条 banned」的双路径不变量。`memory-plus` **2.14.2**：命中已有长期时先落别名再返回 duplicate、转正改「先写长期成功再删原料」（写失败不再两头落空）、提示词旧层长期条数统一钳到 5 条、`applyToMessages` 不上时打日志、`resolveMember` 不再把「玩家10086」这类昵称当 QQ 号、`promote_impression` 文案与真实行为对齐。
 - 2026-12-03：`fish-find-chicken` **1.3.1** 修提示词双写与 `available` 停用语义；`sticker-steal` **5.5.9 / 5.5.10**：指引死路、描述脱节、版本漂移、关闭开关显式化，挑图热路径去掉对全库的 `statSync`；`topic-ledger` **1.3.7 / 1.3.8**：截断索引、编号歧义、描述漂移、补录上限，以及两个「链迟迟不整理」的闸口补日志；`xhh-post` **1.0.12** 只标注真压缩、发图拿不到通道时告警。
 - 2026-12-03：新增插件 `music-link-voice` **1.1.0**——群里出现酷狗 / QQ音乐 / 网易云 / 酷我的歌曲链接就转成一条 QQ 语音条（`before-incoming` 直接 skip，模型不介入），另有「/点歌 歌名」与模型工具 `music_voice`；取链走 Q音 `musicu.fcg` 的 `vkey` 接口、按歌名与歌手打分配对、平台拒收超长语音时自动退 180/120/60/30 秒，无会员 Cookie 只能拿免费歌。插件数由 14 增至 **15**，仍不含 `dfy-chronicle`（仓库侧保持脱敏子集）。
+- 2026-12-03：打包 / 安装补「覆盖不删旧文件」的兜底。`tools/pack-split.ps1` 给插件包与单插件包生成 `__manifest__.json`（当前文件 + 大小 + SHA256、本版相对上一发布 tag 的 `deleted`、`removedPlugins`），并输出 `*.manifest.json` 与 `*.deletions.md`；新增 `tools/apply-package.ps1`（默认 dry-run，`-Apply` 才执行），按包内文件清单扫描目标插件目录，包外旧文件移到 `_install-backup/<时间戳>/` 而不是删除，`config.json` / `data/**` / `*.local.json` / `node_modules/**` 由 `tools/apply-package.keep.json` 保护。README 补「覆盖安装与旧文件清理」一节。

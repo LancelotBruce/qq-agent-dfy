@@ -3,7 +3,7 @@
 # 用法（在仓库根目录跑）：
 #   pwsh tools/pack-split.ps1                    # 全部：核心包 + 插件合集包 + 每个插件单独包
 #   pwsh tools/pack-split.ps1 -Only plugins      # 只重打插件合集包（日常更新走这个）
-#   pwsh tools/pack-split.ps1 -Only single       # 只打每个插件的单独包（14 个小 zip）
+#   pwsh tools/pack-split.ps1 -Only single       # 只打每个插件的单独包（15 个小 zip）
 #   pwsh tools/pack-split.ps1 -Only core         # 只打核心包（换内核/换版本时才用）
 #
 # 前置：核心包需要一个解包好的 QQ Agent 目录（默认取 ../release-build/QQAgent-0.5.1-win64，
@@ -14,8 +14,11 @@ param(
   [string]$CoreSrc = '',
   [string]$PlugSrc = '',
   [string]$OutDir  = '',
-  [string]$Version = '0.5.1-dfy',
-  [switch]$SplitCore
+  [string]$Version = '0.5.1-dfy.2',
+  [switch]$SplitCore,
+  [string]$PrevRef = '',
+  [switch]$NoManifest,
+  [string]$GitExe = ''
 )
 
 $RepoRoot = Split-Path $PSScriptRoot -Parent
@@ -28,7 +31,15 @@ New-Item -ItemType Directory -Force $OutDir | Out-Null
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-function New-ZipFromFiles([string]$zipPath, [string]$root, [string[]]$files) {
+# Git 只用于算“本版相对上一发布 tag 删了哪些文件”；没有 git / 没有 tag 时清单仍会生成，只是 deleted 为空。
+$Git = $GitExe
+if (-not $Git) {
+  $candidate = 'D:\DevTools\Git\cmd\git.exe'
+  if (Test-Path -LiteralPath $candidate) { $Git = $candidate }
+  else { $cmd = Get-Command git -ErrorAction SilentlyContinue; if ($cmd) { $Git = $cmd.Source } }
+}
+
+function New-ZipFromFiles([string]$zipPath, [string]$root, [string[]]$files, [string]$manifestJson = '') {
   if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
   $fs = [IO.File]::Create($zipPath)
   try {
@@ -44,8 +55,100 @@ function New-ZipFromFiles([string]$zipPath, [string]$root, [string[]]$files) {
           try { $src.CopyTo($es) } finally { $src.Dispose() }
         } finally { $es.Dispose() }
       }
+      if ($manifestJson) {
+        $entry = $zip.CreateEntry('__manifest__.json', [IO.Compression.CompressionLevel]::Optimal)
+        $entry.LastWriteTime = Get-Date
+        $es = $entry.Open()
+        try {
+          $bytes = [Text.UTF8Encoding]::new($false).GetBytes($manifestJson)
+          $es.Write($bytes, 0, $bytes.Length)
+        } finally { $es.Dispose() }
+      }
     } finally { $zip.Dispose() }
   } finally { $fs.Dispose() }
+}
+
+function Get-GitDeletions([string]$Ref) {
+  if (-not $Ref -or -not $Git -or -not (Test-Path -LiteralPath $Git)) { return @() }
+  $out = & $Git -C $RepoRoot -c core.quotepath=false diff --name-status "$Ref..HEAD" -- extensions 2>$null
+  if ($LASTEXITCODE -ne 0) { return @() }
+  $paths = @()
+  foreach ($line in @($out)) {
+    $parts = $line -split "`t"
+    if ($parts.Count -lt 2) { continue }
+    if ($parts[0] -match '^D') { $paths += $parts[1] }
+    elseif ($parts[0] -match '^R' -and $parts.Count -ge 3) { $paths += $parts[1] }
+  }
+  return $paths
+}
+
+function Get-PluginRecord([System.IO.DirectoryInfo]$Dir, [string]$Root, [hashtable]$DeletedMap) {
+  $manifest = Join-Path $Dir.FullName 'plugin.json'
+  $ver = 'unknown'
+  if (Test-Path -LiteralPath $manifest) {
+    try { $ver = (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).version } catch { $ver = 'unknown' }
+  }
+  $files = @(Get-ChildItem -LiteralPath $Dir.FullName -Recurse -File | Where-Object {
+    $_.Name -notmatch '\.bak($|-|\.)' -and $_.Name -notmatch '\.previous$' -and $_.Name -ne '__manifest__.json'
+  })
+  $entries = @()
+  foreach ($f in $files) {
+    $rel = $f.FullName.Substring($Root.Length + 1).Replace('\', '/')
+    $entries += [ordered]@{
+      path = $rel
+      size = [int64]$f.Length
+      sha256 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLower()
+    }
+  }
+  $deleted = @()
+  if ($DeletedMap.ContainsKey($Dir.Name)) { $deleted = @($DeletedMap[$Dir.Name] | Sort-Object -Unique) }
+  return [ordered]@{
+    version = $ver
+    files = @($entries | Sort-Object { $_.path })
+    deleted = $deleted
+  }
+}
+
+function New-ManifestJson([string]$Kind, $Records, [string[]]$Removed, [string]$Ref) {
+  $obj = [ordered]@{
+    schema = 1
+    kind = $Kind
+    version = $Version
+    generatedAt = (Get-Date).ToString('o')
+    prevRef = $Ref
+    plugins = $Records
+    removedPlugins = @($Removed | Sort-Object -Unique)
+  }
+  return ($obj | ConvertTo-Json -Depth 12)
+}
+
+function New-DeletionNotes($Records, [string[]]$Removed, [string]$Ref) {
+  $lines = @('# 本次删除 / 下架（自动生成）', '')
+  if ($Ref) { $lines += "对比基准：``$Ref``"; $lines += '' }
+  $deleted = @()
+  foreach ($id in $Records.Keys) {
+    foreach ($p in @($Records[$id].deleted)) { $deleted += "- ``$p``" }
+  }
+  if ($deleted.Count -eq 0) { $lines += '删除文件：无。' }
+  else { $lines += '删除文件：'; $lines += $deleted }
+  $lines += ''
+  if ($Removed.Count -eq 0) { $lines += '下架插件：无。' }
+  else { $lines += '下架插件：'; $Removed | Sort-Object -Unique | ForEach-Object { $lines += "- ``$_``" } }
+  return ($lines -join "`n")
+}
+
+$prevRef = $PrevRef
+if (-not $NoManifest -and -not $prevRef -and $Git -and (Test-Path -LiteralPath $Git)) {
+  $prevRef = (& $Git -C $RepoRoot describe --tags --abbrev=0 HEAD^ 2>$null | Select-Object -First 1)
+}
+$deletedPaths = Get-GitDeletions $prevRef
+$deletedMap = @{}
+foreach ($p in @($deletedPaths)) {
+  if ($p -match '^extensions/plugins/([^/]+)/') {
+    $id = $Matches[1]
+    if (-not $deletedMap.ContainsKey($id)) { $deletedMap[$id] = @() }
+    $deletedMap[$id] += $p
+  }
 }
 
 if ($Only -in @('all','core')) {
@@ -83,15 +186,35 @@ if ($Only -in @('all','core')) {
 if ($Only -in @('all','plugins')) {
   if (-not (Test-Path $PlugSrc)) { throw "插件源不存在：$PlugSrc" }
   $all = Get-ChildItem $PlugSrc -Recurse -File | Where-Object {
-    $_.Name -notmatch '\.bak($|-|\.)' -and $_.Name -notmatch '\.previous$'
+    $_.Name -notmatch '\.bak($|-|\.)' -and $_.Name -notmatch '\.previous$' -and $_.Name -ne '__manifest__.json'
   }
   $zip = Join-Path $OutDir "QQAgent-$Version-extensions-$stamp.zip"
   # 以 extensions 上级为根，包内保留 extensions/plugins、extensions/skills 结构，解压即覆盖
   $root = Split-Path $PlugSrc -Parent
-  New-ZipFromFiles $zip $root $all.FullName
+  $manifestJson = ''
+  if (-not $NoManifest) {
+    $PluginsDir = Join-Path $PlugSrc 'plugins'
+    $records = [ordered]@{}
+    foreach ($dir in Get-ChildItem -LiteralPath $PluginsDir -Directory) {
+      $records[$dir.Name] = Get-PluginRecord $dir $root $deletedMap
+    }
+    $removed = @()
+    foreach ($id in $deletedMap.Keys) {
+      if (-not (Test-Path -LiteralPath (Join-Path $PluginsDir $id))) { $removed += $id }
+    }
+    $manifestJson = New-ManifestJson 'extensions' $records $removed $prevRef
+    $manifestPath = Join-Path $OutDir "QQAgent-$Version-extensions-$stamp.manifest.json"
+    [IO.File]::WriteAllText($manifestPath, $manifestJson, [Text.UTF8Encoding]::new($false))
+    $notesPath = Join-Path $OutDir "QQAgent-$Version-extensions-$stamp.deletions.md"
+    [IO.File]::WriteAllText($notesPath, (New-DeletionNotes $records $removed $prevRef), [Text.UTF8Encoding]::new($false))
+  }
+  New-ZipFromFiles $zip $root $all.FullName $manifestJson
   $mb = [math]::Round((Get-Item $zip).Length/1MB,1)
   $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
   "插件包 $zip  $mb MB  $($all.Count) 个文件  sha256=$sha"
+  if ($manifestJson) {
+    "包内清单：__manifest__.json  |  包外副本：$manifestPath  |  删除清单：$notesPath"
+  }
 }
 
 if ($Only -in @('all','single')) {
@@ -109,10 +232,16 @@ if ($Only -in @('all','single')) {
       $ver = (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).version
     }
     $files = Get-ChildItem -LiteralPath $dir.FullName -Recurse -File | Where-Object {
-      $_.Name -notmatch '\.bak($|-|\.)' -and $_.Name -notmatch '\.previous$'
+      $_.Name -notmatch '\.bak($|-|\.)' -and $_.Name -notmatch '\.previous$' -and $_.Name -ne '__manifest__.json'
     }
     $zip = Join-Path $oneDir ("QQAgent-dfy-plugin-{0}-{1}-{2}.zip" -f $dir.Name, $ver, $stamp)
-    New-ZipFromFiles $zip $root $files.FullName
+    $manifestJson = ''
+    if (-not $NoManifest) {
+      $records = [ordered]@{}
+      $records[$dir.Name] = Get-PluginRecord $dir $root $deletedMap
+      $manifestJson = New-ManifestJson 'single' $records @() $prevRef
+    }
+    New-ZipFromFiles $zip $root $files.FullName $manifestJson
     $kb = [math]::Round((Get-Item $zip).Length/1KB,0)
     $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
     $rows += [pscustomobject]@{

@@ -1,0 +1,11 @@
+{
+  "note": "覆盖安装时保留的运行期文件，路径相对插件根目录。不要删 config.json、data/、本机覆盖配置和依赖目录。",
+  "patterns": [
+    "config.json",
+    "data/**",
+    "*.local.json",
+    "*.local",
+    ".env",
+    "node_modules/**"
+  ]
+}
