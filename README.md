@@ -103,7 +103,7 @@ resources/app/
 
 | 技能 | 版本 | 作用 |
 |---|---|---|
-| deepseek-balance | 1.10.4 | 查 API 账户余额与当日用量：有公开余额接口的直接查（DeepSeek / 硅基流动 / OpenRouter / Kimi），没接口的平台按本地账本记，未登记的平台自动探一次；数据目录按安装标记 `runtimeDataDirectory` 解析、支持多主人号、同平台 10 分钟缓存 |
+| deepseek-balance | 1.10.5 | 查 API 账户余额与当日用量：有公开余额接口的直接查（DeepSeek / 硅基流动 / OpenRouter / Kimi），没接口的平台按本地账本记，未登记的平台自动探一次；数据目录按安装标记 `runtimeDataDirectory` 解析、支持多主人号、同平台 10 分钟缓存 |
 | memory-recall | 1.1.5 | 按关键词与日期检索长期记忆块，支持「前天下午」这类相对时间 |
 | persona-detail | 1.2.4 | 人设细节档案按需调取，新环境可用 `bootstrap_persona_detail` 从角色卡自举拆分 |
 
@@ -307,3 +307,4 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-12-03：远端仓库整理——旧 Release `v0.5.1-dfy.1`（18 附件 / 165 MB，含已下架 `at-identity`）下线并归档；`v0.5.1-dfy.2` 删掉 6 个被同版本号取代的旧插件包，插件合集包重打成 `QQAgent-0.5.1-dfy.2-extensions-20261203.zip`（15 个插件全部为当前版本、带 `__manifest__.json`），Release 正文同步改口径；`master` 分支强制对齐 `main`（`0ae9641`），旧线归档为 bundle。远端此后只有一条稳定分支。
 - 2026-12-03：「运行方式」不再引用已下线的便携包，改为 `v0.5.1-dfy.2` 三包分发 + 启动器一条命令；仓库简介同步改为 15 个插件与分包说明。`docs/` 两份目录文档改由 `tools/gen-docs.ps1` 生成，口径写进文件头（Git 树 N 个文件，表内 N−2 为排除两份文档自身），可视化页的 `release` 元信息同步到 `v0.5.1-dfy.2`。
 - 2026-12-03：`deepseek-balance` 回灌 **1.10.4**——把本地机的五项环境适配参数化：数据目录按安装标记 `runtimeDataDirectory` → 插件配置 `dataDirectory` → 环境变量 → `data-v05/data` 回退，显式路径无效直接报错；主人判定支持 `ownerQQ` / `ownerQq` / `adminIds` 多号；无接口平台走本地账本、域名映射中文名、1% 以下保留两位；DeepSeek 余额客户端改为进程内单例，第二次查询走 10 分钟缓存不打接口。`setup.ps1` 同步补 `-Action marker`（按运行实例重写标记，外部数据目录记 `runtimeDataDirectory`，`dataDirectory` 保持 core 可接受相对路径）与严格标记校验（缺失/解析失败/关键字段为空都算问题）；文本类文件 verify 改为统一换行后比哈希，`-StrictBytes` 保留字节级严格比较。
+- 2026-12-03：`deepseek-balance` 升到 **1.10.5**——只改技能介绍文案（把说明对齐 1.10.4 的实际行为：多主人号、数据目录解析顺序、同平台缓存），不动任何代码；bump 版本号是为了避免「内容变了、版本号没变」，README 技能表与 `plugin.json` 随手同步。
