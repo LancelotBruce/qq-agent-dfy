@@ -14,12 +14,14 @@
 #   pwsh tools/install/setup.ps1 -Action update   -Source <小包目录> -DryRun   # 先预览：删什么、装什么
 #   pwsh tools/install/setup.ps1 -Action download -Tag v0.5.1-dfy.2            # 从 Release 拉最新小包
 #   pwsh tools/install/setup.ps1 -Action launch                               # 启动并等控制台起来
+#   pwsh tools/install/setup.ps1 -Action marker                               # 按运行实例重写安装标记
+#   pwsh tools/install/setup.ps1 -Action verify                               # 完整性自检（含标记校验）
 #
 # 小包目录里放：core-runtime / core-app / extensions 三个主包 + QQAgent-dfy-plugin-*.zip 单插件包。
 # 更新时只装「目录里有的」组件，其它组件保持原样；-PrunePlugins 才会删除目录里已不存在的插件。
 
 param(
-  [ValidateSet('menu','install','update','download','launch','status','verify','adopt')]
+  [ValidateSet('menu','install','update','download','launch','status','verify','adopt','marker')]
   [string]$Action = 'menu',
   [string]$Target = '',
   [string]$Source = '',
@@ -29,6 +31,7 @@ param(
   [switch]$Force,
   [switch]$DryRun,
   [switch]$DeepHash,
+  [switch]$StrictBytes,
   [switch]$FailOnIssue
 )
 
@@ -96,10 +99,30 @@ function Get-DataDirName([string]$target) {
   if (Test-Path -LiteralPath $p) {
     try {
       $j = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json
-      if ($j.dataDirectory) { return $j.dataDirectory }
+      if ($j.runtimeDataDirectory) { return [string]$j.runtimeDataDirectory }
+      if ($j.dataDirectory) { return [string]$j.dataDirectory }
     } catch { }
   }
   return 'data-v05'
+}
+
+function Resolve-InstallPath([string]$root, [string]$value) {
+  $raw = [string]$value
+  if (-not $raw) { return '' }
+  if ([IO.Path]::IsPathRooted($raw)) { return [IO.Path]::GetFullPath($raw) }
+  return [IO.Path]::GetFullPath((Join-Path $root $raw))
+}
+
+function Get-RuntimeInstallInfo([string]$root) {
+  try {
+    $s = Invoke-RestMethod -Uri 'http://127.0.0.1:3210/api/status' -TimeoutSec 5
+    if ($s -and $s.dataDir) {
+      return @{ dataDir = [IO.Path]::GetFullPath([string]$s.dataDir); version = [string]$s.version; source = 'api/status' }
+    }
+  } catch { }
+  $envDir = [string]$env:QQ_AGENT_DATA_DIR
+  if ($envDir) { return @{ dataDir = [IO.Path]::GetFullPath($envDir); version = ''; source = 'QQ_AGENT_DATA_DIR' } }
+  return $null
 }
 
 # ---------------------------------------------------------------- 小包识别
@@ -712,10 +735,97 @@ function Invoke-Adopt {
   Say "  这是磁盘现状快照，没有改动、也没有补装任何文件；之后 -Action verify 会按它查文件少没少、被改没改。" 'DarkGray'
 }
 
+# ---------------------------------------------------------------- 修复安装标记（marker）
+
+function Invoke-Marker {
+  $root = $Target
+  if (-not (Test-Path -LiteralPath $root)) { throw "安装目录不存在：$root" }
+  $info = Get-RuntimeInstallInfo $root
+  if (-not $info -or -not $info.dataDir) { throw "拿不到运行实例的数据目录（控制台未启动且没有 QQ_AGENT_DATA_DIR）。先启动实例，或设置环境变量后再跑。" }
+  if (-not (Test-Path -LiteralPath $info.dataDir)) { throw ("运行实例的数据目录不存在：" + $info.dataDir) }
+
+  $markerPath = Join-Path $root '.qq-agent-install.json'
+  $old = $null
+  $oldRaw = ''
+  $oldInstalledAt = ''
+  if (Test-Path -LiteralPath $markerPath) {
+    try {
+      $oldRaw = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8
+      $old = $oldRaw | ConvertFrom-Json
+      $m = [regex]::Match($oldRaw, '"installedAt"\s*:\s*"([^"]*)"')
+      if ($m.Success) { $oldInstalledAt = $m.Groups[1].Value }
+    }
+    catch { throw ("现有安装标记解析失败，先备份再修：" + $_.Exception.Message) }
+  }
+
+  # core 的 src/install/state.js 只接受安装目录内的相对路径；外部数据目录单独记在 runtimeDataDirectory。
+  $oldDataDir = if ($old -and $old.dataDirectory) { [string]$old.dataDirectory } else { '' }
+  $coreSafeData = if ($oldDataDir -and -not [IO.Path]::IsPathRooted($oldDataDir) -and -not $oldDataDir.Contains(':')) { $oldDataDir } else { 'data-v05' }
+  $rootFull = [IO.Path]::GetFullPath($root).TrimEnd('\')
+  if ($info.dataDir.StartsWith($rootFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    $coreSafeData = $info.dataDir.Substring($rootFull.Length + 1).Replace('\', '/')
+  }
+
+  $oldExt = if ($old -and $old.extensionDirectory) { [string]$old.extensionDirectory } else { 'extensions' }
+  if (-not $oldExt -or [IO.Path]::IsPathRooted($oldExt) -or $oldExt.Contains(':')) { $oldExt = 'extensions' }
+
+  $version = if ($info.version) { $info.version } elseif ($old -and $old.version) { [string]$old.version } else { '' }
+  if (-not $version) {
+    try { $version = [string]((Get-Content -LiteralPath (Join-Path $root 'resources\app\package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version) } catch { $version = 'unknown' }
+  }
+
+  $new = [ordered]@{
+    schema                    = if ($old -and $old.schema) { $old.schema } else { 1 }
+    version                   = $version
+    dataDirectory             = $coreSafeData
+    runtimeDataDirectory      = $info.dataDir
+    runtimeDataDirectorySource = $info.source
+    extensionDirectory        = $oldExt
+    legacyMigration           = if ($old -and $old.legacyMigration) { [string]$old.legacyMigration } else { 'accepted' }
+    installedAt               = if ($oldInstalledAt) { $oldInstalledAt } elseif ($old -and $old.installedAt) { [string]$old.installedAt } else { (Get-Date).ToString('o') }
+    sourceVersion             = if ($old -and $old.sourceVersion) { [string]$old.sourceVersion } else { '' }
+    markerRepairedAt          = (Get-Date).ToString('o')
+  }
+
+  Say ""
+  Say ("修复安装标记：" + $markerPath) 'White'
+  Say ("  运行实例数据目录：" + $info.dataDir + "（" + $info.source + "）") 'Gray'
+  Say ("  core dataDirectory：" + $coreSafeData + "（保持安装目录内相对路径，避免启动校验拒绝）") 'Gray'
+  Say ("  扩展目录：" + $oldExt) 'Gray'
+  if ($DryRun) { Say "  [预览] 未写入" 'Yellow'; return }
+  $new | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $markerPath -Encoding UTF8
+  Say "  已写入。下次 verify 会按 runtimeDataDirectory 认数据目录。" 'Green'
+}
+
 # ---------------------------------------------------------------- 完整性自检
 
 function Test-FileAt([string]$rel) {
   return (Test-Path -LiteralPath (Join-Path $Target ($rel.Replace('/', '\'))))
+}
+
+function Get-NormalizedTextHash([string]$text) {
+  $norm = $text.Replace("`r`n", "`n").Replace("`r", "`n")
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($norm)
+    return (($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join '')
+  } finally { $sha.Dispose() }
+}
+
+function Get-LocalTextHash([string]$path) {
+  return (Get-NormalizedTextHash ([IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)))
+}
+
+function Get-ZipTextHash([string]$zipPath, [string]$rel) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+  $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
+  try {
+    $name = $rel.Replace('\', '/')
+    $entry = $zip.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq $name } | Select-Object -First 1
+    if (-not $entry) { return '' }
+    $reader = [IO.StreamReader]::new($entry.Open(), [Text.Encoding]::UTF8)
+    try { return (Get-NormalizedTextHash $reader.ReadToEnd()) } finally { $reader.Dispose() }
+  } finally { $zip.Dispose() }
 }
 
 function Get-StateFileMap($state) {
@@ -763,7 +873,7 @@ function Invoke-Verify {
     @{ p = $dataDir;                     need = $false; name = ($dataDir + '（运行期数据）') }
   )
   foreach ($s in $struct) {
-    if (Test-Path -LiteralPath (Join-Path $root $s.p)) {
+    if (Test-Path -LiteralPath (Resolve-InstallPath $root $s.p)) {
       Say ("  [OK] " + $s.name) 'Green'; $ok++
     } elseif ($s.need) {
       Say ("  [!] 缺 " + $s.name) 'Red'; $bad++; $problems += ("缺 " + $s.name)
@@ -832,18 +942,43 @@ function Invoke-Verify {
     }
   }
 
-  # 数据目录口径：.qq-agent-install.json
+  # 数据目录口径：.qq-agent-install.json（缺失/解析失败/关键字段为空都算问题）
   $instJson = Join-Path $root '.qq-agent-install.json'
   if (Test-Path -LiteralPath $instJson) {
     try {
       $ij = Get-Content -LiteralPath $instJson -Raw -Encoding UTF8 | ConvertFrom-Json
-      if ($ij.dataDirectory) {
-        if (Test-Path -LiteralPath (Join-Path $root $ij.dataDirectory)) { Say ("  [OK] 安装标记里的 dataDirectory=" + $ij.dataDirectory + "，目录在") 'Green'; $ok++ }
-        else { Say ("  [!] 安装标记里的 dataDirectory=" + $ij.dataDirectory + "，但目录不在") 'Red'; $bad++; $problems += ('数据目录不存在：' + $ij.dataDirectory) }
+      if (-not $ij) { throw '安装标记为空' }
+      $dataValue = [string]$ij.dataDirectory
+      $extValue = [string]$ij.extensionDirectory
+      $runtimeValue = [string]$ij.runtimeDataDirectory
+
+      if (-not $dataValue) {
+        Say "  [!] 安装标记的 dataDirectory 为空" 'Red'; $bad++; $problems += '安装标记 dataDirectory 为空'
       }
-    } catch { Say ("  [-] .qq-agent-install.json 解析失败：" + $_.Exception.Message) 'DarkYellow'; $warn++ }
+      if (-not $extValue) {
+        Say "  [!] 安装标记的 extensionDirectory 为空（会导致扩展根回退到 resources/app）" 'Red'; $bad++; $problems += '安装标记 extensionDirectory 为空'
+      } else {
+        $extPath = Resolve-InstallPath $root $extValue
+        if (Test-Path -LiteralPath $extPath) { Say ("  [OK] 安装标记 extensionDirectory=" + $extValue) 'Green'; $ok++ }
+        else { Say ("  [!] 安装标记 extensionDirectory=" + $extValue + "，但目录不在") 'Red'; $bad++; $problems += ('扩展目录不存在：' + $extValue) }
+      }
+
+      if ($runtimeValue) {
+        $runtimePath = Resolve-InstallPath $root $runtimeValue
+        if (Test-Path -LiteralPath $runtimePath) { Say ("  [OK] 运行数据目录=" + $runtimeValue + "（" + $ij.runtimeDataDirectorySource + "）") 'Green'; $ok++ }
+        else { Say ("  [!] 运行数据目录=" + $runtimeValue + "，但目录不在") 'Red'; $bad++; $problems += ('运行数据目录不存在：' + $runtimeValue) }
+      } elseif ($dataValue) {
+        $dataPath = Resolve-InstallPath $root $dataValue
+        if (Test-Path -LiteralPath $dataPath) { Say ("  [OK] 安装标记 dataDirectory=" + $dataValue + "，目录在") 'Green'; $ok++ }
+        else { Say ("  [!] 安装标记 dataDirectory=" + $dataValue + "，但目录不在") 'Red'; $bad++; $problems += ('数据目录不存在：' + $dataValue) }
+      }
+    } catch {
+      Say ("  [!] .qq-agent-install.json 解析失败：" + $_.Exception.Message) 'Red'
+      $bad++; $problems += '安装标记解析失败'
+    }
   } else {
-    Say "  [-] 没有 .qq-agent-install.json，数据目录按默认 data-v05 处理" 'DarkGray'
+    Say "  [!] 没有 .qq-agent-install.json：扩展根会回退，不能静默放行" 'Red'
+    $bad++; $problems += '安装标记缺失'
   }
 
   # ---- 3. 小包版本 vs 已装版本（防降级）
@@ -909,8 +1044,18 @@ function Invoke-Verify {
           if (-not $rel) { continue }
           if (-not (Test-FileAt $rel)) { $missingList += $rel; continue }
           $dest = Join-Path $root ($rel.Replace('/', '\'))
-          if ($f.size -and (Get-Item -LiteralPath $dest).Length -ne [int64]$f.size) {
-            $sizeBad += ("{0}（声明 {1}，实际 {2}）" -f $rel, $f.size, (Get-Item -LiteralPath $dest).Length)
+          $actualSize = (Get-Item -LiteralPath $dest).Length
+          if ($f.size -and $actualSize -ne [int64]$f.size) {
+            $isText = $rel -match '\.(js|json|md|ps1|html|css)$'
+            if ($isText -and -not $StrictBytes) {
+              $localHash = Get-LocalTextHash $dest
+              $zipHash = Get-ZipTextHash $p.Path $rel
+              if ($localHash -and $zipHash -and $localHash -eq $zipHash) {
+                $sumOk++
+                continue
+              }
+            }
+            $sizeBad += ("{0}（声明 {1}，实际 {2}）" -f $rel, $f.size, $actualSize)
             continue
           }
           if ($DeepHash -and $f.sha256) {
@@ -921,6 +1066,9 @@ function Invoke-Verify {
         }
       }
     }
+    $missingList = @($missingList | Select-Object -Unique)
+    $sizeBad = @($sizeBad | Select-Object -Unique)
+    $hashBad = @($hashBad | Select-Object -Unique)
     if ($sumOk -eq 0 -and $missingList.Count -eq 0 -and $sizeBad.Count -eq 0 -and $hashBad.Count -eq 0) {
       Say "  [-] 没读到任何清单文件（这批包可能是加清单之前打的，重打一次才带校验信息）" 'DarkYellow'
       $warn++
@@ -1082,6 +1230,7 @@ function Invoke-Menu {
     Say "  5  检查现状"
     Say "  6  完整性自检（扫结构 / 清单 / 插件）"
     Say "  7  以现有安装建档（adopt，只登记不动文件）"
+    Say "  8  修复安装标记（marker，按运行实例重写）"
     Say "  0  退出"
     $ans = Read-Host "选择"
     switch ($ans) {
@@ -1092,6 +1241,7 @@ function Invoke-Menu {
       '5' { $Action = 'status'; Invoke-Status }
       '6' { $Action = 'verify'; Invoke-Verify }
       '7' { $Action = 'adopt'; Invoke-Adopt }
+      '8' { $Action = 'marker'; Invoke-Marker }
       '0' { return }
       default { Say "没有这个选项" 'Yellow' }
     }
@@ -1113,6 +1263,7 @@ try {
     'status'   { Invoke-Status }
     'verify'   { Invoke-Verify }
     'adopt'    { Start-Log $Target; Invoke-Adopt }
+    'marker'   { Start-Log $Target; Invoke-Marker }
   }
 } catch {
   Say ""

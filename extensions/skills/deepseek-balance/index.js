@@ -40,32 +40,96 @@ let cfg = () => ({});
 let log = () => {};
 let warn = () => {};
 
-// ── 数据根定位（0.5 与 0.4 目录层数不同，向上最多 8 层找带 config.json 的 data 根） ──
+// ── 数据根定位（按安装标记 → 插件配置 → data-v05/data 回退，不写死机器路径） ──
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
+function installRoot() {
+  return path.resolve(HERE, '..', '..', '..');
+}
+
+function readInstallMarker() {
+  let dir = HERE;
+  for (let i = 0; i < 8; i++) {
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+    const markerPath = path.join(dir, '.qq-agent-install.json');
+    if (!fs.existsSync(markerPath)) continue;
+    try {
+      return { root: dir, json: JSON.parse(fs.readFileSync(markerPath, 'utf8').replace(/^\uFEFF/, '')) };
+    } catch (error) {
+      throw new Error(`安装标记无法解析：${markerPath}（${error.message}）`);
+    }
+  }
+  return null;
+}
+
+function resolveDataPath(root, value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  return path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw);
+}
+
+function assertDataDir(dir, source) {
+  if (!dir) return '';
+  if (fs.existsSync(path.join(dir, 'config.json'))) return dir;
+  throw new Error(`dataDirectory 指向的目录不存在或缺少 config.json：${dir}（来源：${source}）`);
+}
+
 function locateDataDir() {
+  const pluginConfig = cfg() || {};
+  const marker = readInstallMarker();
+  const root = marker?.root || installRoot();
+
+  // ① 插件配置优先：显式覆盖安装默认值
+  if (pluginConfig.dataDirectory) {
+    return assertDataDir(resolveDataPath(root, pluginConfig.dataDirectory), '插件配置 dataDirectory');
+  }
+
+  // ② 安装标记：runtimeDataDirectory 记录宿主实际外部数据目录；dataDirectory 保持 core 可接受的相对路径
+  if (marker?.json?.runtimeDataDirectory) {
+    return assertDataDir(resolveDataPath(marker.root, marker.json.runtimeDataDirectory), '安装标记 runtimeDataDirectory');
+  }
+  if (marker?.json?.dataDirectory) {
+    return assertDataDir(resolveDataPath(marker.root, marker.json.dataDirectory), '安装标记 dataDirectory');
+  }
+
+  // ③ 宿主启动参数兜底
+  for (const key of ['QQ_AGENT_DATA_DIR', 'DOUBAO_QQ_AGENT_DATA_DIR']) {
+    const envDir = String(process.env[key] || '').trim();
+    if (envDir) return assertDataDir(path.resolve(envDir), `环境变量 ${key}`);
+  }
+
+  // ④ 常见目录名回退
   let dir = HERE;
   for (let i = 0; i < 8; i++) {
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
     for (const name of ['data-v05', 'data']) {
-      if (fs.existsSync(path.join(dir, name, 'config.json'))) return path.join(dir, name);
+      const candidate = path.join(dir, name);
+      if (fs.existsSync(path.join(candidate, 'config.json'))) return candidate;
     }
   }
   return path.resolve(HERE, '..', '..', '..', '..', 'data');
 }
 
-const DATA_DIR = locateDataDir();
-const CORE_CONFIG_PATH = path.join(DATA_DIR, 'config.json');
-const BEGGAR_STATE_PATH = path.join(DATA_DIR, 'deepseek-balance-beggar.json');
+let DATA_DIR = null;
+function dataDir() {
+  if (!DATA_DIR) DATA_DIR = locateDataDir();
+  return DATA_DIR;
+}
+
+function coreConfigPath() { return path.join(dataDir(), 'config.json'); }
+function beggarStatePath() { return path.join(dataDir(), 'deepseek-balance-beggar.json'); }
 
 let coreCache = null;
 let coreAt = 0;
 function coreCfg() {
   if (coreCache && Date.now() - coreAt < 30000) return coreCache;
+  dataDir(); // 显式数据目录无效时直接抛出，不能被下面的配置读取失败吞掉
   try {
-    coreCache = JSON.parse(fs.readFileSync(CORE_CONFIG_PATH, 'utf8'));
+    coreCache = JSON.parse(fs.readFileSync(coreConfigPath(), 'utf8'));
   } catch (error) {
     warn(`读取核心配置失败：${error?.message ?? error}`);
     coreCache = {};
@@ -231,16 +295,23 @@ async function atSelfLive(ctx, chatKey) {
   return false;
 }
 
-function ownerQQ() {
-  const raw = String((cfg() || {}).ownerQQ || '').trim();
-  return raw || DEFAULT_OWNER;
+function ownerList() {
+  const c = cfg() || {};
+  const parts = [];
+  for (const value of [c.ownerQQ, c.ownerQq, c.adminIds]) {
+    if (Array.isArray(value)) parts.push(...value);
+    else if (value != null) parts.push(...String(value).split(/[,，、;；\s]+/));
+  }
+  const owners = parts.map((s) => String(s).trim()).filter(Boolean);
+  return owners.length ? owners : [DEFAULT_OWNER];
 }
 
 async function isOwnerLive(ctx, chatKey, isPrivate) {
-  const owner = ownerQQ();
-  if (!owner) return false;
+  const owners = ownerList();
+  if (!owners.length) return false;
+  const isOwn = (id) => owners.includes(String(id ?? '').trim());
   if (isPrivate) {
-    return chatKey.replace(/^(private|friend):/, '').trim() === owner;
+    return isOwn(chatKey.replace(/^(private|friend):/, '').trim());
   }
 
   const entries = await triggerEntriesLive(ctx, chatKey);
@@ -250,18 +321,18 @@ async function isOwnerLive(ctx, chatKey, isPrivate) {
   // ① 谁 @ 了我，谁才是提问的人——只看 @ 我的那几条，避免同批别人的发言顶替
   const atMeOnes = entries.filter((m) => isAtMeEntry(m, nicks, sid));
   if (atMeOnes.length) {
-    return atMeOnes.some((m) => String(m?.senderId || '').trim() === owner);
+    return atMeOnes.some((m) => isOwn(m?.senderId));
   }
 
   // ② 这批没人 @ 我（口令式群聊）：退化到这批里最后一条真人发言
   const pick = [...entries].reverse().find((m) => m && m.self !== true && String(m?.senderId || '').trim());
-  if (pick) return String(pick.senderId).trim() === owner;
+  if (pick) return isOwn(pick.senderId);
 
   const trig = ctx?.session?.trigger;
   if (Array.isArray(trig)) {
     for (let i = trig.length - 1; i >= 0; i--) {
       const id = String(trig[i]?.senderId ?? trig[i]?.userId ?? '').trim();
-      if (id) return id === owner;
+      if (id) return isOwn(id);
     }
   }
   return false;
@@ -306,18 +377,29 @@ async function say(ctx, chatKey, text) {
 
 // ── 余额总入口：有接口的直接查，没接口的给账本，没登记过的探一次 ────────────
 
-const ENDPOINT_CACHE_PATH = path.join(DATA_DIR, 'deepseek-balance-endpoints.json');
+function endpointCachePath() { return path.join(dataDir(), 'deepseek-balance-endpoints.json'); }
 
 function providerKeyOf(prov) {
   return `${String(prov.id || '')}|${String(prov.baseUrl || '')}`;
 }
 
+const BALANCE_CACHE = new Map();
+async function fetchAdapterCached(prov, adapter, key) {
+  const ck = `${providerKeyOf(prov)}|${String(adapter?.id || '')}|${(adapter?.paths || []).join(',')}`;
+  const ttl = Math.max(0, Number((cfg() || {}).refreshMs) || 600000);
+  const hit = BALANCE_CACHE.get(ck);
+  if (hit && Date.now() - hit.at < ttl) return { data: hit.data };
+  const result = await fetchAdapter(prov, adapter, key);
+  BALANCE_CACHE.set(ck, { at: Date.now(), data: result.data });
+  return result;
+}
+
 function readEndpointCache() {
-  try { return JSON.parse(fs.readFileSync(ENDPOINT_CACHE_PATH, 'utf8')) || {}; } catch { return {}; }
+  try { return JSON.parse(fs.readFileSync(endpointCachePath(), 'utf8')) || {}; } catch { return {}; }
 }
 
 function writeEndpointCache(obj) {
-  try { fs.writeFileSync(ENDPOINT_CACHE_PATH, JSON.stringify(obj), 'utf8'); } catch (error) {
+  try { fs.writeFileSync(endpointCachePath(), JSON.stringify(obj), 'utf8'); } catch (error) {
     warn(`写接口探测缓存失败：${error?.message ?? error}`);
   }
 }
@@ -339,7 +421,7 @@ export async function balanceText(prov) {
   // ① 有公开余额接口的平台
   if (resolved.kind === 'api') {
     try {
-      const { data } = await fetchAdapter(prov, resolved.adapter, key);
+      const { data } = await fetchAdapterCached(prov, resolved.adapter, key);
       const body = formatApiResult(resolved.adapter, data);
       return {
         text: body.length === 1 ? `${display} 余额：${body[0]}` : [`${display} 余额：`, ...body].join('\n'),
@@ -363,7 +445,7 @@ export async function balanceText(prov) {
   const cached = cache[ck];
   if (cached?.kind === 'api' && cached.path) {
     try {
-      const { data } = await fetchAdapter(prov, { paths: [cached.path], baseUrl: cached.origin }, key);
+      const { data } = await fetchAdapterCached(prov, { paths: [cached.path], baseUrl: cached.origin }, key);
       const body = formatApiResult({ format: genericLines }, data);
       return {
         text: [`${display} 余额：`, ...body].join('\n'),
@@ -371,13 +453,17 @@ export async function balanceText(prov) {
       };
     } catch { /* 缓存失效，下面重新探 */ }
   }
+  // 之前已经探过一轮、确认没有余额接口：别再重复探，直接给账本
+  if (cached?.kind === 'ledger') {
+    return { text: await freeProviderText(prov, { headNote: '这台没有余额接口，按本地消耗算' }), info: null };
+  }
 
   const probed = await probeAdapter(prov, key);
   if (probed) {
     cache[ck] = { kind: 'api', origin: probed.baseUrl, path: probed.paths?.[0] || '', at: Date.now() };
     writeEndpointCache(cache);
     try {
-      const { data } = await fetchAdapter(prov, probed, key);
+      const { data } = await fetchAdapterCached(prov, probed, key);
       const body = formatApiResult(probed, data);
       return {
         text: body.length === 1 ? `${display} 余额：${body[0]}` : [`${display} 余额：`, ...body].join('\n'),
@@ -412,20 +498,41 @@ function isFreeLedgerProvider(prov) {
   return resolveAdapter(prov).kind !== 'api';
 }
 
+const NAME_HINTS = [
+  [/teleai|maas/i, '电信星辰'],
+  [/deepseek/i, 'DeepSeek'],
+  [/bigmodel|zhipu/i, '智谱'],
+  [/siliconflow/i, '硅基流动'],
+  [/openrouter/i, 'OpenRouter'],
+  [/moonshot|kimi/i, 'Kimi'],
+  [/dashscope|aliyun|bailian/i, '阿里百炼'],
+  [/volc|ark/i, '火山方舟'],
+  [/hunyuan|tencent/i, '腾讯混元'],
+];
+
+/** 显示名是域名（api.xxx.com）时换成中文平台名，别把域名贴给用户。 */
+function friendlyName(raw, prov) {
+  const s = String(raw || '').trim();
+  if (!/^[\w.-]+\.(com|cn|ai|io|org)(\/.*)?$/i.test(s)) return s;
+  const hint = NAME_HINTS.find(([re]) => re.test(`${prov?.id || ''} ${prov?.baseUrl || ''} ${s}`));
+  if (hint) return hint[1];
+  return s.replace(/^api[.-]/i, '').split('.')[0] || s;
+}
+
 function providerDisplayName(prov) {
   const core = coreCfg();
   const list = Array.isArray(core?.providers) ? core.providers : [];
-  const hit = list.find((x) => String(x?.id || '').toLowerCase() === prov.id.toLowerCase());
-  return String(hit?.displayName || hit?.id || prov.id || '当前模型');
+  const hit = list.find((x) => String(x?.id || '').toLowerCase() === String(prov.id || '').toLowerCase());
+  return friendlyName(hit?.displayName || hit?.id || prov.id || '当前模型', prov);
 }
 
-/** 用量分行用的短名：去括号里的模型名，再取空格前第一段。 */
+/** 用量分行用的短名：域名换成中文名，再去括号里的模型名、取空格前第一段。 */
 function shortProviderName(id) {
   const core = coreCfg();
   const list = Array.isArray(core?.providers) ? core.providers : [];
   const key = String(id || '').toLowerCase();
   const hit = list.find((x) => String(x?.id || '').toLowerCase() === key);
-  const raw = String(hit?.displayName || hit?.id || id || '未知');
+  const raw = friendlyName(hit?.displayName || hit?.id || id || '未知', { id, baseUrl: hit?.baseURL || '' });
   return raw.replace(/[（(][^）)]*[）)]/g, '').trim().split(/\s+/)[0] || raw;
 }
 
@@ -478,7 +585,7 @@ export async function freeProviderText(prov, opts = {}) {
     if (quota > 0) {
       const left = Math.max(0, quota - used);
       const pct = (left / quota) * 100;
-      bits.push(`剩 ${pct >= 99.9 ? pct.toFixed(2) : pct >= 10 ? String(Math.round(pct)) : pct.toFixed(1)}%`);
+      bits.push(`剩 ${pct >= 99.9 ? pct.toFixed(2) : pct >= 1 ? pct.toFixed(1) : pct.toFixed(2)}%`);
     }
     if (today) bits.push(`今日 ${fmtWan(Number(today.totalTokens) || 0)}`);
     const calls = Math.round(Number(today?.exactCalls ?? all?.exactCalls) || 0);
@@ -502,16 +609,21 @@ export async function freeProviderText(prov, opts = {}) {
 
 // ── 客户端构建：Key 优先取插件设置，空则读核心 config.json ────────────────
 
+let balanceClient = null;
+let balanceClientSig = '';
 function clientOf() {
   const settings = cfg() || {};
   let key = String(settings.apiKey || '').trim();
   if (!key) key = String(coreCfg()?.dshProviderKeys?.['deepseek-cloud'] || '').trim();
   if (!key && /deepseek/i.test(currentProvider().id)) key = String(coreCfg()?.api?.apiKey || '').trim();
-  return createBalanceClient({
-    apiKey: key,
-    baseUrl: String(settings.baseUrl || ''),
-    ttlMs: Number(settings.refreshMs) || undefined,
-  });
+  const baseUrl = String(settings.baseUrl || '');
+  const ttlMs = Number(settings.refreshMs) || 0;
+  const sig = `${key}|${baseUrl}|${ttlMs}`;
+  if (!balanceClient || balanceClientSig !== sig) {
+    balanceClient = createBalanceClient({ apiKey: key, baseUrl, ttlMs: ttlMs || undefined });
+    balanceClientSig = sig;
+  }
+  return balanceClient;
 }
 
 // ── 低余额判定（阈值只用于判断，不进消息） ────────────────────────────────
@@ -534,14 +646,14 @@ function beggarTone() {
 
 function readBeggarAt() {
   try {
-    const j = JSON.parse(fs.readFileSync(BEGGAR_STATE_PATH, 'utf8'));
+    const j = JSON.parse(fs.readFileSync(beggarStatePath(), 'utf8'));
     return Number(j?.at) || 0;
   } catch { return 0; }
 }
 
 function markBeggarAt() {
   try {
-    fs.writeFileSync(BEGGAR_STATE_PATH, JSON.stringify({ at: Date.now(), day: todayKeyOf() }), 'utf8');
+    fs.writeFileSync(beggarStatePath(), JSON.stringify({ at: Date.now(), day: todayKeyOf() }), 'utf8');
   } catch (error) {
     warn(`写乞讨冷却状态失败：${error?.message ?? error}`);
   }
@@ -634,7 +746,7 @@ export function fmtUsage(data, opts = {}) {
 async function fallbackUsageText(error) {
   const head = `用量接口不可达（${error?.message ?? error}），改用本地用量文件，费用暂不可用。`;
   try {
-    const d = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'usage-today.json'), 'utf8'));
+    const d = JSON.parse(fs.readFileSync(path.join(dataDir(), 'usage-today.json'), 'utf8'));
     const hit = d.promptTokens ? (Number(d.cachedTokens) || 0) / Number(d.promptTokens) : 0;
     return `${head}\n今日（${d.dayKey}）Token 输入 ${fmtWan(d.promptTokens)} / 输出 ${fmtWan(d.completionTokens)}`
       + ` · 缓存命中 ${(hit * 100).toFixed(0)}% · 调用 ${Math.round(Number(d.runs) || 0)} 次`

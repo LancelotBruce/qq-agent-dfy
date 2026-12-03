@@ -102,7 +102,7 @@ $md = ($lines -join $nl) + $nl
 $html = [IO.File]::ReadAllText($htmlPath, (New-Object Text.UTF8Encoding($false)))
 $oldDataLine = ($html -split "`n" | Where-Object { $_.StartsWith('const DATA = ') } | Select-Object -First 1)
 if (-not $oldDataLine) { throw '可视化页里没找到 const DATA 行，可能是模板被改过' }
-$oldJson = $oldDataLine.Substring('const DATA = '.Length).TrimEnd(';')
+$oldJson = $oldDataLine.Substring('const DATA = '.Length) -replace ';\s*$', ''
 $obj = $oldJson | ConvertFrom-Json
 $obj.totalFiles = $shown
 $obj.totalKb = $totalKb

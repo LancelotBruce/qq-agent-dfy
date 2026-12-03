@@ -124,7 +124,7 @@ zip 覆盖解压有个通病：**只会多出文件，不会删掉新版里已�
 
 1. 把 Release 里的小包（`core-runtime` / `core-app` / `extensions` / `QQAgent-dfy-plugin-*.zip`）放进 `tools\install\packages\`；也可以放任意目录，用 `-Source` 指定。
 2. 双击仓库根目录的 `setup.cmd`（等价于 `tools\install\setup.cmd`），进菜单。
-3. 菜单七项：新装、更新（比对清单+清幽灵文件）、从 GitHub 拉最新小包、启动、检查现状、完整性自检、以现有安装建档。
+3. 菜单八项：新装、更新（比对清单+清幽灵文件）、从 GitHub 拉最新小包、启动、检查现状、完整性自检、以现有安装建档、修复安装标记。
 
 命令行等价写法：
 
@@ -133,6 +133,7 @@ pwsh tools/install/setup.ps1 -Action status                  # 看装了什么�
 pwsh tools/install/setup.ps1 -Action verify                  # 完整性自检：结构 / 清单 / 插件 / 版本
 pwsh tools/install/setup.ps1 -Action verify -DeepHash        # 再逐个比对 SHA256（慢一点，能查内容被改）
 pwsh tools/install/setup.ps1 -Action adopt                   # 手工解压的老目录：按磁盘现状建档（只登记，不动文件）
+pwsh tools/install/setup.ps1 -Action marker                  # 按运行实例重写安装标记（数据目录/扩展目录/版本）
 pwsh tools/install/setup.ps1 -Action update -DryRun           # 先预览：装什么、删什么、哪些被防降级跳过
 pwsh tools/install/setup.ps1 -Action update                   # 按清单更新，幽灵文件进 trash
 pwsh tools/install/setup.ps1 -Action download -Tag v0.5.1-dfy.2  # 直接从 Release 拉，不必手动下
@@ -141,18 +142,20 @@ pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控�
 
 `-Action verify` 查什么：
 
-1. **安装根结构**：可执行文件、`resources\app\package.json`、`src\kernel`、`bundled`、`extensions\plugins`、`node_modules`；并拿 `package.json` 的 `dependencies` 逐个核对是否真装上了；`data-v05` 只确认在不在。
+1. **安装根结构**：可执行文件、`resources\app\package.json`、`src\kernel`、`bundled`、`extensions\plugins`、`node_modules`；并拿 `package.json` 的 `dependencies` 逐个核对是否真装上了；运行数据目录只确认在不在。
 2. **清单文件**：`.dfy-setup\state.json` 里记的文件逐个查在不在、大小对不对（`adopt` 建的基线带文件名+大小，能查出被删和被改）。没有清单的老目录会提示先 `adopt`。
-3. **数据目录口径**：读 `.qq-agent-install.json` 的 `dataDirectory`，确认目录真实存在。
+3. **数据目录口径**：`.qq-agent-install.json` 必须存在且能解析；`dataDirectory`、`extensionDirectory` 为空都算故障，不再静默回退。外部数据目录记在 `runtimeDataDirectory`（由 `-Action marker` 按运行实例写入），verify 优先认它；`dataDirectory` 保持 core 能接受的安装目录内相对路径，避免下次启动被 `src/install/state.js` 拒绝。
 4. **小包版本 vs 已装版本**：给了 `-Source` 就逐个比，**包比已装旧会直接告警**；合集包会拆开看里面的 15 个插件，同样能揪出“合集包夹带旧版”。
-5. **包内声明**：打开小包的 `__manifest__.json`，比对路径有没有、大小对不对；加 `-DeepHash` 再比 SHA256。
+5. **包内声明**：打开小包的 `__manifest__.json`，比对路径有没有、大小对不对；文本类文件（`*.js *.json *.md *.ps1 *.html *.css`）默认先统一换行再比哈希，避免 CRLF/LF 误报；加 `-StrictBytes` 恢复字节级严格比较，加 `-DeepHash` 再比原始 SHA256。
 6. **插件本身**：`plugin.json` 能否解析、`id` 是否与目录名一致、有没有 `index.js`、`panels[].entry` 指向的页面在不在（页面在 `ui\` 下的也认）；技能目录查 `skill.json`/`plugin.json` 与入口文件。
 
 结论一行给判断：`完整` / `可用，有 N 处提示` / `发现 N 个问题`，有问题时给出对应的修复命令；`-FailOnIssue` 时发现问题以退出码 2 结束，方便写进计划任务或 CI。
 
+`-Action marker` 不是手改 JSON：它从 `http://127.0.0.1:3210/api/status` 读运行实例的 `dataDir` 和版本，保留原 `installedAt`/`sourceVersion`，把外部数据目录写进 `runtimeDataDirectory`，同时把 `dataDirectory` 保持为 core 可接受的相对路径。实例没启动且没有 `QQ_AGENT_DATA_DIR` 时会直接报错，不会猜一个目录写进去。
+
 几条规则写在脚本里，不用记：
 
-- **配置文件不覆盖、不删除**：`config.json`、`*.local.json`、`*.bak*`、`*.log`、`*.previous` 命中的一律跳过（已存在就不动），插件自带的 `data/` 同理；安装根上的 `data-v05`（按 `.qq-agent-install.json` 的 `dataDirectory` 解析）、`logs/`、`protocols/`、`_patch-kit/`、`_probe/`、`_backup-*` 整块不碰。
+- **配置文件不覆盖、不删除**：`config.json`、`*.local.json`、`*.bak*`、`*.log`、`*.previous` 命中的一律跳过（已存在就不动），插件自带的 `data/` 同理；安装根上的运行数据目录（按 `.qq-agent-install.json` 的 `runtimeDataDirectory` / `dataDirectory` 解析）、`logs/`、`protocols/`、`_patch-kit/`、`_probe/`、`_backup-*` 整块不碰。
 - **幽灵文件只搬不删**：移入 `.dfy-setup\trash\<时间>\`，原路径完整保留，回滚就是搬回去；清单写在同目录 `orphans.txt`。
 - **只装目录里有的组件**：小包目录没有的组件保持原样；要下架某个插件，得显式加 `-PrunePlugins`，才会把整个插件目录（含它自己的 `config.json`）移进 trash。
 - **防降级、防重复**：同一个组件，小包版本比已装版本旧就跳过（否则发布包落后于本机迭代时会把插件打回旧版）；版本一样也跳过，不做无意义重写。合集包会拆开看内嵌插件版本，只要夹带一个旧版就整包跳过。确认要覆盖才加 `-Force`。
@@ -286,7 +289,7 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-12-01（补）：修掉记忆写盘把 emoji 切成半个代理对导致的网关 400（`unexpected end of hex escape`）——新增 `conversation-memory/lib/textsafe.js`（按码点截断 + 清孤立代理与 `\uD8xx` 碎片），`analyzer.js` / `consolidator.js` 共 6 处 `slice()` 换成 `clipText()`，`conversation-memory` 记 1.1.2；内核 `src/kernel/llm.js` 在 `JSON.stringify` 前对请求体做一次深拷贝式清洗（成对代理保留、孤立剔除），作为发送端兜底。同批 `topic-ledger` 1.3.6（启动期取会话名失败不再立刻刷 warn：前两次记 info、1 分钟重试，并补上 `ECONNREFUSED` / `ECONNRESET` 真实错因），内核 `prompt.js` 补一条【发送兜底约束】——本轮要说的话必须落进一次 `send_message`，只写正文等于没说，决定不说就调 `finish`。
 - 2026-12-01（补）：`memory-plus` 升到 **2.13.18**——合并阈值定档，2-gram Jaccard 0.6 → **0.30**（3-gram 的 0.4 不动：加个「很」这类改写卡在 `inter>=2` 上，调 ratio 无效）。定档依据是本机 155 条真实短期印象的 985 组同成员比对，0.4/0.6 命中 18 组、0.30 升到 24 组且新增全是一件事换措辞，0.25 起出现轻微误合、0.20 起「被称作母后常发图互动」与「被称作母后与鱼鱼是母子关系」被并掉。阈值收进 `lib/store.js` 顶部常量 `TRI_RATIO` / `JACCARD_MIN`，`sameImpression` 与 `explainSame` 同源（此前诊断自带一份 0.4/0.6，不同步会出现「显示未命中、实际已合并」）。
 - 2026-12-01（补）：`ai-flavor` 升到 **1.0.2**——按「怎样说话才不像 AI」的对照表补三类语料：算账腔（把欠账记账当筹码）、称重腔（把对方随口一句抬成「这话」再按分量）、托词腔（一句短话把自己摆到「稳、有数、能扛」的位置）；同时修四个改写侧问题：长句被短句咬半截（改为全库按短语长度降序匹配）、同类语义串味（`banned` 支持 `{text, say}` 逐句指定替换说法）、禁句清单上限 15 → 24（用户加的禁句此前从未完整进过提示词）、`pickFew` 抽样上限算在循环里导致只有两条的类永远只抽一条。
-- 2026-12-01（补）：内核 `prompt.js` 人物关系段去掉写死的「怀瑾说姐姐指的是我」——改成按关系表对号，表外称呼按字面理解、拿不准就问一句，避免把某个人的特定视角当成通用规则，也避免把别人的称呼安到自己头上（事故现场：把「姐姐」套到刚发话的爸爸身上）。
+- 2026-12-01（补）：内核 `prompt.js` 人物关系段去掉写死的「姐姐指的是我」——改成按关系表对号，表外称呼按字面理解、拿不准就问一句，避免把某个人的特定视角当成通用规则，也避免把别人的称呼安到自己头上（事故现场：把「姐姐」套到刚发话的爸爸身上）。
 - 2026-12-02：把 12-01 之后本机实际跑起来的改动同步进仓库（46 个文件 + 4 个新增文件）。内核：群安静指令改 `/休息`、默认 20 分钟（`command-mute-state.js` / `config.js` / `plugin-commands.js`）；`sdk-services.js` 给 `before-incoming` 钩子补回只读入站数据（`entry` / `isPrivate` / `ownerIds`），群聊节奏统计才有得算；`reply-error-notice.js` 新增「上游内容审核」一类错误与对应提示；`protocols/manager.js`、`ui/shell/panel-registry.js`、`style.css`、`persona-detail-panel` 补进程扫描与面板缓存/加载态。插件：`ai-flavor` 1.0.3（多模态轮不再跳过注入、改写只换独立成句的短语、默认只展示四类、每轮注入 1080 → 411 字）；`memory-plus` 2.13.22（名字一律以原文为准、晋升判定收成 `promotionReady()`、5 条上限只管注入、重复扫描不再虚增次数，新增 `lib/stamp.js`）；`conversation-memory` 1.1.2（语气词不进检索键，新增 `lib/stopwords.js`）；`cache-stability` 1.0.1、`chatter-guard` 1.0.1、`topic-ledger` 1.3.6、`fish-find-chicken` 面板改「插件工作进度」汇总三插件。`dfy-chronicle` 保持仓库侧的脱敏子集（13 段），未随之更新。
 
 - 2026-12-02（夜）：内核做了一轮「写盘与轮次」优化，插件补了记忆与找鸡两块。内核 `store.js`：`markEntryRead` 短路已读条目、同 tick 的整文件重写合并成一次、整文件写盘改异步（tmp 带序号 + `rename` 前 `isStale()` 拦旧内容）、100ms 节流把同步 `JSON.stringify` 降一个量级；`orchestrator.js`：锚点路径传 `text:false` 跳过逐条 `formatEntry`（19k 条已读 ≈ 16ms / 87 万字符直接丢弃）、档位判定快照从 `_tier`/`_reason` 改成非枚举属性（存档里历史脏字段同时清掉）、快速唤醒正则收窄、删掉 `keywordHit` 等死变量；`agent-runner.js` / `reply-completion.js`：发送协议纠正最多 2 次并强制 `toolChoice:\"required\"`，撞上复读守卫（`deduped`）且一条未发时直接收尾而不是继续烧轮次；`send.js` 新增发送前复读守卫（近 15 分钟内任一条 ≥8 字近似即拦，含跨机器人与自己）；会话面板对 `aborted` / `noreply` 显示「继续」；版本记为 `0.5.1-dfy.2`。
@@ -303,3 +306,4 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-12-03：启动器补 `-Action adopt`（菜单第 7 项）与防降级。`adopt` 给手工解压的老安装目录按磁盘现状建档：版本读插件/技能各自的 `plugin.json`，每个组件记「文件路径 + 字节数」，只写 `.dfy-setup\state.json`、不动安装文件，`verify` 从此能查文件缺失与大小变化。`update` 增加两道闸：小包版本低于已装版本一律跳过（合集包会拆开比对内嵌的 15 个插件，夹带旧版就整包跳过），版本相同也跳过不重写，`-Force` 才强制覆盖——防住“发布包落后于本机迭代，一更新把插件打回旧版”。`verify` 同步增加依赖声明核对、`dataDirectory` 解析、小包版本落后告警。
 - 2026-12-03：远端仓库整理——旧 Release `v0.5.1-dfy.1`（18 附件 / 165 MB，含已下架 `at-identity`）下线并归档；`v0.5.1-dfy.2` 删掉 6 个被同版本号取代的旧插件包，插件合集包重打成 `QQAgent-0.5.1-dfy.2-extensions-20261203.zip`（15 个插件全部为当前版本、带 `__manifest__.json`），Release 正文同步改口径；`master` 分支强制对齐 `main`（`0ae9641`），旧线归档为 bundle。远端此后只有一条稳定分支。
 - 2026-12-03：「运行方式」不再引用已下线的便携包，改为 `v0.5.1-dfy.2` 三包分发 + 启动器一条命令；仓库简介同步改为 15 个插件与分包说明。`docs/` 两份目录文档改由 `tools/gen-docs.ps1` 生成，口径写进文件头（Git 树 N 个文件，表内 N−2 为排除两份文档自身），可视化页的 `release` 元信息同步到 `v0.5.1-dfy.2`。
+- 2026-12-03：`deepseek-balance` 回灌 **1.10.4**——把本地机的五项环境适配参数化：数据目录按安装标记 `runtimeDataDirectory` → 插件配置 `dataDirectory` → 环境变量 → `data-v05/data` 回退，显式路径无效直接报错；主人判定支持 `ownerQQ` / `ownerQq` / `adminIds` 多号；无接口平台走本地账本、域名映射中文名、1% 以下保留两位；DeepSeek 余额客户端改为进程内单例，第二次查询走 10 分钟缓存不打接口。`setup.ps1` 同步补 `-Action marker`（按运行实例重写标记，外部数据目录记 `runtimeDataDirectory`，`dataDirectory` 保持 core 可接受相对路径）与严格标记校验（缺失/解析失败/关键字段为空都算问题）；文本类文件 verify 改为统一换行后比哈希，`-StrictBytes` 保留字节级严格比较。
