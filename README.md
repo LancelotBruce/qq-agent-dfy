@@ -179,7 +179,7 @@ pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-0.5.1-dfy.2-extens
 pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-0.5.1-dfy.2-extensions-20261203.zip -Target D:\desktop\怀瑾\程序\QQAgent-0.5.1 -Apply
 ```
 
-脚本以**包内实际文件**为准扫描目标插件目录：包内没有、目标多出来的文件不直接删，移到 `_install-backup/<时间戳>/`；`config.json`、`data/**`、`*.local.json`、`.env`、`node_modules/**` 默认保留，规则在 `tools/apply-package.keep.json`。清单里的 `removedPlugins` 整目录移入备份。单插件包同样适用，把 `-Package` 换成对应的单插件 zip 即可。
+脚本以**包内实际文件**为准扫描目标插件目录：包内没有、目标多出来的文件不直接删，移到 `_install-backup/<时间戳>/`；`config.json`、`data/**`、`*.local.json`、`.env`、`node_modules/**` 默认保留，规则在 `tools/apply-package.keep.json`。清单里的 `removedPlugins` 整目录移入备份。单插件包同样适用，把 `-Package` 换成对应的单插件 zip 即可。安装前先退出 QQ Agent；复制完成后重启宿主，或对改动插件做热重载。
 
 打包时 `tools/pack-split.ps1` 会自动生成清单，并在输出目录留一份 `*.manifest.json` 和 `*.deletions.md`，Release 正文的“本次删除 / 下架”直接贴后者。默认用 `git describe --tags --abbrev=0 HEAD^` 找上一发布 tag；要指定基准就加 `-PrevRef v0.5.1-dfy.2`。
 
@@ -189,7 +189,7 @@ pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-0.5.1-dfy.2-extens
 
 | 附件命名 | 大小 | 说明 |
 |---|---|---|
-| `QQAgent-dfy-plugin-<插件名>-<版本>-YYYYMMDD.zip` | 4 KB ~ 4.2 MB | 只含 `extensions/plugins/<插件名>/`，解压到客户端根目录覆盖同名目录，重启或控制台热重载即可 |
+| `QQAgent-dfy-plugin-<插件名>-<版本>-YYYYMMDD.zip` | 4 KB ~ 4.2 MB | 只含 `extensions/plugins/<插件名>/`，用 `apply-package.ps1` 安装后重启或控制台热重载即可 |
 
 单包体积差异主要来自资源文件（`dfy-chronicle` 带一张 4 MB 的长图，其余多在 100 KB 以内）。Release 正文里有逐包的版本与大小清单。
 

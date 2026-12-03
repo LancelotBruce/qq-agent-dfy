@@ -246,6 +246,7 @@ try {
 
   Write-Info "完成：复制 $($copyPlan.Count) 个，隔离 $($orphanPlan.Count) 个，保留 $($keepPlan.Count) 个。"
   Write-Info "备份目录：$BackupDir"
+  Write-Info "提示：插件文件复制后需重启宿主，或对改动插件 POST /api/skills/<id>/hot-reload；核心文件必须重启。"
   exit 0
 } catch {
   Write-Error $_
