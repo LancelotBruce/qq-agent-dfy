@@ -134,6 +134,7 @@ pwsh tools/install/setup.ps1 -Action verify                  # 完整性自检�
 pwsh tools/install/setup.ps1 -Action verify -DeepHash        # 再逐个比对 SHA256（慢一点，能查内容被改）
 pwsh tools/install/setup.ps1 -Action adopt                   # 手工解压的老目录：按磁盘现状建档（只登记，不动文件）
 pwsh tools/install/setup.ps1 -Action marker                  # 按运行实例重写安装标记（数据目录/扩展目录/版本）
+pwsh tools/install/setup.ps1 -Action marker -Offline         # 实例没启动也能补：按目标目录直接生成标记
 pwsh tools/install/setup.ps1 -Action update -DryRun           # 先预览：装什么、删什么、哪些被防降级跳过
 pwsh tools/install/setup.ps1 -Action update                   # 按清单更新，幽灵文件进 trash
 pwsh tools/install/setup.ps1 -Action download -Tag v0.5.1-dfy.2  # 直接从 Release 拉，不必手动下
@@ -146,12 +147,14 @@ pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控�
 2. **清单文件**：`.dfy-setup\state.json` 里记的文件逐个查在不在、大小对不对（`adopt` 建的基线带文件名+大小，能查出被删和被改）。没有清单的老目录会提示先 `adopt`。
 3. **数据目录口径**：`.qq-agent-install.json` 必须存在且能解析；`dataDirectory`、`extensionDirectory` 为空都算故障，不再静默回退。外部数据目录记在 `runtimeDataDirectory`（由 `-Action marker` 按运行实例写入），verify 优先认它；`dataDirectory` 保持 core 能接受的安装目录内相对路径，避免下次启动被 `src/install/state.js` 拒绝。
 4. **小包版本 vs 已装版本**：给了 `-Source` 就逐个比，**包比已装旧会直接告警**；合集包会拆开看里面的 15 个插件，同样能揪出“合集包夹带旧版”。
-5. **包内声明**：打开小包的 `__manifest__.json`，比对路径有没有、大小对不对；文本类文件（`*.js *.json *.md *.ps1 *.html *.css`）默认先统一换行再比哈希，避免 CRLF/LF 误报；加 `-StrictBytes` 恢复字节级严格比较，加 `-DeepHash` 再比原始 SHA256。
+5. **包内声明**：打开小包的 `__manifest__.json`，比对路径有没有、大小对不对；除了已知二进制后缀，其余文件一律按文本处理，先统一换行再比哈希，避免 CRLF/LF 误报（`.py`/`.txt`/`.yml` 不再被当成二进制直接报“大小不符”）；加 `-StrictBytes` 恢复字节级严格比较，加 `-DeepHash` 再比原始 SHA256。这一项只在**显式给了 `-Source`** 时才做——不给源就不会拿本机历史小包目录去比，避免版本不同源时刷出一片假警报。小包目录里若有 `SHA256SUMS.txt`（`pack-split.ps1` 会一并产出），再逐个核对包本身是否下全。
 6. **插件本身**：`plugin.json` 能否解析、`id` 是否与目录名一致、有没有 `index.js`、`panels[].entry` 指向的页面在不在（页面在 `ui\` 下的也认）；技能目录查 `skill.json`/`plugin.json` 与入口文件。
 
 结论一行给判断：`完整` / `可用，有 N 处提示` / `发现 N 个问题`，有问题时给出对应的修复命令；`-FailOnIssue` 时发现问题以退出码 2 结束，方便写进计划任务或 CI。
 
-`-Action marker` 不是手改 JSON：它从 `http://127.0.0.1:3210/api/status` 读运行实例的 `dataDir` 和版本，保留原 `installedAt`/`sourceVersion`，把外部数据目录写进 `runtimeDataDirectory`，同时把 `dataDirectory` 保持为 core 可接受的相对路径。实例没启动且没有 `QQ_AGENT_DATA_DIR` 时会直接报错，不会猜一个目录写进去。
+`-Action marker` 不是手改 JSON：它从 `http://127.0.0.1:3210/api/status` 读运行实例的 `dataDir` 和版本，保留原 `installedAt`/`sourceVersion`，把外部数据目录写进 `runtimeDataDirectory`，同时把 `dataDirectory` 保持为 core 可接受的相对路径。实例没启动且没有 `QQ_AGENT_DATA_DIR` 时会直接报错，不会猜一个目录写进去。装完还没启动时用 `-Action marker -Offline`：只按目标目录写内核能接受的最小标记（`dataDirectory` 相对路径、`runtimeDataDirectory` 留空），首次启动或之后跑一次普通 `marker` 会回填真实数据目录。
+
+`install` 和 `launch` 都会在收尾时自己检查标记，缺了就按目标目录补一份——这一步以前漏着，装完 15 个扩展全部静默不加载、`/api/status` 只剩内置插件，且不报错。另外 `install` 结束时会看 `protocols\`：三个安装包都不含 OneBot 协议端，目录为空会明说“需另备”，不再装完静默启动。
 
 几条规则写在脚本里，不用记：
 
@@ -308,3 +311,4 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-12-03：「运行方式」不再引用已下线的便携包，改为 `v0.5.1-dfy.2` 三包分发 + 启动器一条命令；仓库简介同步改为 15 个插件与分包说明。`docs/` 两份目录文档改由 `tools/gen-docs.ps1` 生成，口径写进文件头（Git 树 N 个文件，表内 N−2 为排除两份文档自身），可视化页的 `release` 元信息同步到 `v0.5.1-dfy.2`。
 - 2026-12-03：`deepseek-balance` 回灌 **1.10.4**——把本地机的五项环境适配参数化：数据目录按安装标记 `runtimeDataDirectory` → 插件配置 `dataDirectory` → 环境变量 → `data-v05/data` 回退，显式路径无效直接报错；主人判定支持 `ownerQQ` / `ownerQq` / `adminIds` 多号；无接口平台走本地账本、域名映射中文名、1% 以下保留两位；DeepSeek 余额客户端改为进程内单例，第二次查询走 10 分钟缓存不打接口。`setup.ps1` 同步补 `-Action marker`（按运行实例重写标记，外部数据目录记 `runtimeDataDirectory`，`dataDirectory` 保持 core 可接受相对路径）与严格标记校验（缺失/解析失败/关键字段为空都算问题）；文本类文件 verify 改为统一换行后比哈希，`-StrictBytes` 保留字节级严格比较。
 - 2026-12-03：`deepseek-balance` 升到 **1.10.5**——只改技能介绍文案（把说明对齐 1.10.4 的实际行为：多主人号、数据目录解析顺序、同平台缓存），不动任何代码；bump 版本号是为了避免「内容变了、版本号没变」，README 技能表与 `plugin.json` 随手同步。
+- 2026-12-03：按一台真实安装（`v0.5.1-dfy.2` 三包 + 旧协议端备份）的复盘清单修安装器。**装完即写标记**：`install` 与 `launch` 收尾都会检查 `.qq-agent-install.json`，缺了或不能解析就按目标目录离线生成（`dataDirectory` 用相对路径、`runtimeDataDirectory` 留空待首次启动回填），另加 `-Action marker -Offline` 供实例如在关着时手工补——此前 `install` 只写 `.dfy-setup\state.json`，marker 缺失让内核把扩展根回退到 `resources/app`，15 个插件全部静默不加载且不报错。**`protocols\` 为空要说出来**：三个包都不含协议端，`install`/`launch` 检测到空目录直接提示“需另备放这里”，不再静默启动。**自检不再误报**：verify 第 4 项改为反向判断文本（`.py`/`.txt`/`.yml` 等不再被当二进制直接判“大小不符”），且只在显式给 `-Source` 时才对照包内清单，避免拿本机历史 `release-split` 与新装文件不同源时刷假警报、还教人去跑 `update`；新增 4b 对照小包目录的 `SHA256SUMS.txt`。**`pack-split.ps1` 现在输出 `SHA256SUMS.txt`**（输出目录内所有 zip 的 SHA256，随 Release 一起挂，下载方与 verify 都能核完整性）。**`Get-DefaultTarget` 多命中不再静默取最近修改的那个**：优先认带 `.dfy-setup\state.json` / `.qq-agent-install.json` 的目录，仍有多个就列出来让人用 `-Target` 指定。
