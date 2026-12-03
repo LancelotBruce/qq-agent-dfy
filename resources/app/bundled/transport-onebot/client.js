@@ -3,6 +3,7 @@
 // §13 T-14/T-18（退避 3s→30s 指数、连接成功清零）、401 风暴防护（代际互斥——连接循环并发事故）。
 // Production credentials are resolved per account/channel; candidate rotation remains a legacy-only contract.
 import WebSocket from 'ws';
+import net from 'node:net';
 
 // SLOW_ACTION（§6.10）：/^(send_(group|private)|upload_|_send)/i → 90s；其余 15s。
 // ⚠️ 不能简单匹配 send_：send_poke / friend_poke 是轻交互，给 90s 等于卡死一分半。
@@ -71,6 +72,14 @@ export class OneBotClient {
     this._gen = 0;            // 代际计数：旧连接的一切回调一律作废（401 风暴防护）
     this._reconnectAttempts = 0;
     this._reconnectTimer = null;
+    // 端口就绪探测（静默 TCP 探测，不产生 WS 失败日志）：协议端重启后端口换号，等它真正
+    // 监听再连，比"到点就撞一次、撞出 ECONNREFUSED"安静得多，也更快连上。
+    this._portProbeTimer = null;
+    this._attemptEndpoint = null;  // 上一次"连接 WS"日志针对的端点：同一端点重试不再重复打
+    this._failureKey = null;       // 已报过的失败签名（端点 + 归一化错误）：同类失败只报一次
+    this._failureStreak = 0;
+    this._refused = false;         // 上一次失败是否属于"端口没起来"
+    this._wasOpen = false;         // 当前 socket 有没有真正打开过（没开过就别再报 1006 断开）
     this._probeTimers = new Set();
     this._tokenIdx = 0;
     this._httpTokenIdx = 0;
@@ -116,9 +125,14 @@ export class OneBotClient {
     if (wsChanged) {
       this._wsSelfId = null;
       if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+      if (this._portProbeTimer) { clearTimeout(this._portProbeTimer); this._portProbeTimer = null; }
+      // 端点换了就是新故事：旧端点上的失败计数与"端口未就绪"状态一律作废。
+      this._failureKey = null; this._failureStreak = 0; this._refused = false;
+      this._attemptEndpoint = null; this._wasOpen = false;
       ++this._gen;
       this._teardown(this._gen);
       this._publish({ connected: false });
+      if (wsUrl) this.log.info?.(`[onebot] 接入端点已更新：${wsUrl}${accessToken ? '' : '（未设置令牌）'}`);
       if (reconnect && !this._closed) this.reconnect();
     } else if (this.connected && !this._closed) this._selfInfoProbe(this._gen);
     return true;
@@ -239,12 +253,16 @@ export class OneBotClient {
     let ws;
     try {
       const url = this._endpoint(this.wsUrl, ['ws:', 'wss:'], token);
-      this.log.info?.(`[onebot] 连接 WS ${describeCause({ message: this.wsUrl }, [this.accessToken, this.httpToken, token])}${token ? '（令牌 #' + (this._tokenIdx % tokens.length + 1) + '）' : ''}`);
+      const attemptLog = `[onebot] 连接 WS ${describeCause({ message: this.wsUrl }, [this.accessToken, this.httpToken, token])}${token ? '（令牌 #' + (this._tokenIdx % tokens.length + 1) + '）' : ''}`;
+      // 同一端点上的第 2、3、N 次重试不再各打一行，只有换端点时才重新报一次。
+      if (this._attemptEndpoint !== this.wsUrl) { this._attemptEndpoint = this.wsUrl; this.log.info?.(attemptLog); }
+      else this.log.debug?.(attemptLog);
       ws = this._createSocket(url);
     } catch (err) {
       this._publish({ connected: false, error: describeCause(err, [token]), errorCode: 'ONEBOT_WS_ADDRESS', stage: 'configuration_error' });
       return;
     }
+    this._wasOpen = false;
     this.ws = ws;
 
     ws.on('upgrade', response => {
@@ -256,6 +274,8 @@ export class OneBotClient {
     ws.on('open', () => {
       if (gen !== this._gen) return; // 旧代际回调作废
       this.connected = true;
+      this._wasOpen = true;
+      this._refused = false; this._failureKey = null; this._failureStreak = 0;
       this._reconnectAttempts = 0; // 连接成功清零（§13 T-18）
       this._workingWsToken = token; // Pin the successful value only within this configuration scope.
       this._publish({ connected: true, error: null, errorCode: null, stage: 'verifying' });
@@ -311,7 +331,8 @@ export class OneBotClient {
       const message = describeCause(err, [token, this.accessToken, this.httpToken]);
       this._lastWsFailure = Object.assign(new Error(`OneBot WS 连接失败：${message}`), { code: 'ONEBOT_WS_UNAVAILABLE' });
       this._publish({ error: this._lastWsFailure.message, errorCode: this._lastWsFailure.code, stage: 'disconnected' });
-      this.log.warn?.(`[onebot] WS 错误：${message}`);
+      this._refused = /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND|ETIMEDOUT/i.test(message);
+      this._noteFailure(message);
     });
 
     ws.on('close', (code, reason) => {
@@ -320,7 +341,9 @@ export class OneBotClient {
       this.selfId = null; this.selfNickname = '';
       this._clearProbes();
       this._publish({ connected: false, stage: 'disconnected' });
-      this.log.warn?.(`[onebot] WS 断开（code=${code}）`);
+      // 没打开过的 socket 一定紧跟在一条 WS 错误后面，再报一行"断开 code=1006"纯属噪音。
+      if (this._wasOpen) this.log.warn?.(`[onebot] WS 断开（code=${code}）`);
+      else this.log.debug?.(`[onebot] WS 未建立即关闭（code=${code}）`);
       const reasonText = String(reason ?? '');
       if (Number(code) === 1008 && /unauthor|invalid\s+access\s+token|token/i.test(reasonText)) {
         this._workingWsToken = undefined;
@@ -355,6 +378,70 @@ export class OneBotClient {
     this.selfId = null; this.selfNickname = ''; this._wsSelfId = null;
   }
 
+  // 同一端点、同一类错误只报一次：冷启动时协议端还没监听，按退避重复撞端口会把日志刷满，
+  // 且极易被误读成"一直没连上"。真正的状态变化（端口就绪 / 连上 / 换端点）另有日志。
+  _noteFailure(message) {
+    const key = `${this.wsUrl}|${message.replace(/\d{3,6}/g, '#')}`;
+    if (this._failureKey === key) {
+      this._failureStreak += 1;
+      this.log.debug?.(`[onebot] 同类连接失败第 ${this._failureStreak + 1} 次（已抑制）：${message}`);
+      return;
+    }
+    this._failureKey = key; this._failureStreak = 0;
+    if (this._refused) this.log.warn?.(`[onebot] 协议端端口未就绪（${message}），端口一起来就立刻重连；期间的重复失败不再逐条打`);
+    else this.log.warn?.(`[onebot] WS 错误：${message}`);
+  }
+
+  // 静默探测目标端口是否已监听。只用于"端口没起来"这一类失败的重排程。
+  _tcpReady(endpoint) {
+    return new Promise(resolve => {
+      let url;
+      try { url = new URL(endpoint); } catch { resolve(false); return; }
+      if (!url.port) { resolve(true); return; } // 没写端口不猜，交给正式连接判断
+      let done = false;
+      const socket = net.connect({ host: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port) });
+      const finish = value => {
+        if (done) return;
+        done = true;
+        try { socket.destroy(); } catch { /* 已关 */ }
+        resolve(value);
+      };
+      socket.once('connect', () => finish(true));
+      socket.once('error', () => finish(false));
+      socket.setTimeout(400, () => finish(false));
+      socket.unref?.();
+    });
+  }
+
+  // 退避窗口内每 250ms 探一次端口：一就绪就立即连接，不必等到退避到期。
+  _awaitPortThenConnect(gen, delay) {
+    const deadline = Date.now() + delay;
+    const timer = setTimeout(() => {
+      this._reconnectTimer = null;
+      if (this._portProbeTimer) { clearTimeout(this._portProbeTimer); this._portProbeTimer = null; }
+      if (gen === this._gen && !this._closed) this._connectNow();
+    }, delay);
+    timer.unref?.();
+    this._reconnectTimer = timer;
+    const tick = async () => {
+      this._portProbeTimer = null;
+      if (gen !== this._gen || this._closed || Date.now() >= deadline) return;
+      const ready = await this._tcpReady(this.wsUrl);
+      if (gen !== this._gen || this._closed) return;
+      if (ready) {
+        if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+        this.log.info?.('[onebot] 协议端端口已就绪，立即重连');
+        this._connectNow();
+        return;
+      }
+      if (Date.now() >= deadline) return;
+      this._portProbeTimer = setTimeout(() => { void tick(); }, 250);
+      this._portProbeTimer.unref?.();
+    };
+    this._portProbeTimer = setTimeout(() => { void tick(); }, 250);
+    this._portProbeTimer.unref?.();
+  }
+
   _scheduleReconnect(gen, err, forceDelay = null) {
     if (gen !== this._gen || this._closed) return;
     this._publish({ connected: false, error: describeCause(err, [this.accessToken, this.httpToken]), errorCode: err?.code || 'ONEBOT_WS_DISCONNECTED', stage: err?.code === 'ONEBOT_ACCOUNT_MISMATCH' ? 'account_mismatch' : 'disconnected' });
@@ -362,6 +449,12 @@ export class OneBotClient {
     // 退避 min(30s, 3s * 2^(n-1))（§13 T-18）
     const delay = forceDelay ?? Math.min(RECONNECT_MAX_MS, this._reconnectBaseMs * Math.pow(2, this._reconnectAttempts));
     this._reconnectAttempts += 1;
+    if (this._refused && forceDelay === null) {
+      // 端口没起来：退避窗口内改成静默探端口，端口一起来就立刻连，日志只留"未就绪"一条。
+      this.log.debug?.(`[onebot] 端口未监听，静默等待最多 ${delay}ms（第 ${this._reconnectAttempts} 次）`);
+      this._awaitPortThenConnect(gen, delay);
+      return;
+    }
     this.log.info?.(`[onebot] ${delay}ms 后重连（第 ${this._reconnectAttempts} 次）`);
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
@@ -375,6 +468,7 @@ export class OneBotClient {
     // 主动重连（端口就绪轮询触发）：清零退避 + 换代际
     this._reconnectAttempts = 0;
     if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+    if (this._portProbeTimer) { clearTimeout(this._portProbeTimer); this._portProbeTimer = null; }
     ++this._gen; // close/error callbacks from the previous socket are already obsolete.
     this._teardown(this._gen);
     this._connectNow();
@@ -388,6 +482,7 @@ export class OneBotClient {
     for (const controller of this._httpControllers) controller.abort(new Error('OneBot 客户端已关闭'));
     this._gen++; // 全部回调作废
     if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+    if (this._portProbeTimer) { clearTimeout(this._portProbeTimer); this._portProbeTimer = null; }
     this._teardown(this._gen);
     this.connected = false;
     this.selfId = null; this.selfNickname = ''; this._wsSelfId = null;

@@ -673,6 +673,31 @@ function Invoke-Launch {
     try {
       $null = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 2
       Say ("控制台已就绪：" + $uri) 'Green'
+      # 就绪判断只看 /api/status 的 onebot.connected，不看端口：协议端端口每次启动都会变，
+      # 端口能被连上也不代表 QQ 真的在线。
+      $statusUri = 'http://127.0.0.1:3210/api/status'
+      $stage = ''; $obError = ''
+      for ($k = 0; $k -lt 24; $k++) {
+        try {
+          $s = Invoke-RestMethod -Uri $statusUri -TimeoutSec 3
+          $ob = $s.onebot
+          if ($ob -and $ob.connected) {
+            $who = if ($ob.selfId) { [string]$ob.selfId } else { '账号校验中' }
+            $nick = if ($ob.selfNickname) { '（' + $ob.selfNickname + '）' } else { '' }
+            Say ("QQ 已连接：" + $who + $nick) 'Green'
+            return
+          }
+          $stage = if ($ob -and $ob.stage) { [string]$ob.stage } else { '' }
+          $obError = if ($ob -and $ob.error) { [string]$ob.error } else { '' }
+        } catch { }
+        Start-Sleep -Milliseconds 500
+      }
+      if ($stage -or $obError) {
+        Say ("控制台起来了，QQ 暂未连上（stage=" + $stage + $(if ($obError) { '，' + $obError } else { '' }) + "）") 'Yellow'
+      } else {
+        Say "控制台起来了，但 12 秒内没读到 QQ 连接状态（/api/status 还没就绪）" 'Yellow'
+      }
+      Say "  协议端端口每次启动都会变，宿主会自己重连；一直停在 disconnected 的话，检查 protocols\ 里的协议端是否在跑。" 'DarkGray'
       return
     } catch { }
   }
