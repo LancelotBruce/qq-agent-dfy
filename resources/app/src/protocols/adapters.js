@@ -230,6 +230,28 @@ export async function configureProtocolConnection(options) {
   try { return await operation; } finally { if (queues.get(queueKey) === operation) queues.delete(queueKey); }
 }
 
+// 每次配置连接都会留一份 <name>.qq-agent-<ts>-<rand>.bak。协议端端口每次启动都变，
+// 于是备份会无限堆积；每个配置文件只保留最近 BACKUP_KEEP_MS 份（按文件名即时间序，旧的删）。
+const BACKUP_KEEP = 10;
+
+async function pruneBackups(directory, name, keep = BACKUP_KEEP) {
+  const prefix = `${name}.qq-agent-`;
+  let entries;
+  try { entries = await fs.readdir(directory, { withFileTypes: true }); } catch { return 0; }
+  const backups = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    if (!entry.name.startsWith(prefix) || !entry.name.endsWith('.bak')) continue;
+    backups.push(entry.name);
+  }
+  const extra = backups.sort().slice(0, Math.max(0, backups.length - keep));
+  let removed = 0;
+  for (const fileName of extra) {
+    try { await fs.unlink(path.join(directory, fileName)); removed += 1; } catch { /* 别的进程刚删掉，忽略 */ }
+  }
+  return removed;
+}
+
 async function configureLocked(options) {
   const { provider, root, configDir, httpPort, wsPort, token } = options;
   const directory = await ensureConfigDirectory(root, configDir);
@@ -285,8 +307,12 @@ async function configureLocked(options) {
       item.temporary = null;
       committed.push(item);
     }
+    let prunedBackups = 0;
+    for (const name of new Set(committed.map(item => item.name))) {
+      prunedBackups += await pruneBackups(directory, name);
+    }
     return { wsUrl: `ws://127.0.0.1:${wsPort}`, httpUrl: `http://127.0.0.1:${httpPort}`,
-      accessToken: token, httpAccessToken: token, changedFiles: staged.map(item => item.file) };
+      accessToken: token, httpAccessToken: token, changedFiles: staged.map(item => item.file), prunedBackups };
   } catch (error) {
     const rollbackErrors = [];
     for (const item of committed.reverse()) {

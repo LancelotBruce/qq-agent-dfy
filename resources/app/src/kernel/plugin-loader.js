@@ -343,15 +343,24 @@ export function createPluginLoader({
 
   function deactivate(entry, reason = 'stopped') {
     if (entry.suspended || entry.disposed) return;
-    entry.suspended = true;
-    entry.controller?.abort(new Error('插件实例已停止'));
+    // 先让插件把最后的存储/面板收尾做完，再真正失效。若像以前那样先置 suspended 再调 deactivate，
+    // ctx 会立刻抛“插件实例已失效”，收尾反而失败（用户实测：热重载/停用时刷出一串
+    // “保存状态失败：插件实例已失效”“deactivate 异常：Error: 插件实例已失效”）。
+    entry.deactivating = true;
     try { entry.instance?.deactivate?.(...(entry.legacyLifecycle ? [{ reason }] : [])); } catch (err) { log.warn?.(`[loader] ${entry.manifest.id} deactivate 异常：${err}`); }
+    finally {
+      entry.deactivating = false;
+      entry.suspended = true;
+      entry.controller?.abort(new Error('插件实例已停止'));
+    }
   }
 
   function disposeEntry(entry) {
     if (entry.disposed) return;
-    entry.disposed = true;
+    // 同理：dispose 里也会写存储，先别把 disposed 置上。
+    entry.disposing = true;
     try { entry.instance?.dispose?.(); } catch (err) { log.warn?.(`[loader] ${entry.manifest.id} dispose 异常：${err}`); }
+    finally { entry.disposing = false; entry.disposed = true; }
     reclaimResources(entry);
     if (entry.runtime) { try { removeCreatedInstallTree(entry.runtime, runtimeCacheRoot); } catch (err) { log.warn?.(`[loader] 热重载副本清理失败：${err}`); } }
   }
@@ -362,9 +371,10 @@ export function createPluginLoader({
     const declared = new Set(Object.keys(manifest.configSchema ?? {}));
     const ns = storage.namespace(manifest.id);
     entry.controller ??= new AbortController();
-    const current = () => !stopped && !entry.disposed && !entry.suspended && isEnabledFor(manifest)
-      && ownerEpochs.get(manifest.id) === entry.ownerEpoch
-      && (entry.status === 'loading' || entries.get(manifest.id) === entry);
+    const current = () => (entry.deactivating || entry.disposing) ? !entry.disposed
+      : !stopped && !entry.disposed && !entry.suspended && isEnabledFor(manifest)
+        && ownerEpochs.get(manifest.id) === entry.ownerEpoch
+        && (entry.status === 'loading' || entries.get(manifest.id) === entry);
     const guard = () => { if (!current()) throw new Error('插件实例已失效'); };
     const protectedStorage = createStorageProtection({ namespace: ns.dir, protector: secretProtector, current });
     const track = (stop) => {

@@ -124,11 +124,18 @@ function load() {
   return state;
 }
 
+/** 热重载 / 停用 / 卸载时内核会让插件实例失效，此时任何存储写入都注定失败，
+ *  状态也随实例一起作废——不该当成故障刷 warn。 */
+function staleInstance(error) {
+  return /插件实例已失效|插件实例已停止|插件回调已失效/.test(String(error?.message ?? error ?? ''));
+}
+
 function save() {
   try {
     state.updatedAt = Date.now();
     api.storage.set('state', state);
   } catch (error) {
+    if (staleInstance(error)) return;
     warn(`保存状态失败：${error?.message ?? error}`);
   }
 }
