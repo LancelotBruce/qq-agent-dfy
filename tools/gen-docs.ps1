@@ -148,11 +148,29 @@ function Emit([object]$node, [string]$prefix, [bool]$last) {
   }
 }
 
-# blob 口径的字节数：去掉 CR/CRLF 后的 UTF-8 长度（工作树可能是 CRLF 检出，blob 里是 LF）
-function Get-BlobBytes([string]$path) {
-  $t = [IO.File]::ReadAllText($path, (New-Object Text.UTF8Encoding($false)))
-  $t = $t.Replace("`r`n", "`n").Replace("`r", "`n")
-  return [int64]([Text.Encoding]::UTF8.GetByteCount($t))
+# 两份文档自身的「提交后 blob 字节数」：换行会不会被归一化取决于 git 属性 / 检出配置，
+# 所以不猜，直接用临时索引把文件 add 进去，读它真正的 blob 大小（用 GIT_INDEX_FILE 指到临时文件，
+# 不动仓库真正的暂存区）。
+function Get-StagedBlobSizes([string]$git, [string[]]$rels) {
+  $tmpIdx = Join-Path ([IO.Path]::GetTempPath()) ('gendocs-' + [guid]::NewGuid().ToString('N') + '.idx')
+  $oldIdx = $env:GIT_INDEX_FILE
+  try {
+    $env:GIT_INDEX_FILE = $tmpIdx
+    & $git -C $RepoRoot add -- $rels 2>$null | Out-Null
+    $entries = & $git -C $RepoRoot ls-files -s -- $rels
+    $map = @{}
+    foreach ($line in @($entries)) {
+      if (-not $line) { continue }
+      $parts = @($line -split "`t")
+      if ($parts.Count -lt 2) { continue }
+      $sha = @($parts[0] -split '\s+')[1]
+      $map[$parts[1]] = [int64](& $git -C $RepoRoot cat-file -s $sha)
+    }
+    return $map
+  } finally {
+    if ($oldIdx) { $env:GIT_INDEX_FILE = $oldIdx } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $tmpIdx) { Remove-Item -LiteralPath $tmpIdx -Force -ErrorAction SilentlyContinue }
+  }
 }
 
 function Write-Docs([object]$node) {
@@ -226,19 +244,20 @@ function Write-Docs([object]$node) {
   return [pscustomobject]@{ raw = $rawCount; shown = $shown; bytes = $totalBytes; kb = $totalKb }
 }
 
-# 收敛：两份文档自己的字节数也参与统计，所以生成后回填真实大小再重算一遍，
-# 直到「文档里写的尺寸」与「文档自身的尺寸」一致（通常 1~2 轮，上限 4 轮）。
+# 收敛：两份文档自己的字节数也参与统计，所以生成后回填「提交后的真实 blob 大小」再重算，
+# 直到「文档里写的尺寸」与「文档自身提交后的尺寸」一致（通常 1~2 轮，上限 4 轮）。
 $stats = $null
+$docRels = @('docs/目录结构.md', 'docs/仓库目录可视化.html')
 for ($pass = 0; $pass -lt 4; $pass++) {
   $stats = Write-Docs $root
   if ($srcMode -ne 'git' -or -not $blobMap) { break }
-  $needMd = Get-BlobBytes $mdPath
-  $needHtml = Get-BlobBytes $htmlPath
-  $mapMd = [int64]$blobMap['docs/目录结构.md']
-  $mapHtml = [int64]$blobMap['docs/仓库目录可视化.html']
-  if ($mapMd -eq $needMd -and $mapHtml -eq $needHtml) { break }
-  $blobMap['docs/目录结构.md'] = $needMd
-  $blobMap['docs/仓库目录可视化.html'] = $needHtml
+  $real = Get-StagedBlobSizes $Git $docRels
+  if (-not $real -or $real.Count -lt 2) { break }
+  $mapMd = [int64]$blobMap[$docRels[0]]
+  $mapHtml = [int64]$blobMap[$docRels[1]]
+  if ($mapMd -eq $real[$docRels[0]] -and $mapHtml -eq $real[$docRels[1]]) { break }
+  $blobMap[$docRels[0]] = $real[$docRels[0]]
+  $blobMap[$docRels[1]] = $real[$docRels[1]]
   $root = New-TreeFromBlobMap $blobMap
 }
 
