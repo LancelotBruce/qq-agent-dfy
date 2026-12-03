@@ -82,6 +82,20 @@ function Get-GitDeletions([string]$Ref) {
   return $paths
 }
 
+function Write-Sums([string]$Dir) {
+  # 输出目录里所有 zip 的 SHA256 清单：下载方（和 setup.ps1 verify 的 ④b）据此判断包是否下全。
+  $files = @(Get-ChildItem -LiteralPath $Dir -Recurse -File -Filter *.zip | Sort-Object FullName)
+  if ($files.Count -eq 0) { return }
+  $lines = @()
+  foreach ($f in $files) {
+    $rel = $f.FullName.Substring($Dir.Length + 1).Replace('\', '/')
+    $lines += ((Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLower() + '  ' + $rel)
+  }
+  $path = Join-Path $Dir 'SHA256SUMS.txt'
+  [IO.File]::WriteAllText($path, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+  "校验文件 $path  $($files.Count) 个包"
+}
+
 function Get-PluginRecord([System.IO.DirectoryInfo]$Dir, [string]$Root, [hashtable]$DeletedMap) {
   $manifest = Join-Path $Dir.FullName 'plugin.json'
   $ver = 'unknown'
@@ -122,8 +136,7 @@ function New-ManifestJson([string]$Kind, $Records, [string[]]$Removed, [string]$
   return ($obj | ConvertTo-Json -Depth 12)
 }
 
-function New-DeletionNotes($Records, [string[]]$Removed, [string]$Ref) {
-  $lines = @('# 本次删除 / 下架（自动生成）', '')
+function New-DeletionNotes($Records, [string[]]$Removed, [string]$Ref) {  $lines = @('# 本次删除 / 下架（自动生成）', '')
   if ($Ref) { $lines += "对比基准：``$Ref``"; $lines += '' }
   $deleted = @()
   foreach ($id in $Records.Keys) {
@@ -175,6 +188,7 @@ if ($Only -in @('all','core')) {
       "$($z.n)包 $($z.p)  $mb MB  $($z.c.Count) 个文件  sha256=$sha"
     }
     "合计 $([math]::Round(((Get-Item $zipRt).Length + (Get-Item $zipApp).Length)/1MB,1)) MB"
+    Write-Sums $OutDir
     return
   }
   New-ZipFromFiles $zip $CoreSrc $all.FullName
@@ -252,3 +266,5 @@ if ($Only -in @('all','single')) {
   ($rows | Sort-Object 插件 | Format-Table -AutoSize | Out-String).Trim()
   "单插件包共 $($rows.Count) 个，输出目录 $oneDir"
 }
+
+Write-Sums $OutDir

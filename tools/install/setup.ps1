@@ -15,7 +15,9 @@
 #   pwsh tools/install/setup.ps1 -Action download -Tag v0.5.1-dfy.2            # 从 Release 拉最新小包
 #   pwsh tools/install/setup.ps1 -Action launch                               # 启动并等控制台起来
 #   pwsh tools/install/setup.ps1 -Action marker                               # 按运行实例重写安装标记
+#   pwsh tools/install/setup.ps1 -Action marker -Offline                      # 不查实例，按目标目录直接补标记
 #   pwsh tools/install/setup.ps1 -Action verify                               # 完整性自检（含标记校验）
+#   pwsh tools/install/setup.ps1 -Action verify -Source <小包目录>             # 额外对照包内清单 + SHA256SUMS.txt
 #
 # 小包目录里放：core-runtime / core-app / extensions 三个主包 + QQAgent-dfy-plugin-*.zip 单插件包。
 # 更新时只装「目录里有的」组件，其它组件保持原样；-PrunePlugins 才会删除目录里已不存在的插件。
@@ -32,12 +34,17 @@ param(
   [switch]$DryRun,
   [switch]$DeepHash,
   [switch]$StrictBytes,
-  [switch]$FailOnIssue
+  [switch]$FailOnIssue,
+  # marker 离线模式：不查运行实例，直接按目标目录写最小可用标记
+  [switch]$Offline
 )
 
 $ErrorActionPreference = 'Stop'
 $StateDir = '.dfy-setup'
 $script:LogFile = ''
+# 记下用户是否显式给了 -Source：verify 只在显式给源时才对照包内清单做字节比对，
+# 否则会拿本机历史 release-split 清单去比新装的文件，报出一堆假的"大小不符"。
+$script:SourceExplicit = [bool]$Source
 
 # ---------------------------------------------------------------- 基础工具
 
@@ -48,16 +55,30 @@ function Test-IsInstallRoot([string]$p) {
 function Get-DefaultTarget {
   if ($env:DFY_TARGET) { return $env:DFY_TARGET }
   # 先按名字找：D:\ 与 C:\ 下两级里以 QQAgent 开头的目录（-Depth 1 只枚举目录，很快）
+  $all = @()
   foreach ($drive in @('D:\', 'C:\')) {
     if (-not (Test-Path -LiteralPath $drive)) { continue }
     $hits = @(Get-ChildItem -LiteralPath $drive -Directory -Recurse -Depth 1 -ErrorAction SilentlyContinue |
       Where-Object { $_.Name -match 'QQAgent' })
-    foreach ($h in ($hits | Sort-Object LastWriteTime -Descending)) {
-      if (Test-IsInstallRoot $h.FullName) { return $h.FullName }
-    }
+    foreach ($h in $hits) { if (Test-IsInstallRoot $h.FullName) { $all += $h } }
   }
-  if (Test-Path -LiteralPath 'D:\') { return 'D:\QQAgent-dfy' }
-  return (Join-Path $env:USERPROFILE 'QQAgent-dfy')
+  if ($all.Count -eq 0) {
+    if (Test-Path -LiteralPath 'D:\') { return 'D:\QQAgent-dfy' }
+    return (Join-Path $env:USERPROFILE 'QQAgent-dfy')
+  }
+  # 多命中时不能静默取"最近修改"的那个：一台机器装两台机器人（如 QQAgent-Huaijin 与 QQAgent-dfy）时极易选错。
+  # 优先认带安装标记的目录（.dfy-setup\state.json 或 .qq-agent-install.json）。
+  $marked = @($all | Where-Object {
+      (Test-Path -LiteralPath (Join-Path $_.FullName '.dfy-setup\state.json')) -or
+      (Test-Path -LiteralPath (Join-Path $_.FullName '.qq-agent-install.json'))
+    })
+  if ($marked.Count -eq 1) { return $marked[0].FullName }
+  $pool = if ($marked.Count -gt 1) { $marked } else { $all }
+  $pool = @($pool | Sort-Object LastWriteTime -Descending)
+  if ($pool.Count -eq 1) { return $pool[0].FullName }
+  Say ("发现 " + $pool.Count + " 个像样的安装目录，默认先取最近改动的那个；不对就用 -Target 指定：") 'Yellow'
+  foreach ($p in $pool) { Say ("    " + $p.FullName) 'DarkYellow' }
+  return $pool[0].FullName
 }
 
 function Get-DefaultSource {
@@ -123,6 +144,67 @@ function Get-RuntimeInstallInfo([string]$root) {
   $envDir = [string]$env:QQ_AGENT_DATA_DIR
   if ($envDir) { return @{ dataDir = [IO.Path]::GetFullPath($envDir); version = ''; source = 'QQ_AGENT_DATA_DIR' } }
   return $null
+}
+
+function Test-MarkerComplete($marker) {
+  if (-not $marker) { return $false }
+  if ($marker.schema -ne 1) { return $false }
+  if (-not $marker.dataDirectory -or [IO.Path]::IsPathRooted([string]$marker.dataDirectory) -or ([string]$marker.dataDirectory).Contains(':')) { return $false }
+  if (-not $marker.extensionDirectory -or [IO.Path]::IsPathRooted([string]$marker.extensionDirectory) -or ([string]$marker.extensionDirectory).Contains(':')) { return $false }
+  if (@('accepted', 'declined', 'not-needed') -notcontains [string]$marker.legacyMigration) { return $false }
+  return $true
+}
+
+# 离线写安装标记：不依赖运行实例（装完还没启动时也能写），内核只校验 schema / legacyMigration /
+# dataDirectory / extensionDirectory 四项，runtimeDataDirectory 留空，由首次启动或 -Action marker 回填。
+function New-InstallMarker([string]$root, [string]$countedFrom = 'install') {
+  if (-not (Test-Path -LiteralPath $root)) { throw "安装目录不存在：$root" }
+  $markerPath = Join-Path $root '.qq-agent-install.json'
+  $old = $null
+  if (Test-Path -LiteralPath $markerPath) {
+    try { $old = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $old = $null }
+  }
+  if (Test-MarkerComplete $old) {
+    return [pscustomobject]@{ written = $false; path = $markerPath; reason = '现有标记完整，未覆盖' }
+  }
+
+  $dataRel = if ($old -and $old.dataDirectory -and -not [IO.Path]::IsPathRooted([string]$old.dataDirectory)) { [string]$old.dataDirectory } else { 'data-v05' }
+  $extRel = if ($old -and $old.extensionDirectory -and -not [IO.Path]::IsPathRooted([string]$old.extensionDirectory)) { [string]$old.extensionDirectory } else { 'extensions' }
+  if (-not $extRel) { $extRel = 'extensions' }
+  if ($dataRel -eq $extRel) { $dataRel = 'data-v05' }  # 内核要求两者不重合
+
+  $version = ''
+  if ($old -and $old.version) { $version = [string]$old.version }
+  if (-not $version) {
+    try { $version = [string]((Get-Content -LiteralPath (Join-Path $root 'resources\app\package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version) } catch { $version = 'unknown' }
+  }
+  $installedAt = if ($old -and $old.installedAt) { [string]$old.installedAt } else { (Get-Date).ToString('o') }
+  $legacy = if ($old -and @('accepted', 'declined', 'not-needed') -contains [string]$old.legacyMigration) { [string]$old.legacyMigration } else { 'accepted' }
+
+  $new = [ordered]@{
+    schema                     = 1
+    version                    = $version
+    dataDirectory              = $dataRel
+    runtimeDataDirectory       = ''
+    runtimeDataDirectorySource = 'pending-first-launch'
+    extensionDirectory         = $extRel
+    legacyMigration            = $legacy
+    installedAt                = $installedAt
+    sourceVersion              = if ($old -and $old.sourceVersion) { [string]$old.sourceVersion } else { '' }
+    markerRepairedAt           = (Get-Date).ToString('o')
+    markerSource               = $countedFrom
+  }
+  $new | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $markerPath -Encoding UTF8
+  return [pscustomobject]@{ written = $true; path = $markerPath; reason = '按目标目录生成' }
+}
+
+function Show-ProtocolsHint([string]$root) {
+  $prot = Join-Path $root 'protocols'
+  $has = (Test-Path -LiteralPath $prot) -and (@(Get-ChildItem -LiteralPath $prot -Force -ErrorAction SilentlyContinue).Count -gt 0)
+  if ($has) { return }
+  Say ""
+  Say "  [!] protocols\ 是空的：三个安装包都不含 OneBot 协议端，装完还不能连 QQ。" 'Yellow'
+  Say ("      把协议端（如 SnowLuma 整个目录）放进 " + $prot + " 再启动；面板里填 WS 地址与 token。") 'DarkYellow'
 }
 
 # ---------------------------------------------------------------- 小包识别
@@ -552,6 +634,19 @@ function Invoke-Install([bool]$isUpdate) {
   if ($moved.Count -gt 0) {
     Say ("  回滚用：把 .dfy-setup\trash 里的文件按原路径搬回去即可，清单在 orphans.txt") 'DarkGray'
   }
+
+  # 安装标记必须在装完就写：缺了它内核会把扩展根回退到 resources/app，15 个插件全部静默不加载，且不报错。
+  if (-not $DryRun) {
+    $mk = New-InstallMarker $Target 'install'
+    Say ""
+    if ($mk.written) {
+      Say ("安装标记已写入：" + $mk.path + "（dataDirectory = 相对路径，runtimeDataDirectory 由首次启动回填）") 'Green'
+    } else {
+      Say ("安装标记已存在且完整，未覆盖：" + $mk.path) 'Gray'
+    }
+  }
+  Show-ProtocolsHint $Target
+
   Say ""
   Say "下一步：双击 QQ Agent.exe 或跑 -Action launch；首次启动要填 API Key、主人 QQ 等，见 README「首次配置必填项」。" 'White'
 }
@@ -560,6 +655,10 @@ function Invoke-Install([bool]$isUpdate) {
 
 function Invoke-Launch {
   if (-not (Test-Path -LiteralPath $Target)) { throw "安装目录不存在：$Target" }
+  # 启动前兜底补标记：从旧版安装器升上来、或手工拷目录时常常没有这个文件。
+  $mk = New-InstallMarker $Target 'launch'
+  if ($mk.written) { Say ("[补] 安装标记缺失，已按目标目录生成：" + $mk.path + "（首次启动回填数据目录）") 'Yellow' }
+  Show-ProtocolsHint $Target
   $exe = Join-Path $Target 'QQ Agent.exe'
   if (-not (Test-Path -LiteralPath $exe)) {
     $cand = @(Get-ChildItem -LiteralPath $Target -Filter *.exe -File | Where-Object { $_.Name -notlike 'Uninstall*' })
@@ -740,6 +839,21 @@ function Invoke-Adopt {
 function Invoke-Marker {
   $root = $Target
   if (-not (Test-Path -LiteralPath $root)) { throw "安装目录不存在：$root" }
+
+  # 离线模式：装完还没启动、或实例压根连不上时，只按目标目录写一份内核能接受的最小标记。
+  if ($Offline) {
+    Say ""
+    Say ("离线修复安装标记：" + (Join-Path $root '.qq-agent-install.json')) 'White'
+    if ($DryRun) { Say "  [预览] 未写入" 'Yellow'; return }
+    $mk = New-InstallMarker $root 'marker-offline'
+    if ($mk.written) {
+      Say "  已写入（dataDirectory 保持安装目录内相对路径；runtimeDataDirectory 留空，首次启动回填）" 'Green'
+    } else {
+      Say ("  " + $mk.reason) 'Gray'
+    }
+    return
+  }
+
   $info = Get-RuntimeInstallInfo $root
   if (-not $info -or -not $info.dataDir) { throw "拿不到运行实例的数据目录（控制台未启动且没有 QQ_AGENT_DATA_DIR）。先启动实例，或设置环境变量后再跑。" }
   if (-not (Test-Path -LiteralPath $info.dataDir)) { throw ("运行实例的数据目录不存在：" + $info.dataDir) }
@@ -1020,11 +1134,17 @@ function Invoke-Verify {
     Say "  [-] 没给 -Source，跳过" 'DarkGray'
   }
 
-  # ---- 3. 对照包内清单（给了 -Source 才有）
+  # ---- 3. 对照包内清单（必须显式给 -Source 才做）
   Say ""
-  Say ("④ 对照小包里声明的文件" + $(if ($Source -and (Test-Path -LiteralPath $Source)) { "（来源：" + $Source + "）" } else { "（没给 -Source，跳过）" })) 'White'
+  $srcGiven = $script:SourceExplicit -and $Source -and (Test-Path -LiteralPath $Source)
+  $srcLabel = if ($srcGiven) { "（来源：" + $Source + "）" } elseif ($script:SourceExplicit) { "（-Source 指向的目录不存在，跳过）" } else { "（没显式给 -Source，跳过）" }
+  Say ("④ 对照小包里声明的文件" + $srcLabel) 'White'
+  if (-not $script:SourceExplicit) {
+    Say "  [-] 不拿本机历史小包清单做比对：历史 release-split 与本机安装不同源时，换行差异会报出假的「大小不符」" 'DarkGray'
+    Say "      要对照某个小包目录，请显式加 -Source <目录>" 'DarkGray'
+  }
   $manifestPkgs = @()
-  if ($Source -and (Test-Path -LiteralPath $Source)) {
+  if ($srcGiven) {
     $pkgs = Select-Packages $Source
     $manifestPkgs = @($pkgs | Where-Object { $_.Kind -ne 'portable' })
   }
@@ -1046,7 +1166,9 @@ function Invoke-Verify {
           $dest = Join-Path $root ($rel.Replace('/', '\'))
           $actualSize = (Get-Item -LiteralPath $dest).Length
           if ($f.size -and $actualSize -ne [int64]$f.size) {
-            $isText = $rel -match '\.(js|json|md|ps1|html|css)$'
+            # 反向判断：除已知二进制后缀外一律按文本比对换行归一化后的内容。
+            # 之前是正向白名单 \.(js|json|md|ps1|html|css)$，.py/.txt/.yml 等全被漏掉，直接报"大小不符"。
+            $isText = $rel -notmatch '\.(zip|7z|gz|tgz|tar|exe|dll|msi|msix|pdb|node|so|dylib|jar|class|png|jpe?g|gif|webp|bmp|ico|svgz|woff2?|ttf|otf|eot|pdf|mp3|mp4|wav|flac|ogg|webm|dat|bin|pak|db|sqlite|pyc|pfx|cer|keystore)$'
             if ($isText -and -not $StrictBytes) {
               $localHash = Get-LocalTextHash $dest
               $zipHash = Get-ZipTextHash $p.Path $rel
@@ -1079,7 +1201,7 @@ function Invoke-Verify {
       $missingList | Select-Object -First 10 | ForEach-Object { Say ("      - " + $_) 'DarkRed' }
       if ($missingList.Count -gt 10) { Say ("      … 还有 " + ($missingList.Count - 10) + " 个") 'DarkRed' }
       if ($sizeBad.Count) {
-        Say ("  [!] 大小不符（被改过或没解全）" + $sizeBad.Count + " 个：") 'Red'
+        Say ("  [!] 与包内声明不一致" + $sizeBad.Count + " 个（版本不同 / 被改过 / 没解全）") 'Red'
         $sizeBad | Select-Object -First 6 | ForEach-Object { Say ("      - " + $_) 'DarkRed' }
       }
       if ($hashBad.Count) {
@@ -1089,6 +1211,40 @@ function Invoke-Verify {
       $bad++; $problems += ('包声明文件不一致 ' + ($missingList.Count + $sizeBad.Count + $hashBad.Count) + ' 处')
     }
     if ($sumNoManifest) { Say ("  [-] " + $sumNoManifest + " 个包没有清单（老包或手工打的），只参与了覆盖安装，不参与校验") 'DarkGray' }
+  }
+
+  # ---- 3b. 小包目录自带的 SHA256SUMS.txt（pack-split.ps1 会一并产出）
+  if ($srcGiven) {
+    $sumFile = Join-Path $Source 'SHA256SUMS.txt'
+    Say ""
+    Say "④b 对照 SHA256SUMS.txt" 'White'
+    if (-not (Test-Path -LiteralPath $sumFile)) {
+      Say "  [-] 目录里没有 SHA256SUMS.txt（老发布的包），跳过" 'DarkGray'
+    } else {
+      $sumOkN = 0; $sumBadN = 0; $sumMissN = 0
+      foreach ($line in (Get-Content -LiteralPath $sumFile -Encoding UTF8)) {
+        if (-not $line.Trim() -or $line.TrimStart().StartsWith('#')) { continue }
+        $m = [regex]::Match($line, '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$')
+        if (-not $m.Success) { continue }
+        $want = $m.Groups[1].Value.ToLower()
+        $name = $m.Groups[2].Value.Trim().Replace('/', '\')
+        $f = Join-Path $Source $name
+        if (-not (Test-Path -LiteralPath $f)) { $sumMissN++; continue }
+        $got = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLower()
+        if ($got -eq $want) { $sumOkN++ } else {
+          $sumBadN++
+          Say ("  [!] SHA256 不符：" + $name) 'Red'
+        }
+      }
+      if ($sumBadN -eq 0 -and $sumMissN -eq 0) {
+        Say ("  [OK] " + $sumOkN + " 个包与校验文件一致（下载完整）") 'Green'; $ok++
+      } elseif ($sumBadN -eq 0) {
+        Say ("  [-] 校验文件里列了、目录里没有的包 " + $sumMissN + " 个（只下一部分时正常）") 'DarkYellow'; $warn++
+      } else {
+        Say ("  [!] " + $sumBadN + " 个包下载不完整或被打过，重新下载这些包") 'Red'
+        $bad++; $problems += ('SHA256SUMS 不符 ' + $sumBadN + ' 个')
+      }
+    }
   }
 
   # ---- 4. 插件自检
@@ -1158,11 +1314,11 @@ function Invoke-Verify {
     Say ("结论：发现 " + $problems.Count + " 个问题（" + $ok + " 项通过）") 'Red'
     foreach ($p in $problems) { Say ("  · " + $p) 'Red' }
     Say ""
-    if ($Source -and (Test-Path -LiteralPath $Source)) {
+    if ($srcGiven) {
       Say ("修复：pwsh tools/install/setup.ps1 -Action update -Source " + $Source + " -Target " + $root) 'White'
       Say "      更新会按包内清单补齐缺的文件、把多出来的移进 .dfy-setup\trash\；配置文件不会被覆盖。" 'DarkGray'
     } else {
-      Say "修复：先 -Action download 或手动放好小包，再 -Action update（缺 -Source 时不知道拿哪个版本对齐）。" 'White'
+      Say "修复：先 -Action download 或手动放好小包，再 -Action update -Source <包目录>（没给源就不知道拿哪个版本对齐）。" 'White'
     }
   }
   Say ""
