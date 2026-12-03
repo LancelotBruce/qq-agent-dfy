@@ -19,7 +19,7 @@
 # 更新时只装「目录里有的」组件，其它组件保持原样；-PrunePlugins 才会删除目录里已不存在的插件。
 
 param(
-  [ValidateSet('menu','install','update','download','launch','status')]
+  [ValidateSet('menu','install','update','download','launch','status','verify')]
   [string]$Action = 'menu',
   [string]$Target = '',
   [string]$Source = '',
@@ -27,7 +27,9 @@ param(
   [string]$Repo   = 'LancelotBruce/qq-agent-dfy',
   [switch]$PrunePlugins,
   [switch]$Force,
-  [switch]$DryRun
+  [switch]$DryRun,
+  [switch]$DeepHash,
+  [switch]$FailOnIssue
 )
 
 $ErrorActionPreference = 'Stop'
@@ -527,8 +529,231 @@ function Invoke-Status {
   }
 }
 
-# ---------------------------------------------------------------- 下载小包
+# ---------------------------------------------------------------- 完整性自检
 
+function Test-FileAt([string]$rel) {
+  return (Test-Path -LiteralPath (Join-Path $Target ($rel.Replace('/', '\'))))
+}
+
+function Get-StateFileMap($state) {
+  $map = @{}
+  if ($state -and $state.components) {
+    foreach ($prop in $state.components.PSObject.Properties) {
+      foreach ($f in @($prop.Value.files)) {
+        if ($f) { $map[([string]$f)] = $prop.Name }
+      }
+    }
+  }
+  return $map
+}
+
+function Invoke-Verify {
+  if (-not (Test-Path -LiteralPath $Target)) { throw "安装目录不存在：$Target" }
+  $root = (Resolve-Path -LiteralPath $Target).Path
+  $dataDir = Get-DataDirName $root
+  $state = Read-State $root
+  $ok = 0; $bad = 0; $warn = 0
+  $problems = @()
+  $warnings = @()
+
+  Say ""
+  Say ("完整性自检：" + $root) 'White'
+  Say ("数据目录：" + $dataDir + "（不参与检查，只确认在不在）") 'DarkGray'
+  Say ""
+
+  # ---- 1. 安装根结构
+  Say "① 安装根结构" 'White'
+  $exe = Get-ChildItem -LiteralPath $root -Filter *.exe -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -notlike 'Uninstall*' } | Select-Object -First 1
+  if ($exe) { Say ("  [OK] 可执行：" + $exe.Name) 'Green'; $ok++ }
+  else { Say "  [!] 根目录没有可执行文件（QQ Agent.exe 丢了？）" 'Red'; $bad++; $problems += '缺少可执行文件' }
+
+  $struct = @(
+    @{ p = 'resources\app\package.json'; need = $true;  name = 'resources\app\package.json' },
+    @{ p = 'resources\app\src\kernel';   need = $true;  name = 'resources\app\src\kernel' },
+    @{ p = 'resources\app\node_modules'; need = $false; name = 'resources\app\node_modules（运行依赖）' },
+    @{ p = 'resources\app\bundled';      need = $true;  name = 'resources\app\bundled' },
+    @{ p = 'extensions\plugins';         need = $true;  name = 'extensions\plugins' },
+    @{ p = 'extensions\skills';          need = $false; name = 'extensions\skills' },
+    @{ p = $dataDir;                     need = $false; name = ($dataDir + '（运行期数据）') }
+  )
+  foreach ($s in $struct) {
+    if (Test-Path -LiteralPath (Join-Path $root $s.p)) {
+      Say ("  [OK] " + $s.name) 'Green'; $ok++
+    } elseif ($s.need) {
+      Say ("  [!] 缺 " + $s.name) 'Red'; $bad++; $problems += ("缺 " + $s.name)
+    } else {
+      Say ("  [-] 没有 " + $s.name + "（不致命）") 'DarkYellow'; $warn++; $warnings += ("没有 " + $s.name)
+    }
+  }
+  $nm = Join-Path $root 'resources\app\node_modules'
+  if (Test-Path -LiteralPath $nm) {
+    $nmCount = @(Get-ChildItem -LiteralPath $nm -Directory -ErrorAction SilentlyContinue).Count
+    if ($nmCount -ge 10) { Say ("  [OK] node_modules 依赖目录 " + $nmCount + " 个") 'Green'; $ok++ }
+    else { Say ("  [!] node_modules 只有 " + $nmCount + " 个依赖目录，疑似依赖不全（npm install --omit=dev 可补）") 'Red'; $bad++; $problems += ('node_modules 只有 ' + $nmCount + ' 个依赖目录') }
+  }
+
+  # ---- 2. 组件清单（state.json）
+  Say ""
+  Say "② 组件清单核对（.dfy-setup\state.json）" 'White'
+  if (-not $state) {
+    Say "  [-] 没有安装清单：这个目录不是启动器装的，或曾手工解压" 'DarkYellow'
+    Say "      只能做结构与插件自检；跑一次 -Action update 即可建档，之后能查文件级缺失。" 'DarkGray'
+    $warn++
+  } else {
+    $fileMap = Get-StateFileMap $state
+    $missing = @()
+    foreach ($rel in $fileMap.Keys) { if (-not (Test-FileAt $rel)) { $missing += $rel } }
+    $when = ''
+    try { $when = ([datetime]$state.installedAt).ToString('yyyy-MM-dd HH:mm') } catch { $when = [string]$state.installedAt }
+    Say ("  清单日期：" + $when + "  tag=" + $state.tag + "  组件 " + @($state.components.PSObject.Properties).Count + " 个、文件 " + $fileMap.Count + " 个") 'Gray'
+    if ($missing.Count -eq 0) {
+      Say ("  [OK] 清单内文件都在") 'Green'; $ok++
+    } else {
+      Say ("  [!] 清单内有 " + $missing.Count + " 个文件不见了：") 'Red'
+      $missing | Select-Object -First 10 | ForEach-Object { Say ("      - " + $_) 'DarkRed' }
+      if ($missing.Count -gt 10) { Say ("      … 还有 " + ($missing.Count - 10) + " 个") 'DarkRed' }
+      $bad++; $problems += ('清单内缺 ' + $missing.Count + ' 个文件')
+    }
+  }
+
+  # ---- 3. 对照包内清单（给了 -Source 才有）
+  Say ""
+  Say ("③ 对照小包里声明的文件" + $(if ($Source -and (Test-Path -LiteralPath $Source)) { "（来源：" + $Source + "）" } else { "（没给 -Source，跳过）" })) 'White'
+  $manifestPkgs = @()
+  if ($Source -and (Test-Path -LiteralPath $Source)) {
+    $pkgs = Select-Packages $Source
+    $manifestPkgs = @($pkgs | Where-Object { $_.Kind -ne 'portable' })
+  }
+  if ($manifestPkgs.Count -eq 0) {
+    Say "  [-] 跳过（没有小包目录或里面没有可识别的小包）" 'DarkGray'
+  } else {
+    $sumOk = 0; $sumBad = 0; $sumNoManifest = 0
+    $missingList = @()
+    $sizeBad = @()
+    $hashBad = @()
+    foreach ($p in $manifestPkgs) {
+      $mf = Get-ZipManifest $p.Path
+      if (-not $mf -or -not $mf.plugins) { $sumNoManifest++; continue }
+      foreach ($prop in $mf.plugins.PSObject.Properties) {
+        foreach ($f in @($prop.Value.files)) {
+          $rel = [string]$f.path
+          if (-not $rel) { continue }
+          if (-not (Test-FileAt $rel)) { $missingList += $rel; continue }
+          $dest = Join-Path $root ($rel.Replace('/', '\'))
+          if ($f.size -and (Get-Item -LiteralPath $dest).Length -ne [int64]$f.size) {
+            $sizeBad += ("{0}（声明 {1}，实际 {2}）" -f $rel, $f.size, (Get-Item -LiteralPath $dest).Length)
+            continue
+          }
+          if ($DeepHash -and $f.sha256) {
+            $h = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLower()
+            if ($h -ne ([string]$f.sha256).ToLower()) { $hashBad += $rel; continue }
+          }
+          $sumOk++
+        }
+      }
+    }
+    if ($sumOk -eq 0 -and $missingList.Count -eq 0 -and $sizeBad.Count -eq 0 -and $hashBad.Count -eq 0) {
+      Say "  [-] 没读到任何清单文件（这批包可能是加清单之前打的，重打一次才带校验信息）" 'DarkYellow'
+      $warn++
+    } elseif ($missingList.Count -eq 0 -and $sizeBad.Count -eq 0 -and $hashBad.Count -eq 0) {
+      Say ("  [OK] 小包声明的文件都在、大小一致（" + $sumOk + " 个" + $(if ($DeepHash) { "，含 SHA256" } else { '' }) + "）") 'Green'; $ok++
+    } else {
+      if ($missingList.Count) { Say ("  [!] 包里有、盘上没有 " + $missingList.Count + " 个：") 'Red' }
+      $missingList | Select-Object -First 10 | ForEach-Object { Say ("      - " + $_) 'DarkRed' }
+      if ($missingList.Count -gt 10) { Say ("      … 还有 " + ($missingList.Count - 10) + " 个") 'DarkRed' }
+      if ($sizeBad.Count) {
+        Say ("  [!] 大小不符（被改过或没解全）" + $sizeBad.Count + " 个：") 'Red'
+        $sizeBad | Select-Object -First 6 | ForEach-Object { Say ("      - " + $_) 'DarkRed' }
+      }
+      if ($hashBad.Count) {
+        Say ("  [!] SHA256 不符 " + $hashBad.Count + " 个：") 'Red'
+        $hashBad | Select-Object -First 6 | ForEach-Object { Say ("      - " + $_) 'DarkRed' }
+      }
+      $bad++; $problems += ('包声明文件不一致 ' + ($missingList.Count + $sizeBad.Count + $hashBad.Count) + ' 处')
+    }
+    if ($sumNoManifest) { Say ("  [-] " + $sumNoManifest + " 个包没有清单（老包或手工打的），只参与了覆盖安装，不参与校验") 'DarkGray' }
+  }
+
+  # ---- 4. 插件自检
+  Say ""
+  Say "④ 插件目录自检" 'White'
+  $plugDir = Join-Path $root 'extensions\plugins'
+  $plugins = 0; $pluginBad = 0
+  if (Test-Path -LiteralPath $plugDir) {
+    foreach ($d in (Get-ChildItem -LiteralPath $plugDir -Directory | Sort-Object Name)) {
+      $plugins++
+      $problemsHere = @()
+      $pj = Join-Path $d.FullName 'plugin.json'
+      if (-not (Test-Path -LiteralPath $pj)) {
+        $problemsHere += '缺 plugin.json'
+      } else {
+        try {
+          $j = Get-Content -LiteralPath $pj -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($j.id -and ([string]$j.id -ne $d.Name)) { $problemsHere += ('id 写成 ' + $j.id + '，与目录名不符') }
+          if (-not $j.version) { $problemsHere += '没有 version' }
+          foreach ($panel in @($j.panels)) {
+            if (-not $panel -or -not $panel.entry) { continue }
+            $entryRel = ([string]$panel.entry).Replace('/', '\')
+            $hit = (Test-Path -LiteralPath (Join-Path $d.FullName $entryRel)) -or
+                   (Test-Path -LiteralPath (Join-Path $d.FullName ('ui\' + $entryRel)))
+            if (-not $hit) { $problemsHere += ('面板 ' + $panel.id + ' 的 ' + $panel.entry + ' 不存在') }
+          }
+        } catch { $problemsHere += 'plugin.json 不是合法 JSON' }
+      }
+      if (-not (Test-Path -LiteralPath (Join-Path $d.FullName 'index.js'))) { $problemsHere += '缺 index.js（插件的加载入口）' }
+      if ($problemsHere.Count) {
+        $pluginBad++
+        Say ("  [!] " + $d.Name + "：" + ($problemsHere -join '；')) 'Red'
+        $problems += ($d.Name + '：' + ($problemsHere -join '；'))
+      }
+    }
+    if ($plugins -eq 0) {
+      Say "  [!] extensions\plugins 是空的" 'Red'; $bad++; $problems += '插件目录为空'
+    } elseif ($pluginBad -eq 0) { Say ("  [OK] " + $plugins + " 个插件目录结构都正常（plugin.json / index.js / 面板入口）") 'Green'; $ok++ }
+    else { Say ("  " + $plugins + " 个插件里有 " + $pluginBad + " 个不对劲") 'Yellow'; $bad++ }
+
+    $skillsDir = Join-Path $root 'extensions\skills'
+    if (Test-Path -LiteralPath $skillsDir) {
+      $skillBad = 0
+      foreach ($d in (Get-ChildItem -LiteralPath $skillsDir -Directory)) {
+        $sj = Join-Path $d.FullName 'skill.json'
+        $pj2 = Join-Path $d.FullName 'plugin.json'
+        $hasMeta = (Test-Path -LiteralPath $sj) -or (Test-Path -LiteralPath $pj2)
+        $hasEntry = (Test-Path -LiteralPath (Join-Path $d.FullName 'index.js')) -or (Test-Path -LiteralPath (Join-Path $d.FullName 'SKILL.md'))
+        if (-not $hasMeta) { Say ("  [!] 技能 " + $d.Name + " 缺 skill.json / plugin.json") 'Red'; $skillBad++ }
+        elseif (-not $hasEntry) { Say ("  [!] 技能 " + $d.Name + " 既没有 index.js 也没有 SKILL.md") 'Red'; $skillBad++ }
+      }
+      if ($skillBad -eq 0) { Say ("  [OK] 技能目录结构正常") 'Green' }
+      else { $bad++ }
+    }
+  } else {
+    Say "  [!] 没有 extensions\plugins" 'Red'; $bad++
+  }
+
+  # ---- 5. 结论
+  Say ""
+  Say ("-" * 58) 'DarkGray'
+  if ($bad -eq 0) {
+    if ($warn -eq 0) { Say ("结论：完整（" + $ok + " 项通过）") 'Green' }
+    else { Say ("结论：可用，有 " + $warn + " 处提示（" + $ok + " 项通过）") 'Green' }
+    foreach ($w in $warnings) { Say ("  · " + $w) 'DarkYellow' }
+  } else {
+    Say ("结论：发现 " + $problems.Count + " 个问题（" + $ok + " 项通过）") 'Red'
+    foreach ($p in $problems) { Say ("  · " + $p) 'Red' }
+    Say ""
+    if ($Source -and (Test-Path -LiteralPath $Source)) {
+      Say ("修复：pwsh tools/install/setup.ps1 -Action update -Source " + $Source + " -Target " + $root) 'White'
+      Say "      更新会按包内清单补齐缺的文件、把多出来的移进 .dfy-setup\trash\；配置文件不会被覆盖。" 'DarkGray'
+    } else {
+      Say "修复：先 -Action download 或手动放好小包，再 -Action update（缺 -Source 时不知道拿哪个版本对齐）。" 'White'
+    }
+  }
+  Say ""
+  if ($FailOnIssue -and $bad -gt 0 -and $Action -eq 'verify') { exit 2 }
+}
+
+# ---------------------------------------------------------------- 下载小包
 function Invoke-Download {
   $api = "https://api.github.com/repos/$Repo/releases"
   $uri = if ($Tag) { "$api/tags/$Tag" } else { "$api/latest" }
@@ -587,6 +812,7 @@ function Invoke-Menu {
     Say "  3  从 GitHub 拉最新小包"
     Say "  4  启动"
     Say "  5  检查现状"
+    Say "  6  完整性自检（扫结构 / 清单 / 插件）"
     Say "  0  退出"
     $ans = Read-Host "选择"
     switch ($ans) {
@@ -595,6 +821,7 @@ function Invoke-Menu {
       '3' { $Action = 'download'; Invoke-Download }
       '4' { $Action = 'launch'; Invoke-Launch }
       '5' { $Action = 'status'; Invoke-Status }
+      '6' { $Action = 'verify'; Invoke-Verify }
       '0' { return }
       default { Say "没有这个选项" 'Yellow' }
     }
@@ -614,6 +841,7 @@ try {
     'download' { Invoke-Download }
     'launch'   { Invoke-Launch }
     'status'   { Invoke-Status }
+    'verify'   { Invoke-Verify }
   }
 } catch {
   Say ""

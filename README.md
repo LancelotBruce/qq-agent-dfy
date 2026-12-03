@@ -117,17 +117,28 @@ zip 覆盖解压有个通病：**只会多出文件，不会删掉新版里已�
 
 1. 把 Release 里的小包（`core-runtime` / `core-app` / `extensions` / `QQAgent-dfy-plugin-*.zip`）放进 `tools\install\packages\`；也可以放任意目录，用 `-Source` 指定。
 2. 双击仓库根目录的 `setup.cmd`（等价于 `tools\install\setup.cmd`），进菜单。
-3. 菜单五项：新装、更新（比对清单+清幽灵文件）、从 GitHub 拉最新小包、启动、检查现状。
+3. 菜单六项：新装、更新（比对清单+清幽灵文件）、从 GitHub 拉最新小包、启动、检查现状、完整性自检。
 
 命令行等价写法：
 
 ```powershell
 pwsh tools/install/setup.ps1 -Action status                  # 看装了什么、extensions 下有多少清单外文件
+pwsh tools/install/setup.ps1 -Action verify                  # 完整性自检：结构 / 清单 / 插件三层
+pwsh tools/install/setup.ps1 -Action verify -DeepHash        # 再逐个比对 SHA256（慢一点，能查内容被改）
 pwsh tools/install/setup.ps1 -Action update -DryRun           # 先预览：装什么、删什么
 pwsh tools/install/setup.ps1 -Action update                   # 按清单更新，幽灵文件进 trash
 pwsh tools/install/setup.ps1 -Action download -Tag v0.5.1-dfy.2  # 直接从 Release 拉，不必手动下
 pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控制台起来
 ```
+
+`-Action verify` 查什么：
+
+1. **安装根结构**：可执行文件、`resources\app\package.json`、`src\kernel`、`bundled`、`extensions\plugins`、`node_modules`（依赖目录太少会提示重装依赖）；`data-v05` 只确认在不在。
+2. **清单文件**：`.dfy-setup\state.json` 里记的文件逐个查在不在。没有清单（手工解压的老目录）只会提示先跑一次 `update` 建档。
+3. **包内声明**：给了 `-Source` 就打开小包的 `__manifest__.json`，比对路径有没有、大小对不对；加 `-DeepHash` 再比 SHA256。被删的文件、被改了一半的文件都会点名。
+4. **插件本身**：每个插件的 `plugin.json` 能否解析、`id` 是否与目录名一致、有没有 `index.js`、`panels[].entry` 指向的页面在不在（页面在 `ui\` 下的也认）；技能目录查 `skill.json`/`plugin.json` 与入口文件。
+
+结论一行给判断：`完整` / `可用，有 N 处提示` / `发现 N 个问题`，后者直接给出对应的 `update` 命令；`-FailOnIssue` 时发现问题以退出码 2 结束，方便写进计划任务或 CI。
 
 几条规则写在脚本里，不用记：
 
@@ -276,4 +287,5 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-12-03：`fish-find-chicken` **1.3.1** 修提示词双写与 `available` 停用语义；`sticker-steal` **5.5.9 / 5.5.10**：指引死路、描述脱节、版本漂移、关闭开关显式化，挑图热路径去掉对全库的 `statSync`；`topic-ledger` **1.3.7 / 1.3.8**：截断索引、编号歧义、描述漂移、补录上限，以及两个「链迟迟不整理」的闸口补日志；`xhh-post` **1.0.12** 只标注真压缩、发图拿不到通道时告警。
 - 2026-12-03：新增插件 `music-link-voice` **1.1.0**——群里出现酷狗 / QQ音乐 / 网易云 / 酷我的歌曲链接就转成一条 QQ 语音条（`before-incoming` 直接 skip，模型不介入），另有「/点歌 歌名」与模型工具 `music_voice`；取链走 Q音 `musicu.fcg` 的 `vkey` 接口、按歌名与歌手打分配对、平台拒收超长语音时自动退 180/120/60/30 秒，无会员 Cookie 只能拿免费歌。插件数由 14 增至 **15**，仍不含 `dfy-chronicle`（仓库侧保持脱敏子集）。
 - 2026-12-03：打包 / 安装补「覆盖不删旧文件」的兜底。`tools/pack-split.ps1` 给插件包与单插件包生成 `__manifest__.json`（当前文件 + 大小 + SHA256、本版相对上一发布 tag 的 `deleted`、`removedPlugins`），并输出 `*.manifest.json` 与 `*.deletions.md`；新增 `tools/apply-package.ps1`（默认 dry-run，`-Apply` 才执行），按包内文件清单扫描目标插件目录，包外旧文件移到 `_install-backup/<时间戳>/` 而不是删除，`config.json` / `data/**` / `*.local.json` / `node_modules/**` 由 `tools/apply-package.keep.json` 保护。README 补「覆盖安装与旧文件清理」一节。
-- 2026-12-03：新增 `tools/install/` 安装启动器（根目录 `setup.cmd` 是双击入口）——整套新装 / 更新不用记参数：`install / update / download / launch / status` 五个动作，更新时优先读包内 `__manifest__.json` 的 `deleted` 与 `removedPlugins`，没有清单才退回比对 `.dfy-setup\state.json` 里记的旧文件；幽灵文件移进 `.dfy-setup\trash\<时间>\`（附 `orphans.txt`），`config.json` / `data/` / `data-v05` / `*.bak` 一类只跳过不覆盖不删除；支持 `-DryRun` 预览、`-PrunePlugins` 下架、从 Release 直接拉小包，并在启动后等控制台 3210 就绪。
+- 2026-12-03：新增 `tools/install/` 安装启动器（根目录 `setup.cmd` 是双击入口）——整套新装 / 更新不用记参数：`install / update / download / launch / status / verify` 六个动作，更新时优先读包内 `__manifest__.json` 的 `deleted` 与 `removedPlugins`，没有清单才退回比对 `.dfy-setup\state.json` 里记的旧文件；幽灵文件移进 `.dfy-setup\trash\<时间>\`（附 `orphans.txt`），`config.json` / `data/` / `data-v05` / `*.bak` 一类只跳过不覆盖不删除；支持 `-DryRun` 预览、`-PrunePlugins` 下架、从 Release 直接拉小包，并在启动后等控制台 3210 就绪。
+- 2026-12-03：启动器补 `-Action verify` 完整性自检（菜单第 6 项）——四层检查：安装根结构（exe、`resources\app` 的 package.json/kernel/bundled/node_modules、`extensions`）、`state.json` 清单内文件是否还在、给了 `-Source` 时按包内 `__manifest__.json` 比对路径与大小（`-DeepHash` 再比 SHA256）、每个插件目录的 `plugin.json`（能否解析、`id` 与目录名是否一致、`index.js`、`panels[].entry` 是否落在根或 `ui\` 下）。结论分「完整 / 可用但有提示 / 发现 N 个问题」，后者直接打印对应的 `update` 修复命令；`-FailOnIssue` 发现问题退出码 2，可挂计划任务。
