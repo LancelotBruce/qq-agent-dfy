@@ -19,7 +19,7 @@
 # 更新时只装「目录里有的」组件，其它组件保持原样；-PrunePlugins 才会删除目录里已不存在的插件。
 
 param(
-  [ValidateSet('menu','install','update','download','launch','status','verify')]
+  [ValidateSet('menu','install','update','download','launch','status','verify','adopt')]
   [string]$Action = 'menu',
   [string]$Target = '',
   [string]$Source = '',
@@ -187,6 +187,27 @@ function Get-ZipManifest([string]$zipPath) {
   } catch { return $null }
 }
 
+# 读合集包里每个插件的 plugin.json 版本（用于判断合集包会不会把已装的插件打回旧版）
+function Get-ZipPluginVersions([string]$zipPath) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+  $map = @{}
+  try {
+    $z = [IO.Compression.ZipFile]::OpenRead($zipPath)
+    try {
+      foreach ($e in $z.Entries) {
+        if ($e.FullName -notmatch '^extensions/plugins/([^/]+)/plugin\.json$') { continue }
+        $id = $Matches[1]
+        $sr = New-Object IO.StreamReader($e.Open(), [Text.Encoding]::UTF8)
+        try {
+          $j = $sr.ReadToEnd() | ConvertFrom-Json
+          if ($j.version) { $map[$id] = [string]$j.version }
+        } catch {} finally { $sr.Dispose() }
+      }
+    } finally { $z.Dispose() }
+  } catch {}
+  return $map
+}
+
 function Get-ManifestFacts($manifest) {
   $deleted = @()
   $removed = @()
@@ -263,6 +284,60 @@ function Invoke-Install([bool]$isUpdate) {
 
   $state = Read-State $Target
   $dataDir = Get-DataDirName $Target
+
+  # 防降级 / 防重复：组件小包版本比已装旧就跳过；版本相同也跳过（要重装同版本加 -Force）。
+  # （发布包落后于本机迭代时，盲目 update 会把插件打回旧版；chronicle 那类事故在这里拦住）
+  $olderSkipped = @()
+  $sameSkipped = @()
+  if ($state -and $state.components) {
+    $kept = @()
+    foreach ($p in $pkgs) {
+      # 合集包（extensions）也带插件代码：只要包里某个插件的版本比已装旧，整包就跳过
+      if ($p.Kind -eq 'extensions') {
+        $inside = Get-ZipPluginVersions $p.Path
+        $regress = @()
+        foreach ($id in $inside.Keys) {
+          $cKey = 'plugin:' + $id
+          if (-not ($state.components.PSObject.Properties.Name -contains $cKey)) { continue }
+          $iv = $state.components.($cKey).version
+          if ($iv -and (Test-VersionOlder $inside[$id] $iv)) { $regress += ($id + ' ' + $inside[$id] + '<' + $iv) }
+        }
+        if ($regress.Count -gt 0) {
+          $olderSkipped += [pscustomobject]@{ Key = $p.Key; Pkg = $p.Version; Installed = ($regress -join '、'); File = (Split-Path $p.Path -Leaf); Note = '包内含旧版插件' }
+          continue
+        }
+      }
+      $inst = $null
+      if ($state.components.PSObject.Properties.Name -contains $p.Key) { $inst = $state.components.($p.Key) }
+      if ($inst -and $inst.version) {
+        if (Test-VersionOlder $p.Version $inst.version) {
+          $olderSkipped += [pscustomobject]@{ Key = $p.Key; Pkg = $p.Version; Installed = $inst.version; File = (Split-Path $p.Path -Leaf); Note = '' }
+          continue
+        }
+        if (-not $Force -and -not (Test-VersionOlder $inst.version $p.Version)) {
+          $sameSkipped += [pscustomobject]@{ Key = $p.Key; Ver = $p.Version }
+          continue
+        }
+      }
+      $kept += $p
+    }
+    $pkgs = @($kept)
+  }
+  if ($olderSkipped.Count -gt 0) {
+    Say ""
+    Say ("防降级：跳过 " + $olderSkipped.Count + " 个比已装版本旧的小包（要强制覆盖加 -Force）") 'Yellow'
+    foreach ($s in $olderSkipped) { Say ("  - " + $s.Key + "：包 " + $s.Pkg + "，" + $(if ($s.Note) { $s.Note + "（" + $s.Installed + "）" } else { "< 已装 " + $s.Installed }) + "（" + $s.File + "）") 'DarkYellow' }
+  }
+  if ($sameSkipped.Count -gt 0) {
+    Say ""
+    Say ("已是同版本，跳过 " + $sameSkipped.Count + " 个组件（-Force 可强制重装）") 'Gray'
+    foreach ($s in $sameSkipped) { Say ("  - " + $s.Key + " " + $s.Ver) 'DarkGray' }
+  }
+  if ($pkgs.Count -eq 0) {
+    Say ""
+    Say "本次没有需要装的组件：全部与已装版本相同或被防降级跳过，安装目录不做任何改动。" 'Green'
+    return
+  }
   if (-not $state -and -not $isUpdate -and -not $DryRun) {
     $existing = @(Get-ChildItem -LiteralPath $Target -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne $StateDir })
     if ($existing.Count -gt 0 -and -not $Force) {
@@ -529,6 +604,114 @@ function Invoke-Status {
   }
 }
 
+# ---------------------------------------------------------------- 版本比较与防降级
+
+function ConvertTo-VerParts([string]$v) {
+  return @((([string]$v) -split '[^0-9]+') | Where-Object { $_ -ne '' } | ForEach-Object { [int]$_ })
+}
+
+function Test-VersionOlder([string]$candidate, [string]$baseline) {
+  if (-not $candidate -or -not $baseline) { return $false }
+  $a = ConvertTo-VerParts $candidate
+  $b = ConvertTo-VerParts $baseline
+  $n = [Math]::Max($a.Count, $b.Count)
+  for ($i = 0; $i -lt $n; $i++) {
+    $x = if ($i -lt $a.Count) { $a[$i] } else { 0 }
+    $y = if ($i -lt $b.Count) { $b[$i] } else { 0 }
+    if ($x -lt $y) { return $true }
+    if ($x -gt $y) { return $false }
+  }
+  return $false
+}
+
+# ---------------------------------------------------------------- 以现有安装建档（adopt）
+
+function Invoke-Adopt {
+  if (-not (Test-Path -LiteralPath $Target)) { throw "安装目录不存在：$Target" }
+  $root = (Resolve-Path -LiteralPath $Target).Path
+  if (-not (Test-Path -LiteralPath (Join-Path $root 'resources\app'))) { throw "不像安装目录（缺 resources\app）：$root" }
+
+  $state = Read-State $root
+  if ($state -and -not $Force) {
+    throw ("已经有安装清单（" + $state.installedAt + "）。要用当前磁盘状态重建请加 -Force——只重写 .dfy-setup\state.json，不动任何安装文件。")
+  }
+
+  $dataDir = Get-DataDirName $root
+  $appVer = ''
+  try { $appVer = [string]((Get-Content -LiteralPath (Join-Path $root 'resources\app\package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version) } catch { $appVer = 'unknown' }
+
+  Say ""
+  Say ("以现有安装建档：" + $root) 'White'
+  Say ("版本口径：" + $appVer + "（取自 resources\app\package.json，不是发布包）") 'Gray'
+  Say ""
+
+  $buckets = @{ 'core-runtime' = @(); 'core-app' = @(); 'extensions' = @() }
+  $skipRe = '\\(data-v05|logs|protocols|_patch-kit|_probe|_backup-|\.git|\.dfy-setup)\\'
+  foreach ($f in (Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+    $rel = $f.FullName.Substring($root.Length + 1)
+    $relFs = $rel.Replace('\', '/')
+    if ($rel -match $skipRe) { continue }
+    if ($rel -eq $dataDir -or $rel.StartsWith($dataDir + '\')) { continue }
+    if (Test-KeepPath $relFs $dataDir) { continue }
+    if ($rel -match '^resources\\app\\') { $k = 'core-app' }
+    elseif ($rel -match '^extensions\\plugins\\([^\\]+)\\') { $k = 'plugin:' + $Matches[1] }
+    elseif ($rel -match '^extensions\\skills\\([^\\]+)\\') { $k = 'skill:' + $Matches[1] }
+    elseif ($rel -match '^extensions\\') { $k = 'extensions' }
+    elseif ($rel -match '^locales\\' -or $rel -notmatch '\\') { $k = 'core-runtime' }
+    else { continue }
+    if (-not $buckets.ContainsKey($k)) { $buckets[$k] = @() }
+    $buckets[$k] += [pscustomobject]@{ path = $relFs; size = [int64]$f.Length }
+  }
+
+  # 版本口径：插件/技能各自读自己的 plugin.json，别的组件用 app 版本
+  $comps = [ordered]@{}
+  $total = 0
+  $order = @('core-runtime', 'core-app', 'extensions') + @($buckets.Keys | Where-Object { $_ -like 'plugin:*' -or $_ -like 'skill:*' } | Sort-Object)
+  foreach ($k in $order) {
+    if (-not $buckets.ContainsKey($k)) { continue }
+    $list = @($buckets[$k])
+    if ($list.Count -eq 0) { continue }
+    $total += $list.Count
+    $ver = $appVer
+    if ($k -like 'plugin:*') {
+      $pjPath = Join-Path $root ('extensions\plugins\' + $k.Substring(7) + '\plugin.json')
+      if (Test-Path -LiteralPath $pjPath) { try { $ver = [string]((Get-Content -LiteralPath $pjPath -Raw -Encoding UTF8 | ConvertFrom-Json).version) } catch {} }
+    } elseif ($k -like 'skill:*') {
+      $sjPath = Join-Path $root ('extensions\skills\' + $k.Substring(6) + '\skill.json')
+      if (Test-Path -LiteralPath $sjPath) { try { $ver = [string]((Get-Content -LiteralPath $sjPath -Raw -Encoding UTF8 | ConvertFrom-Json).version) } catch {} }
+    }
+    $mb = [math]::Round((($list | Measure-Object -Property size -Sum).Sum) / 1MB, 1)
+    Say ("  " + $k.PadRight(22) + $list.Count.ToString().PadLeft(5) + " 个文件  " + $mb.ToString().PadLeft(7) + " MB  " + $ver) 'Gray'
+    $comps[$k] = [pscustomobject]@{
+      version = $ver
+      stamp   = (Get-Date -Format 'yyyyMMdd')
+      package = '(adopt 当前安装，非发布包)'
+      source  = 'adopt'
+      files   = $list
+    }
+  }
+  Say ""
+  Say ("合计 " + $total + " 个文件进入基线（文件名 + 大小），运行期目录（" + $dataDir + " / logs / protocols）和数据目录外的东西不计") 'Gray'
+
+  $newState = [pscustomobject]@{
+    schema      = 2
+    tag         = $appVer
+    target      = $root
+    installedAt = (Get-Date).ToString('o')
+    adoptedAt   = (Get-Date).ToString('o')
+    components  = [pscustomobject]$comps
+  }
+  if ($DryRun) {
+    Say ""
+    Say "[预览] 将写入 .dfy-setup\state.json（未写入）" 'Yellow'
+    return
+  }
+  Save-State $root $newState
+  Say ""
+  Say ("清单已写入：" + (Join-Path $root ($StateDir + '\state.json'))) 'Green'
+  Say "  这是磁盘现状快照，没有改动、也没有补装任何文件；之后 -Action verify 会按它查文件少没少、被改没改。" 'DarkGray'
+}
+
 # ---------------------------------------------------------------- 完整性自检
 
 function Test-FileAt([string]$rel) {
@@ -540,7 +723,9 @@ function Get-StateFileMap($state) {
   if ($state -and $state.components) {
     foreach ($prop in $state.components.PSObject.Properties) {
       foreach ($f in @($prop.Value.files)) {
-        if ($f) { $map[([string]$f)] = $prop.Name }
+        if (-not $f) { continue }
+        if ($f -is [string]) { $map[$f] = [pscustomobject]@{ component = $prop.Name; size = $null } }
+        elseif ($f.path) { $map[[string]$f.path] = [pscustomobject]@{ component = $prop.Name; size = $f.size } }
       }
     }
   }
@@ -591,6 +776,20 @@ function Invoke-Verify {
     $nmCount = @(Get-ChildItem -LiteralPath $nm -Directory -ErrorAction SilentlyContinue).Count
     if ($nmCount -ge 10) { Say ("  [OK] node_modules 依赖目录 " + $nmCount + " 个") 'Green'; $ok++ }
     else { Say ("  [!] node_modules 只有 " + $nmCount + " 个依赖目录，疑似依赖不全（npm install --omit=dev 可补）") 'Red'; $bad++; $problems += ('node_modules 只有 ' + $nmCount + ' 个依赖目录') }
+    # 依赖声明逐个核对（比数目录更准：声明了没装就是真缺）
+    $pkgJson = Join-Path $root 'resources\app\package.json'
+    if (Test-Path -LiteralPath $pkgJson) {
+      try {
+        $deps = @((Get-Content -LiteralPath $pkgJson -Raw -Encoding UTF8 | ConvertFrom-Json).dependencies.PSObject.Properties | ForEach-Object { $_.Name })
+        $deps = @($deps | Where-Object { $_ -ne 'electron' })
+        $depMissing = @($deps | Where-Object { -not (Test-Path -LiteralPath (Join-Path $nm $_)) })
+        if ($depMissing.Count -eq 0) { Say ("  [OK] package.json 声明的 " + $deps.Count + " 个依赖都在") 'Green'; $ok++ }
+        else {
+          Say ("  [!] 声明了但没装：" + ($depMissing -join ', ')) 'Red'
+          $bad++; $problems += ('依赖缺失：' + ($depMissing -join ', '))
+        }
+      } catch { Say ("  [-] package.json 读不了，跳过依赖核对：" + $_.Exception.Message) 'DarkYellow'; $warn++ }
+    }
   }
 
   # ---- 2. 组件清单（state.json）
@@ -603,23 +802,92 @@ function Invoke-Verify {
   } else {
     $fileMap = Get-StateFileMap $state
     $missing = @()
-    foreach ($rel in $fileMap.Keys) { if (-not (Test-FileAt $rel)) { $missing += $rel } }
+    $sizeBad = @()
+    foreach ($rel in $fileMap.Keys) {
+      if (-not (Test-FileAt $rel)) { $missing += $rel; continue }
+      $meta = $fileMap[$rel]
+      if ($meta.size) {
+        $actual = (Get-Item -LiteralPath (Join-Path $root ($rel.Replace('/', '\')))).Length
+        if ([int64]$actual -ne [int64]$meta.size) { $sizeBad += ("{0}（清单 {1}，实际 {2}）" -f $rel, $meta.size, $actual) }
+      }
+    }
     $when = ''
     try { $when = ([datetime]$state.installedAt).ToString('yyyy-MM-dd HH:mm') } catch { $when = [string]$state.installedAt }
-    Say ("  清单日期：" + $when + "  tag=" + $state.tag + "  组件 " + @($state.components.PSObject.Properties).Count + " 个、文件 " + $fileMap.Count + " 个") 'Gray'
-    if ($missing.Count -eq 0) {
-      Say ("  [OK] 清单内文件都在") 'Green'; $ok++
+    $kindText = $(if ($state.adoptedAt) { '（adopt 现状快照）' } else { '' })
+    Say ("  清单日期：" + $when + "  tag=" + $state.tag + "  组件 " + @($state.components.PSObject.Properties).Count + " 个、文件 " + $fileMap.Count + " 个" + $kindText) 'Gray'
+    if ($missing.Count -eq 0 -and $sizeBad.Count -eq 0) {
+      Say ("  [OK] 清单内文件都在" + $(if (@($fileMap.Values | Where-Object { $_.size }).Count -gt 0) { "、大小一致" } else { "" })) 'Green'; $ok++
     } else {
-      Say ("  [!] 清单内有 " + $missing.Count + " 个文件不见了：") 'Red'
-      $missing | Select-Object -First 10 | ForEach-Object { Say ("      - " + $_) 'DarkRed' }
-      if ($missing.Count -gt 10) { Say ("      … 还有 " + ($missing.Count - 10) + " 个") 'DarkRed' }
-      $bad++; $problems += ('清单内缺 ' + $missing.Count + ' 个文件')
+      if ($missing.Count -gt 0) {
+        Say ("  [!] 清单内有 " + $missing.Count + " 个文件不见了：") 'Red'
+        $missing | Select-Object -First 10 | ForEach-Object { Say ("      - " + $_) 'DarkRed' }
+        if ($missing.Count -gt 10) { Say ("      … 还有 " + ($missing.Count - 10) + " 个") 'DarkRed' }
+        $bad++; $problems += ('清单内缺 ' + $missing.Count + ' 个文件')
+      }
+      if ($sizeBad.Count -gt 0) {
+        Say ("  [!] 大小与清单不符（被改过）：" + $sizeBad.Count + " 个") 'Red'
+        $sizeBad | Select-Object -First 6 | ForEach-Object { Say ("      - " + $_) 'DarkRed' }
+        $bad++; $problems += ('清单内大小不符 ' + $sizeBad.Count + ' 个')
+      }
     }
+  }
+
+  # 数据目录口径：.qq-agent-install.json
+  $instJson = Join-Path $root '.qq-agent-install.json'
+  if (Test-Path -LiteralPath $instJson) {
+    try {
+      $ij = Get-Content -LiteralPath $instJson -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($ij.dataDirectory) {
+        if (Test-Path -LiteralPath (Join-Path $root $ij.dataDirectory)) { Say ("  [OK] 安装标记里的 dataDirectory=" + $ij.dataDirectory + "，目录在") 'Green'; $ok++ }
+        else { Say ("  [!] 安装标记里的 dataDirectory=" + $ij.dataDirectory + "，但目录不在") 'Red'; $bad++; $problems += ('数据目录不存在：' + $ij.dataDirectory) }
+      }
+    } catch { Say ("  [-] .qq-agent-install.json 解析失败：" + $_.Exception.Message) 'DarkYellow'; $warn++ }
+  } else {
+    Say "  [-] 没有 .qq-agent-install.json，数据目录按默认 data-v05 处理" 'DarkGray'
+  }
+
+  # ---- 3. 小包版本 vs 已装版本（防降级）
+  Say ""
+  Say "③ 小包版本 vs 已装版本" 'White'
+  if ($Source -and (Test-Path -LiteralPath $Source)) {
+    $srcPkgs = @(Select-Packages $Source | Where-Object { $_.Kind -ne 'portable' })
+    $drift = @(); $same = 0; $unknown = 0
+    foreach ($p in $srcPkgs) {
+      if ($p.Kind -eq 'extensions') {
+        $inside = Get-ZipPluginVersions $p.Path
+        foreach ($id in $inside.Keys) {
+          $cKey = 'plugin:' + $id
+          if (-not ($state -and $state.components -and ($state.components.PSObject.Properties.Name -contains $cKey))) { continue }
+          $iv = $state.components.($cKey).version
+          if ($iv -and (Test-VersionOlder $inside[$id] $iv)) { $drift += [pscustomobject]@{ Key = ('plugin:' + $id + '（合集包内）'); Pkg = $inside[$id]; Installed = $iv } }
+        }
+        continue
+      }
+      $instVer = $null
+      if ($state -and $state.components -and ($state.components.PSObject.Properties.Name -contains $p.Key) -and $state.components.($p.Key).version) {
+        $instVer = [string]$state.components.($p.Key).version
+      } elseif ($p.Kind -eq 'plugin') {
+        $pj = Join-Path $root ('extensions\plugins\' + $p.PluginId + '\plugin.json')
+        if (Test-Path -LiteralPath $pj) { try { $instVer = [string]((Get-Content -LiteralPath $pj -Raw -Encoding UTF8 | ConvertFrom-Json).version) } catch {} }
+      }
+      if (-not $instVer) { $unknown++; continue }
+      if (Test-VersionOlder $p.Version $instVer) { $drift += [pscustomobject]@{ Key = $p.Key; Pkg = $p.Version; Installed = $instVer } }
+      else { $same++ }
+    }
+    if ($drift.Count -eq 0) {
+      Say ("  [OK] " + $same + " 个组件包版本不低于已装版本" + $(if ($unknown) { "（" + $unknown + " 个无法比对）" } else { '' })) 'Green'; $ok++
+    } else {
+      Say ("  [!] " + $drift.Count + " 个包比已装旧，直接 update 会降级（启动器现在会自动跳过，加 -Force 才覆盖）：") 'Yellow'
+      foreach ($d in $drift) { Say ("      - " + $d.Key + "：包 " + $d.Pkg + " < 已装 " + $d.Installed) 'Yellow' }
+      $warn++; $warnings += ('包版本落后：' + (($drift | ForEach-Object { $_.Key + ' ' + $_.Pkg }) -join '、'))
+    }
+  } else {
+    Say "  [-] 没给 -Source，跳过" 'DarkGray'
   }
 
   # ---- 3. 对照包内清单（给了 -Source 才有）
   Say ""
-  Say ("③ 对照小包里声明的文件" + $(if ($Source -and (Test-Path -LiteralPath $Source)) { "（来源：" + $Source + "）" } else { "（没给 -Source，跳过）" })) 'White'
+  Say ("④ 对照小包里声明的文件" + $(if ($Source -and (Test-Path -LiteralPath $Source)) { "（来源：" + $Source + "）" } else { "（没给 -Source，跳过）" })) 'White'
   $manifestPkgs = @()
   if ($Source -and (Test-Path -LiteralPath $Source)) {
     $pkgs = Select-Packages $Source
@@ -677,7 +945,7 @@ function Invoke-Verify {
 
   # ---- 4. 插件自检
   Say ""
-  Say "④ 插件目录自检" 'White'
+  Say "⑤ 插件目录自检" 'White'
   $plugDir = Join-Path $root 'extensions\plugins'
   $plugins = 0; $pluginBad = 0
   if (Test-Path -LiteralPath $plugDir) {
@@ -813,6 +1081,7 @@ function Invoke-Menu {
     Say "  4  启动"
     Say "  5  检查现状"
     Say "  6  完整性自检（扫结构 / 清单 / 插件）"
+    Say "  7  以现有安装建档（adopt，只登记不动文件）"
     Say "  0  退出"
     $ans = Read-Host "选择"
     switch ($ans) {
@@ -822,6 +1091,7 @@ function Invoke-Menu {
       '4' { $Action = 'launch'; Invoke-Launch }
       '5' { $Action = 'status'; Invoke-Status }
       '6' { $Action = 'verify'; Invoke-Verify }
+      '7' { $Action = 'adopt'; Invoke-Adopt }
       '0' { return }
       default { Say "没有这个选项" 'Yellow' }
     }
@@ -842,6 +1112,7 @@ try {
     'launch'   { Invoke-Launch }
     'status'   { Invoke-Status }
     'verify'   { Invoke-Verify }
+    'adopt'    { Start-Log $Target; Invoke-Adopt }
   }
 } catch {
   Say ""

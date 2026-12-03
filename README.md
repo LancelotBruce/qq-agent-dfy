@@ -117,15 +117,16 @@ zip 覆盖解压有个通病：**只会多出文件，不会删掉新版里已�
 
 1. 把 Release 里的小包（`core-runtime` / `core-app` / `extensions` / `QQAgent-dfy-plugin-*.zip`）放进 `tools\install\packages\`；也可以放任意目录，用 `-Source` 指定。
 2. 双击仓库根目录的 `setup.cmd`（等价于 `tools\install\setup.cmd`），进菜单。
-3. 菜单六项：新装、更新（比对清单+清幽灵文件）、从 GitHub 拉最新小包、启动、检查现状、完整性自检。
+3. 菜单七项：新装、更新（比对清单+清幽灵文件）、从 GitHub 拉最新小包、启动、检查现状、完整性自检、以现有安装建档。
 
 命令行等价写法：
 
 ```powershell
 pwsh tools/install/setup.ps1 -Action status                  # 看装了什么、extensions 下有多少清单外文件
-pwsh tools/install/setup.ps1 -Action verify                  # 完整性自检：结构 / 清单 / 插件三层
+pwsh tools/install/setup.ps1 -Action verify                  # 完整性自检：结构 / 清单 / 插件 / 版本
 pwsh tools/install/setup.ps1 -Action verify -DeepHash        # 再逐个比对 SHA256（慢一点，能查内容被改）
-pwsh tools/install/setup.ps1 -Action update -DryRun           # 先预览：装什么、删什么
+pwsh tools/install/setup.ps1 -Action adopt                   # 手工解压的老目录：按磁盘现状建档（只登记，不动文件）
+pwsh tools/install/setup.ps1 -Action update -DryRun           # 先预览：装什么、删什么、哪些被防降级跳过
 pwsh tools/install/setup.ps1 -Action update                   # 按清单更新，幽灵文件进 trash
 pwsh tools/install/setup.ps1 -Action download -Tag v0.5.1-dfy.2  # 直接从 Release 拉，不必手动下
 pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控制台起来
@@ -133,19 +134,22 @@ pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控�
 
 `-Action verify` 查什么：
 
-1. **安装根结构**：可执行文件、`resources\app\package.json`、`src\kernel`、`bundled`、`extensions\plugins`、`node_modules`（依赖目录太少会提示重装依赖）；`data-v05` 只确认在不在。
-2. **清单文件**：`.dfy-setup\state.json` 里记的文件逐个查在不在。没有清单（手工解压的老目录）只会提示先跑一次 `update` 建档。
-3. **包内声明**：给了 `-Source` 就打开小包的 `__manifest__.json`，比对路径有没有、大小对不对；加 `-DeepHash` 再比 SHA256。被删的文件、被改了一半的文件都会点名。
-4. **插件本身**：每个插件的 `plugin.json` 能否解析、`id` 是否与目录名一致、有没有 `index.js`、`panels[].entry` 指向的页面在不在（页面在 `ui\` 下的也认）；技能目录查 `skill.json`/`plugin.json` 与入口文件。
+1. **安装根结构**：可执行文件、`resources\app\package.json`、`src\kernel`、`bundled`、`extensions\plugins`、`node_modules`；并拿 `package.json` 的 `dependencies` 逐个核对是否真装上了；`data-v05` 只确认在不在。
+2. **清单文件**：`.dfy-setup\state.json` 里记的文件逐个查在不在、大小对不对（`adopt` 建的基线带文件名+大小，能查出被删和被改）。没有清单的老目录会提示先 `adopt`。
+3. **数据目录口径**：读 `.qq-agent-install.json` 的 `dataDirectory`，确认目录真实存在。
+4. **小包版本 vs 已装版本**：给了 `-Source` 就逐个比，**包比已装旧会直接告警**；合集包会拆开看里面的 15 个插件，同样能揪出“合集包夹带旧版”。
+5. **包内声明**：打开小包的 `__manifest__.json`，比对路径有没有、大小对不对；加 `-DeepHash` 再比 SHA256。
+6. **插件本身**：`plugin.json` 能否解析、`id` 是否与目录名一致、有没有 `index.js`、`panels[].entry` 指向的页面在不在（页面在 `ui\` 下的也认）；技能目录查 `skill.json`/`plugin.json` 与入口文件。
 
-结论一行给判断：`完整` / `可用，有 N 处提示` / `发现 N 个问题`，后者直接给出对应的 `update` 命令；`-FailOnIssue` 时发现问题以退出码 2 结束，方便写进计划任务或 CI。
+结论一行给判断：`完整` / `可用，有 N 处提示` / `发现 N 个问题`，有问题时给出对应的修复命令；`-FailOnIssue` 时发现问题以退出码 2 结束，方便写进计划任务或 CI。
 
 几条规则写在脚本里，不用记：
 
 - **配置文件不覆盖、不删除**：`config.json`、`*.local.json`、`*.bak*`、`*.log`、`*.previous` 命中的一律跳过（已存在就不动），插件自带的 `data/` 同理；安装根上的 `data-v05`（按 `.qq-agent-install.json` 的 `dataDirectory` 解析）、`logs/`、`protocols/`、`_patch-kit/`、`_probe/`、`_backup-*` 整块不碰。
 - **幽灵文件只搬不删**：移入 `.dfy-setup\trash\<时间>\`，原路径完整保留，回滚就是搬回去；清单写在同目录 `orphans.txt`。
 - **只装目录里有的组件**：小包目录没有的组件保持原样；要下架某个插件，得显式加 `-PrunePlugins`，才会把整个插件目录（含它自己的 `config.json`）移进 trash。
-- **首次建档**：手工解压出来的老安装目录没有清单，先跑一次 `-Action update` 建档，之后才有幽灵文件比对；`-Action install` 只往空目录装，非空且无清单时要求 `-Force`。
+- **防降级、防重复**：同一个组件，小包版本比已装版本旧就跳过（否则发布包落后于本机迭代时会把插件打回旧版）；版本一样也跳过，不做无意义重写。合集包会拆开看内嵌插件版本，只要夹带一个旧版就整包跳过。确认要覆盖才加 `-Force`。
+- **首次建档**：手工解压出来的老安装目录没有清单，用 `-Action adopt` 按磁盘现状建档（版本读各自的 `plugin.json`，文件记“路径+大小”，只写 `.dfy-setup\state.json`，不动任何安装文件）；之后 `verify` 才能查文件少没少、被改没改。`-Action install` 只往空目录装，非空且无清单时要求 `-Force`。
 - **同组件多包取最新**：同一个组件在目录里有多个日期/版本时，按打包日期再按版本号取最新那个。
 - 从 Release 下载走公开 API，无需 token；碰到限流把 PAT 放进环境变量 `GITHUB_TOKEN` 即可。
 - 只想装**单个**插件小包、不想用整套启动器时，用 `tools/apply-package.ps1`（默认演练、`-Apply` 才动手，规则在 `tools/apply-package.keep.json`），和启动器是两条入口、一套保留规则。
@@ -289,3 +293,4 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-12-03：打包 / 安装补「覆盖不删旧文件」的兜底。`tools/pack-split.ps1` 给插件包与单插件包生成 `__manifest__.json`（当前文件 + 大小 + SHA256、本版相对上一发布 tag 的 `deleted`、`removedPlugins`），并输出 `*.manifest.json` 与 `*.deletions.md`；新增 `tools/apply-package.ps1`（默认 dry-run，`-Apply` 才执行），按包内文件清单扫描目标插件目录，包外旧文件移到 `_install-backup/<时间戳>/` 而不是删除，`config.json` / `data/**` / `*.local.json` / `node_modules/**` 由 `tools/apply-package.keep.json` 保护。README 补「覆盖安装与旧文件清理」一节。
 - 2026-12-03：新增 `tools/install/` 安装启动器（根目录 `setup.cmd` 是双击入口）——整套新装 / 更新不用记参数：`install / update / download / launch / status / verify` 六个动作，更新时优先读包内 `__manifest__.json` 的 `deleted` 与 `removedPlugins`，没有清单才退回比对 `.dfy-setup\state.json` 里记的旧文件；幽灵文件移进 `.dfy-setup\trash\<时间>\`（附 `orphans.txt`），`config.json` / `data/` / `data-v05` / `*.bak` 一类只跳过不覆盖不删除；支持 `-DryRun` 预览、`-PrunePlugins` 下架、从 Release 直接拉小包，并在启动后等控制台 3210 就绪。
 - 2026-12-03：启动器补 `-Action verify` 完整性自检（菜单第 6 项）——四层检查：安装根结构（exe、`resources\app` 的 package.json/kernel/bundled/node_modules、`extensions`）、`state.json` 清单内文件是否还在、给了 `-Source` 时按包内 `__manifest__.json` 比对路径与大小（`-DeepHash` 再比 SHA256）、每个插件目录的 `plugin.json`（能否解析、`id` 与目录名是否一致、`index.js`、`panels[].entry` 是否落在根或 `ui\` 下）。结论分「完整 / 可用但有提示 / 发现 N 个问题」，后者直接打印对应的 `update` 修复命令；`-FailOnIssue` 发现问题退出码 2，可挂计划任务。
+- 2026-12-03：启动器补 `-Action adopt`（菜单第 7 项）与防降级。`adopt` 给手工解压的老安装目录按磁盘现状建档：版本读插件/技能各自的 `plugin.json`，每个组件记「文件路径 + 字节数」，只写 `.dfy-setup\state.json`、不动安装文件，`verify` 从此能查文件缺失与大小变化。`update` 增加两道闸：小包版本低于已装版本一律跳过（合集包会拆开比对内嵌的 15 个插件，夹带旧版就整包跳过），版本相同也跳过不重写，`-Force` 才强制覆盖——防住“发布包落后于本机迭代，一更新把插件打回旧版”。`verify` 同步增加依赖声明核对、`dataDirectory` 解析、小包版本落后告警。
