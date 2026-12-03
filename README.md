@@ -46,10 +46,10 @@ QQ Agent 是一套「薄内核 + 全插件」架构的 QQ 机器人桌面端：E
 |---|---|---|---|
 | `resources/app/` | 约 520 | 上游内核源码快照（对应安装根的 `resources\app`） | 只有改内核才动 |
 | `extensions/` | 127 | 15 个插件 + 3 个技能（实际启用位置） | 日常改插件就在这里 |
-| `tools/` | 3 | `pack-split.ps1` 打包、`apply-package.ps1` 安全覆盖安装、`apply-package.keep.json` 运行期保留规则 | 改打包 / 安装规则才动 |
+| `tools/` | 6 | `pack-split.ps1` 打包（含 `__manifest__.json` 清单）、`apply-package.ps1` 单包安全安装、`install/` 整套安装启动器、`mp-diag.ps1` 记忆晋升诊断 | 改打包或安装规则才动 |
 | `docs/` | 2 | 自动生成的目录树与可视化页 | 每次提交后重生成，不用手改 |
 
-根目录只放 `README.md`、`LICENSE`、`NOTICE`、`.gitignore` 四份文件，不放别的东西；插件自带的 `README.md` / `CHANGELOG.md` 留在各自插件目录里，跟插件一起走。内核内部结构：
+根目录只放 `README.md`、`LICENSE`、`NOTICE`、`.gitignore`、`setup.cmd` 五份文件，不放别的东西；插件自带的 `README.md` / `CHANGELOG.md` 留在各自插件目录里，跟插件一起走。内核内部结构：
 
 ```
 resources/app/
@@ -108,6 +108,36 @@ resources/app/
 2. 内核：把 `resources/app` 覆盖到安装根的 `resources\app`（覆盖前先备份），再执行 `npm install --omit=dev` 补齐依赖。
 3. 宿主要求 Node.js ≥ 20（`resources/app/package.json` 的 `engines`）。
 4. 协议端（OneBot）由宿主按自身设置拉起，不在本仓库内。
+
+## 安装 / 更新（setup 启动器）
+
+zip 覆盖解压有个通病：**只会多出文件，不会删掉新版里已经没有的旧文件**。老版本是 ABCDE、新版只剩 ABDE 时，C 会一直留在插件目录里；按目录扫代码的插件会把 C 当成现行代码再加载一遍，下架插件的目录更是永远删不掉。`tools/install/` 里的安装器就是为这件事写的：更新时优先读包根的 `__manifest__.json`（`deleted` 是打包时就比较过上一发布 tag 的结论，`removedPlugins` 是整插件下架名单），包里没清单（老包、手工打的包）才退回比对 `<安装目录>\.dfy-setup\state.json` 记的旧文件；两种来源算出来的文件都先进 `.dfy-setup\trash\<时间>\`（附 `orphans.txt`），再解压。
+
+用法（安装器要 PowerShell 5.1+，两个都试过）：
+
+1. 把 Release 里的小包（`core-runtime` / `core-app` / `extensions` / `QQAgent-dfy-plugin-*.zip`）放进 `tools\install\packages\`；也可以放任意目录，用 `-Source` 指定。
+2. 双击仓库根目录的 `setup.cmd`（等价于 `tools\install\setup.cmd`），进菜单。
+3. 菜单五项：新装、更新（比对清单+清幽灵文件）、从 GitHub 拉最新小包、启动、检查现状。
+
+命令行等价写法：
+
+```powershell
+pwsh tools/install/setup.ps1 -Action status                  # 看装了什么、extensions 下有多少清单外文件
+pwsh tools/install/setup.ps1 -Action update -DryRun           # 先预览：装什么、删什么
+pwsh tools/install/setup.ps1 -Action update                   # 按清单更新，幽灵文件进 trash
+pwsh tools/install/setup.ps1 -Action download -Tag v0.5.1-dfy.2  # 直接从 Release 拉，不必手动下
+pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控制台起来
+```
+
+几条规则写在脚本里，不用记：
+
+- **配置文件不覆盖、不删除**：`config.json`、`*.local.json`、`*.bak*`、`*.log`、`*.previous` 命中的一律跳过（已存在就不动），插件自带的 `data/` 同理；安装根上的 `data-v05`（按 `.qq-agent-install.json` 的 `dataDirectory` 解析）、`logs/`、`protocols/`、`_patch-kit/`、`_probe/`、`_backup-*` 整块不碰。
+- **幽灵文件只搬不删**：移入 `.dfy-setup\trash\<时间>\`，原路径完整保留，回滚就是搬回去；清单写在同目录 `orphans.txt`。
+- **只装目录里有的组件**：小包目录没有的组件保持原样；要下架某个插件，得显式加 `-PrunePlugins`，才会把整个插件目录（含它自己的 `config.json`）移进 trash。
+- **首次建档**：手工解压出来的老安装目录没有清单，先跑一次 `-Action update` 建档，之后才有幽灵文件比对；`-Action install` 只往空目录装，非空且无清单时要求 `-Force`。
+- **同组件多包取最新**：同一个组件在目录里有多个日期/版本时，按打包日期再按版本号取最新那个。
+- 从 Release 下载走公开 API，无需 token；碰到限流把 PAT 放进环境变量 `GITHUB_TOKEN` 即可。
+- 只想装**单个**插件小包、不想用整套启动器时，用 `tools/apply-package.ps1`（默认演练、`-Apply` 才动手，规则在 `tools/apply-package.keep.json`），和启动器是两条入口、一套保留规则。
 
 ## 首次配置必填项
 
@@ -173,10 +203,10 @@ resources/app/
 
 ```powershell
 # 默认 dry-run：只打印将复制、将隔离、将保留的文件，不改任何东西
-pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-0.5.1-dfy.2-extensions-20261203.zip -Target D:\desktop\怀瑾\程序\QQAgent-0.5.1
+pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-0.5.1-dfy.2-extensions-20261203.zip -Target D:\QQAgent
 
 # 确认无误后再真正执行
-pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-0.5.1-dfy.2-extensions-20261203.zip -Target D:\desktop\怀瑾\程序\QQAgent-0.5.1 -Apply
+pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-0.5.1-dfy.2-extensions-20261203.zip -Target D:\QQAgent -Apply
 ```
 
 脚本以**包内实际文件**为准扫描目标插件目录：包内没有、目标多出来的文件不直接删，移到 `_install-backup/<时间戳>/`；`config.json`、`data/**`、`*.local.json`、`.env`、`node_modules/**` 默认保留，规则在 `tools/apply-package.keep.json`。清单里的 `removedPlugins` 整目录移入备份。单插件包同样适用，把 `-Package` 换成对应的单插件 zip 即可。安装前先退出 QQ Agent；复制完成后重启宿主，或对改动插件做热重载。
@@ -246,3 +276,4 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-12-03：`fish-find-chicken` **1.3.1** 修提示词双写与 `available` 停用语义；`sticker-steal` **5.5.9 / 5.5.10**：指引死路、描述脱节、版本漂移、关闭开关显式化，挑图热路径去掉对全库的 `statSync`；`topic-ledger` **1.3.7 / 1.3.8**：截断索引、编号歧义、描述漂移、补录上限，以及两个「链迟迟不整理」的闸口补日志；`xhh-post` **1.0.12** 只标注真压缩、发图拿不到通道时告警。
 - 2026-12-03：新增插件 `music-link-voice` **1.1.0**——群里出现酷狗 / QQ音乐 / 网易云 / 酷我的歌曲链接就转成一条 QQ 语音条（`before-incoming` 直接 skip，模型不介入），另有「/点歌 歌名」与模型工具 `music_voice`；取链走 Q音 `musicu.fcg` 的 `vkey` 接口、按歌名与歌手打分配对、平台拒收超长语音时自动退 180/120/60/30 秒，无会员 Cookie 只能拿免费歌。插件数由 14 增至 **15**，仍不含 `dfy-chronicle`（仓库侧保持脱敏子集）。
 - 2026-12-03：打包 / 安装补「覆盖不删旧文件」的兜底。`tools/pack-split.ps1` 给插件包与单插件包生成 `__manifest__.json`（当前文件 + 大小 + SHA256、本版相对上一发布 tag 的 `deleted`、`removedPlugins`），并输出 `*.manifest.json` 与 `*.deletions.md`；新增 `tools/apply-package.ps1`（默认 dry-run，`-Apply` 才执行），按包内文件清单扫描目标插件目录，包外旧文件移到 `_install-backup/<时间戳>/` 而不是删除，`config.json` / `data/**` / `*.local.json` / `node_modules/**` 由 `tools/apply-package.keep.json` 保护。README 补「覆盖安装与旧文件清理」一节。
+- 2026-12-03：新增 `tools/install/` 安装启动器（根目录 `setup.cmd` 是双击入口）——整套新装 / 更新不用记参数：`install / update / download / launch / status` 五个动作，更新时优先读包内 `__manifest__.json` 的 `deleted` 与 `removedPlugins`，没有清单才退回比对 `.dfy-setup\state.json` 里记的旧文件；幽灵文件移进 `.dfy-setup\trash\<时间>\`（附 `orphans.txt`），`config.json` / `data/` / `data-v05` / `*.bak` 一类只跳过不覆盖不删除；支持 `-DryRun` 预览、`-PrunePlugins` 下架、从 Release 直接拉小包，并在启动后等控制台 3210 就绪。

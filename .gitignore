@@ -56,6 +56,9 @@ version
 # ===== 扩展运行管理态 =====
 extensions/.extension-management-v1/
 
+# ===== 安装器工作目录（下载的小包留在本地，不入库）=====
+/tools/install/packages/
+
 # ===== 凭据与本地设置 =====
 .env
 .env.*

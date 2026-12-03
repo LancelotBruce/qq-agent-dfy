@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
   安全覆盖安装 QQ Agent 的核心包 / 插件包：先按包内清单比对目标目录，把包外旧文件隔离，再覆盖。
@@ -11,10 +11,10 @@
   默认只做 dry-run；加 -Apply 才真正复制和移动。
 
 .EXAMPLE
-  pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-0.5.1-dfy.2-extensions-20261203.zip -Target D:\desktop\怀瑾\程序\QQAgent-0.5.1
+  pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-0.5.1-dfy.2-extensions-20261203.zip -Target D:\QQAgent
 
 .EXAMPLE
-  pwsh tools/apply-package.ps1 -Package .\release-split\plugins\QQAgent-dfy-plugin-ai-flavor-1.0.4-20261203.zip -Target D:\desktop\怀瑾\程序\QQAgent-0.5.1 -Apply
+  pwsh tools/apply-package.ps1 -Package .\release-split\plugins\QQAgent-dfy-plugin-ai-flavor-1.0.4-20261203.zip -Target D:\QQAgent -Apply
 #>
 param(
   [Parameter(Mandatory = $true)][string]$Package,
