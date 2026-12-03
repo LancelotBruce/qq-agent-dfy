@@ -103,7 +103,7 @@ resources/app/
 
 | 技能 | 版本 | 作用 |
 |---|---|---|
-| deepseek-balance | 1.10.3 | 查 API 账户余额与当日用量：有公开余额接口的直接查（DeepSeek / 硅基流动 / OpenRouter / Kimi），没接口的平台按本地账本记，未登记的平台自动探一次 |
+| deepseek-balance | 1.10.4 | 查 API 账户余额与当日用量：有公开余额接口的直接查（DeepSeek / 硅基流动 / OpenRouter / Kimi），没接口的平台按本地账本记，未登记的平台自动探一次；数据目录按安装标记 `runtimeDataDirectory` 解析、支持多主人号、同平台 10 分钟缓存 |
 | memory-recall | 1.1.5 | 按关键词与日期检索长期记忆块，支持「前天下午」这类相对时间 |
 | persona-detail | 1.2.4 | 人设细节档案按需调取，新环境可用 `bootstrap_persona_detail` 从角色卡自举拆分 |
 
