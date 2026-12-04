@@ -92,6 +92,87 @@ function profileDirResolved(c) {
 };
 
 /**
+ * 对象污染护栏：一条观察的主语是别人、或整段就是群事件流水时，不能写进某个人的档案。
+ * 典型来源：memory_append / note_impression 把整段「群事件摘要」连同某个 uid 一起送进来，
+ * 于是在 A 的档案里能看到"B 和 C 斗嘴""我（机器人）说……"——句子主体根本不是 A。
+ */
+const DIGEST_STAMP = /\d{1,2}\s*[·•.]\s*\d{1,2}/;
+function looksLikeSceneDigest(text) {
+  const t = String(text || '');
+  return !!t && DIGEST_STAMP.test(t) && /[｜|]/.test(t) && /(事实|已定|未决|约定)[：:]/.test(t);
+}
+
+let _nameIdxCache = { at: 0, dir: '', list: [] };
+/** 全员名字/别名索引（60 秒缓存）：判断句首那个名字是不是"别人"。 */
+function profileNameIndex(pdir) {
+  const now = Date.now();
+  if (_nameIdxCache.dir === pdir && now - _nameIdxCache.at < 60000) return _nameIdxCache.list;
+  const list = [];
+  try {
+    for (const p of listProfiles(pdir)) {
+      const d = readProfile(pdir, p.userId);
+      const uid = String(d?.userId || p.userId || '');
+      if (!uid) continue;
+      for (const n of [d?.name, ...(d?.aliases || [])]) {
+        const v = String(n || '').trim();
+        if (v.length >= 2 && v !== uid && !/^\d+$/.test(v)) list.push({ n: v, lower: v.toLowerCase(), uid });
+      }
+    }
+  } catch { /* 读不到档案就当没有名字索引 */ }
+  list.sort((a, b) => b.n.length - a.n.length);
+  _nameIdxCache = { at: now, dir: pdir, list };
+  return list;
+}
+
+/** 被护栏挡下来的内容留证（只归档，不删除；原话在聊天存档里仍然可查）。 */
+function spillObjectSuspect(chatKey, uid, content, reason) {
+  try {
+    const file = path.join(path.dirname(profileDirResolved(cfg())), '_对象污染留存.jsonl');
+    fs.appendFileSync(file, JSON.stringify({
+      at: Date.now(), chatKey: String(chatKey || ''), uid: String(uid || ''),
+      reason, content: String(content || '').slice(0, 400)
+    }) + '\n', 'utf8');
+  } catch { /* 留证失败不影响主流程 */ }
+}
+
+/**
+ * 判断一条观察能不能算在这个人头上。
+ * 放行：句首就是本人昵称/别名、"我……"、以及"A 和 B"这类关系句。
+ * 拦截：群事件摘要（时间戳+｜事实/已定/未决）、句首是别人的名字且后面跟着谓语、整段出现两个以上别人且没提到本人。
+ */
+function objectSuspectOf(content, uid, pdir) {
+  const text = String(content || '').trim();
+  if (!text) return { bad: false };
+  if (looksLikeSceneDigest(text)) return { bad: true, reason: 'scene-digest' };
+  const own = [];
+  try {
+    const d = readProfile(pdir, String(uid || ''));
+    if (d) for (const n of [d.name, ...(d.aliases || [])]) {
+      const v = String(n || '').trim();
+      if (v.length >= 2) own.push(v.toLowerCase());
+    }
+  } catch { /* 没档案就只按名字索引判断 */ }
+  const t = text.replace(/^\[[^\]]{0,30}\]\s*/, '');
+  const tl = t.toLowerCase();
+  if (own.some((n) => tl.startsWith(n))) return { bad: false };
+  const idx = profileNameIndex(pdir);
+  const hit = idx.find((x) => x.uid !== String(uid) && tl.startsWith(x.lower));
+  if (!hit) {
+    const uniq = new Set(idx.filter((x) => x.uid !== String(uid) && tl.includes(x.lower)).map((x) => x.n));
+    if (uniq.size >= 2 && !own.some((n) => tl.includes(n)) && !/^我/.test(tl)) {
+      return { bad: true, reason: 'multi-other-scene' };
+    }
+    return { bad: false };
+  }
+  const rest = tl.slice(hit.lower.length);
+  if (/^(和|跟|与|同)/.test(rest)) return { bad: false };   // "张三和李四"：关系句，不拦
+  if (!/^(的|说|称|问|答|回复|要|想|在|是|把|被|给|让|叫|发|买|吃|玩|睡|打|聊|今|明|昨|刚|又|还|也|就|不|没|有|去|来|回)/.test(rest)) {
+    return { bad: false };
+  }
+  return { bad: true, reason: `lead-other:${hit.n}` };
+}
+
+/**
  * 把一条短期观察写进「按人」的档案原料池（跨群共用）。
  * 任何写短期的地方都该顺手调一次：这样一个人无论在哪个群被记到，档案里都有同一份。
  * 失败只记日志，绝不影响主写入。
@@ -103,7 +184,14 @@ function mirrorPersonShort(chatKey, userId, item, opts = {}) {
     if (!uid || !content) return null;
     const c = cfg();
     if (c.profileMode === false) return null;
-    return ingestShortObservation(profileDirResolved(c), uid, chatKey, {
+    const pdir = profileDirResolved(c);
+    const sus = objectSuspectOf(content, uid, pdir);
+    if (sus.bad) {
+      spillObjectSuspect(chatKey, uid, content, sus.reason);
+      verbose(`对象污染拦截（${sus.reason}），不写进 ${uid} 的档案：${trimText(content, 40)}`);
+      return null;
+    }
+    return ingestShortObservation(pdir, uid, chatKey, {
       content,
       kind: item?.kind || opts.kind || 'general',
       evidence: item?.evidence || opts.evidence || '',
@@ -310,6 +398,15 @@ function registerTools(api) {
         const kind = KINDS.includes(args?.kind) ? args.kind : (looksLikeAppointment(content) ? 'appointment' : 'general');
         // 模型写记忆时常漏主语，入库前统一补成"某人+内容"，免得以后看不出说的是谁
         content = ensureSubject(content, String(args?.name || '').trim() || `QQ${userId}`);
+        // 对象污染护栏：主语是别人 / 整段群事件，不能记到这个人头上
+        const sus = objectSuspectOf(content, userId, profileDirResolved(cfg()));
+        if (sus.bad) {
+          spillObjectSuspect(ctx.chatKey, userId, content, sus.reason);
+          return {
+            content: `这条记的是别人或整段群事件（${sus.reason}），不算在 ${args?.name || userId} 头上，没有写。要记就写清"谁做了什么"，主语必须是本人。`,
+            isError: true
+          };
+        }
         const r = addShort(ctx.chatKey, userId, args?.name || '', {
           content,
           kind,
@@ -2014,6 +2111,12 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
     // 自称代词归属校验：别人的「孤」「本宫」不准安到这个人头上
     const roleOk = items.filter((it) => {
       const pdir = profileDirResolved(cfg());
+      const sus = objectSuspectOf(it.content, it.userId, pdir);
+      if (sus.bad) {
+        spillObjectSuspect(ctx.chatKey, it.userId, it.content, sus.reason);
+        verbose(`对象污染拦截（${sus.reason}）：${trimText(it.content, 40)}`);
+        return false;
+      }
       const miss = roleWordsMissing(it.content, it.userId, list, pdir);
       if (!miss.length) return true;
       spillRoleSuspect(ctx.chatKey, it.userId, it.content, miss, pdir);
@@ -2103,6 +2206,8 @@ async function backfillChat(chatKey, { batch = 40, maxBatches = 6, scan = 30000,
       .map((it) => {
         const who = it.name || `QQ${it.userId}`;
         const content = ensureSubject(it.content, who);
+        const sus = objectSuspectOf(content, it.userId, profileDirResolved(cfg()));
+        if (sus.bad) { spillObjectSuspect(chatKey, it.userId, content, sus.reason); return null; }
         if (it.kind === 'appointment' && !hasClockTime(content)) return null;
         return { ...it, content };
       }).filter(Boolean);
@@ -2287,6 +2392,8 @@ async function deepScanChat(chatKey, { chunk = 500, maxChunks = 4, maxItems = 6,
       .map((it) => {
         const who = it.name || `QQ${it.userId}`;
         const content = ensureSubject(it.content, who);
+        const sus = objectSuspectOf(content, it.userId, profileDirResolved(cfg()));
+        if (sus.bad) { spillObjectSuspect(chatKey, it.userId, content, sus.reason); return null; }
         if (it.kind === 'appointment' && !hasClockTime(content)) return null;
         return { ...it, content };
       }).filter(Boolean);
@@ -2969,14 +3076,22 @@ export const hooks = {
             if (uid) {
               try {
                 const nm = String(argsRaw?.name || '').trim() || `QQ${uid}`;
+                const body = ensureSubject(content, nm);
+                // 对象污染护栏：群事件摘要 / 别人的话，不以这个 uid 的名义进短期与档案
+                const sus = objectSuspectOf(body, uid, profileDirResolved(cfg()));
+                if (sus.bad) {
+                  spillObjectSuspect(chatKey, uid, body, sus.reason);
+                  verbose(`memory_append 对象污染拦截（${sus.reason}）：${body.slice(0, 40)}`);
+                } else {
                 const r = addShort(chatKey, uid, String(argsRaw?.name || ''), {
-                  content: ensureSubject(content, nm),
-                  kind: looksLikeAppointment(content) ? 'appointment' : 'general',
+                  content: body,
+                  kind: looksLikeAppointment(body) ? 'appointment' : 'general',
                   source: 'core'
                 });
                 verbose(`memory_append 已镜像成短期记忆：${content.slice(0, 40)}`);
                 mirrorPersonShort(chatKey, uid, r?.item, { name: String(argsRaw?.name || ''), source: 'core' });
                 if (r?.merged) verbose('（与已有短期记忆合并，提及次数 +1）');
+                }
               } catch (error) {
                 verbose(`镜像短期记忆失败：${error?.message ?? error}`);
               }
