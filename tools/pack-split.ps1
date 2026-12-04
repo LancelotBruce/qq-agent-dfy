@@ -167,10 +167,18 @@ foreach ($p in @($deletedPaths)) {
 if ($Only -in @('all','core')) {
   if (-not (Test-Path $CoreSrc)) { throw "核心源不存在：$CoreSrc（先解包一个可运行的 QQ Agent 目录，或用 -CoreSrc 指定）" }
   # 核心包不含插件/技能，也不含运行期数据目录，换插件时完全不用动它
+  # 也不含打包机上那份安装标记（.qq-agent-install.json 记着 dataDirectory / sourceVersion，
+  # 跟包发出去会让新装的实例按别人的数据目录跑）与启动器本地状态（.dfy-setup\）、根目录日志。
+  # 注意：这些只按安装根的位置判，不能按名字一刀切——resources\app\ui\panels\logs 是界面代码。
+  $Root = $CoreSrc.TrimEnd('\')
   $all = Get-ChildItem $CoreSrc -Recurse -File | Where-Object {
     $_.FullName -notmatch '\\extensions\\plugins\\' -and
     $_.FullName -notmatch '\\extensions\\skills\\' -and
-    $_.FullName -notmatch '\\data(-v\d)?\\'
+    $_.FullName -notmatch '\\data(-v\d)?\\' -and
+    $_.FullName -ne (Join-Path $Root '.qq-agent-install.json') -and
+    $_.FullName -notlike ((Join-Path $Root '.dfy-setup') + '\*') -and
+    $_.FullName -notlike ((Join-Path $Root 'logs') + '\*') -and
+    -not ($_.Extension -eq '.log' -and $_.FullName -notlike ((Join-Path $Root 'resources\app') + '\*'))
   }
   $zip = Join-Path $OutDir "QQAgent-$Version-win64-core-$stamp.zip"
   if ($SplitCore) {
