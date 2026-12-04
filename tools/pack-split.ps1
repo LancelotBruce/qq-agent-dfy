@@ -14,7 +14,8 @@ param(
   [string]$CoreSrc = '',
   [string]$PlugSrc = '',
   [string]$OutDir  = '',
-  [string]$Version = '0.5.1-dfy.3',
+  [string]$Version = '0.5.3',
+  [string]$NamePrefix = 'QQAgent-dfy',   # 包名前缀：QQAgent-dfy-<版本>-core-runtime-<日期>.zip
   [switch]$SplitCore,
   [string]$PrevRef = '',
   [switch]$NoManifest,
@@ -180,14 +181,14 @@ if ($Only -in @('all','core')) {
     $_.FullName -notlike ((Join-Path $Root 'logs') + '\*') -and
     -not ($_.Extension -eq '.log' -and $_.FullName -notlike ((Join-Path $Root 'resources\app') + '\*'))
   }
-  $zip = Join-Path $OutDir "QQAgent-$Version-win64-core-$stamp.zip"
+  $zip = Join-Path $OutDir "$NamePrefix-$Version-win64-core-$stamp.zip"
   if ($SplitCore) {
     # 拆成运行时 + 应用两层：内核/界面/依赖更新只需要重传几 MB 的 core-app 包，
     # 几十 MB 的 core-runtime（Electron 本体、locales）只在换 Electron 版本时才重打。
     $runtime = $all | Where-Object { $_.FullName -notmatch '\\resources\\app\\' }
     $app     = $all | Where-Object { $_.FullName -match '\\resources\\app\\' -or $_.Name -eq '快速开始.md' }
-    $zipRt = Join-Path $OutDir "QQAgent-$Version-core-runtime-$stamp.zip"
-    $zipApp = Join-Path $OutDir "QQAgent-$Version-core-app-$stamp.zip"
+    $zipRt = Join-Path $OutDir "$NamePrefix-$Version-core-runtime-$stamp.zip"
+    $zipApp = Join-Path $OutDir "$NamePrefix-$Version-core-app-$stamp.zip"
     New-ZipFromFiles $zipRt $CoreSrc $runtime.FullName
     New-ZipFromFiles $zipApp $CoreSrc $app.FullName
     foreach ($z in @(@{p=$zipRt;n='运行时';c=$runtime}, @{p=$zipApp;n='应用';c=$app})) {
@@ -210,7 +211,7 @@ if ($Only -in @('all','plugins')) {
   $all = Get-ChildItem $PlugSrc -Recurse -File | Where-Object {
     $_.Name -notmatch '\.bak($|-|\.)' -and $_.Name -notmatch '\.previous$' -and $_.Name -ne '__manifest__.json'
   }
-  $zip = Join-Path $OutDir "QQAgent-$Version-extensions-$stamp.zip"
+  $zip = Join-Path $OutDir "$NamePrefix-$Version-extensions-$stamp.zip"
   # 以 extensions 上级为根，包内保留 extensions/plugins、extensions/skills 结构，解压即覆盖
   $root = Split-Path $PlugSrc -Parent
   $manifestJson = ''
@@ -225,9 +226,9 @@ if ($Only -in @('all','plugins')) {
       if (-not (Test-Path -LiteralPath (Join-Path $PluginsDir $id))) { $removed += $id }
     }
     $manifestJson = New-ManifestJson 'extensions' $records $removed $prevRef
-    $manifestPath = Join-Path $OutDir "QQAgent-$Version-extensions-$stamp.manifest.json"
+    $manifestPath = Join-Path $OutDir "$NamePrefix-$Version-extensions-$stamp.manifest.json"
     [IO.File]::WriteAllText($manifestPath, $manifestJson, [Text.UTF8Encoding]::new($false))
-    $notesPath = Join-Path $OutDir "QQAgent-$Version-extensions-$stamp.deletions.md"
+    $notesPath = Join-Path $OutDir "$NamePrefix-$Version-extensions-$stamp.deletions.md"
     [IO.File]::WriteAllText($notesPath, (New-DeletionNotes $records $removed $prevRef), [Text.UTF8Encoding]::new($false))
   }
   New-ZipFromFiles $zip $root $all.FullName $manifestJson

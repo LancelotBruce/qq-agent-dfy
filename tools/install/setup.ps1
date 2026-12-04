@@ -12,7 +12,7 @@
 #   pwsh tools/install/setup.ps1 -Action status          # 看装了什么、有多少残留
 #   pwsh tools/install/setup.ps1 -Action install  -Source <小包目录> -Target <安装目录>
 #   pwsh tools/install/setup.ps1 -Action update   -Source <小包目录> -DryRun   # 先预览：删什么、装什么
-#   pwsh tools/install/setup.ps1 -Action download -Tag v0.5.1-dfy.3            # 从 Release 拉最新小包
+#   pwsh tools/install/setup.ps1 -Action download -Tag v0.5.3            # 从 Release 拉最新小包
 #   pwsh tools/install/setup.ps1 -Action launch                               # 启动并等控制台起来
 #   pwsh tools/install/setup.ps1 -Action marker                               # 按运行实例重写安装标记
 #   pwsh tools/install/setup.ps1 -Action marker -Offline                      # 不查实例，按目标目录直接补标记

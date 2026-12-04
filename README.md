@@ -13,15 +13,15 @@ QQ Agent 是一套「薄内核 + 全插件」架构的 QQ 机器人桌面端：E
 本仓库是 **0.5.1 版本的源码快照**，只保留可读、可改的代码部分：
 
 - 仓库内包含：内核 `resources/app` 的 `src / ui / bundled / overrides / docs / examples / scripts`，以及 `extensions` 下的全部插件与技能
-- 仓库内不包含：Electron 运行时二进制（`QQ Agent.exe`、`*.dll`、`*.pak`）、`node_modules`、OneBot 协议端的程序与配置、任何账号 / 密钥 / 令牌 / 聊天记录 / 记忆库 / 表情库 / 日志。**clone 下来的目录不能直接双击运行**；可运行的整包见 Releases 页 `v0.5.1-dfy.3` 的三个分包（核心运行时 / 核心应用 / 插件合集，说明见下方「运行方式」与「发布包」）
+- 仓库内不包含：Electron 运行时二进制（`QQ Agent.exe`、`*.dll`、`*.pak`）、`node_modules`、OneBot 协议端的程序与配置、任何账号 / 密钥 / 令牌 / 聊天记录 / 记忆库 / 表情库 / 日志。**clone 下来的目录不能直接双击运行**；可运行的整包见 Releases 页 `v0.5.3` 的三个分包（核心运行时 / 核心应用 / 插件合集，说明见下方「运行方式」与「发布包」）
 - 文中出现的 `1000000000`、`2000000000` 一类号码均为占位值，不是真实账号
 
 ## 运行方式
 
-**整包改成三包分发。** 11-26 那个单文件便携包随旧 Release `v0.5.1-dfy.1` 下线（附件已归档，不再对外）。现行稳定版 `v0.5.1-dfy.3` 把整包拆成三个附件：核心运行时（155 MB）、核心应用（3 MB 上下）、插件合集（3.9 MB），按「发布包」一节的顺序解压到同一目录即可运行。启动器也能一条命令拉齐再装：
+**整包改成三包分发。** 11-26 那个单文件便携包随旧 Release `v0.5.1-dfy.1` 下线（附件已归档，不再对外）。现行稳定版 `v0.5.3` 把整包拆成三个附件：核心运行时（155 MB）、核心应用（3 MB 上下）、插件合集（3.9 MB），按「发布包」一节的顺序解压到同一目录即可运行。启动器也能一条命令拉齐再装：
 
 ```powershell
-pwsh tools/install/setup.ps1 -Action download -Tag v0.5.1-dfy.3 -Source .\release-split
+pwsh tools/install/setup.ps1 -Action download -Tag v0.5.3 -Source .\release-split
 pwsh tools/install/setup.ps1 -Action install  -Source .\release-split -Target D:\QQAgent
 ```
 
@@ -31,7 +31,7 @@ pwsh tools/install/setup.ps1 -Action install  -Source .\release-split -Target D:
 
 要拿到可运行的客户端，有两种方式：
 
-1. **直接下发布包**：从 Releases 下 `v0.5.1-dfy.3` 依次解压核心运行时、核心应用、插件合集到同一短路径，双击 `启动.cmd`；或者直接用上面那条 `download` + `install` 命令
+1. **直接下发布包**：从 Releases 下 `v0.5.3` 依次解压核心运行时、核心应用、插件合集到同一短路径，双击 `启动.cmd`；或者直接用上面那条 `download` + `install` 命令
 2. **自行组装**：Electron 运行时 + 本仓库的 `resources/app`，在 `resources/app` 下补 `npm install --omit=dev` 生成 `node_modules`；或者拿已有的同版本安装目录，把本仓库的 `resources/app` 与 `extensions/` 覆盖进去，这是最快的替代法
 
 下面的步骤适用于**已经拿到整包**之后（无论是别人传给你的，还是你自行组装的同结构目录）：
@@ -137,7 +137,7 @@ pwsh tools/install/setup.ps1 -Action marker                  # 按运行实例�
 pwsh tools/install/setup.ps1 -Action marker -Offline         # 实例没启动也能补：按目标目录直接生成标记
 pwsh tools/install/setup.ps1 -Action update -DryRun           # 先预览：装什么、删什么、哪些被防降级跳过
 pwsh tools/install/setup.ps1 -Action update                   # 按清单更新，幽灵文件进 trash
-pwsh tools/install/setup.ps1 -Action download -Tag v0.5.1-dfy.3  # 直接从 Release 拉，不必手动下
+pwsh tools/install/setup.ps1 -Action download -Tag v0.5.3  # 直接从 Release 拉，不必手动下
 pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控制台起来
 ```
 
@@ -217,9 +217,9 @@ pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控�
 
 | 附件 | 大小（约） | 装什么 | 什么时候需要更新 |
 |---|---|---|---|
-| `QQAgent-0.5.1-dfy.3-core-runtime-YYYYMMDD.zip` | 155 MB | `QQ Agent.exe` + Electron 运行时（`*.dll`、`*.pak`、`locales`、`icudtl.dat` 等），不含 `resources/app` | 只有换 Electron / 换程序本体时才重打 |
-| `QQAgent-0.5.1-dfy.3-core-app-YYYYMMDD.zip` | 2.5~6 MB | `resources/app`（内核源码 `src`/`ui`/`bundled`/`overrides` 与 `node_modules`），不含 `extensions/` | 每次改内核、界面就重打这一个 |
-| `QQAgent-0.5.1-dfy.3-extensions-YYYYMMDD.zip` | 3.7 MB | `extensions/plugins`（15 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
+| `QQAgent-dfy-0.5.3-core-runtime-YYYYMMDD.zip` | 155 MB | `QQ Agent.exe` + Electron 运行时（`*.dll`、`*.pak`、`locales`、`icudtl.dat` 等），不含 `resources/app` | 只有换 Electron / 换程序本体时才重打 |
+| `QQAgent-dfy-0.5.3-core-app-YYYYMMDD.zip` | 2.5~6 MB | `resources/app`（内核源码 `src`/`ui`/`bundled`/`overrides` 与 `node_modules`），不含 `extensions/` | 每次改内核、界面就重打这一个 |
+| `QQAgent-dfy-0.5.3-extensions-YYYYMMDD.zip` | 3.7 MB | `extensions/plugins`（15 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
 
 安装顺序：先把运行时包解压到一个目录，再把应用包解压到**同一目录**（覆盖 `resources/app`），最后把插件包解压到**同一目录**（包内已保留 `extensions/` 层级）。三者都不含协议端、账号、聊天记录与任何个人数据。
 
@@ -231,10 +231,10 @@ pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控�
 
 ```powershell
 # 默认 dry-run：只打印将复制、将隔离、将保留的文件，不改任何东西
-pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-0.5.1-dfy.3-extensions-20261204.zip -Target D:\QQAgent
+pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-dfy-0.5.3-extensions-20261204.zip -Target D:\QQAgent
 
 # 确认无误后再真正执行
-pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-0.5.1-dfy.3-extensions-20261204.zip -Target D:\QQAgent -Apply
+pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-dfy-0.5.3-extensions-20261204.zip -Target D:\QQAgent -Apply
 ```
 
 脚本以**包内实际文件**为准扫描目标插件目录：包内没有、目标多出来的文件不直接删，移到 `_install-backup/<时间戳>/`；`config.json`、`data/**`、`*.local.json`、`.env`、`node_modules/**` 默认保留，规则在 `tools/apply-package.keep.json`。清单里的 `removedPlugins` 整目录移入备份。单插件包同样适用，把 `-Package` 换成对应的单插件 zip 即可。安装前先退出 QQ Agent；复制完成后重启宿主，或对改动插件做热重载。
@@ -307,7 +307,7 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-12-03：新增 `tools/install/` 安装启动器（根目录 `setup.cmd` 是双击入口）——整套新装 / 更新不用记参数：`install / update / download / launch / status / verify` 六个动作，更新时优先读包内 `__manifest__.json` 的 `deleted` 与 `removedPlugins`，没有清单才退回比对 `.dfy-setup\state.json` 里记的旧文件；幽灵文件移进 `.dfy-setup\trash\<时间>\`（附 `orphans.txt`），`config.json` / `data/` / `data-v05` / `*.bak` 一类只跳过不覆盖不删除；支持 `-DryRun` 预览、`-PrunePlugins` 下架、从 Release 直接拉小包，并在启动后等控制台 3210 就绪。
 - 2026-12-03：启动器补 `-Action verify` 完整性自检（菜单第 6 项）——四层检查：安装根结构（exe、`resources\app` 的 package.json/kernel/bundled/node_modules、`extensions`）、`state.json` 清单内文件是否还在、给了 `-Source` 时按包内 `__manifest__.json` 比对路径与大小（`-DeepHash` 再比 SHA256）、每个插件目录的 `plugin.json`（能否解析、`id` 与目录名是否一致、`index.js`、`panels[].entry` 是否落在根或 `ui\` 下）。结论分「完整 / 可用但有提示 / 发现 N 个问题」，后者直接打印对应的 `update` 修复命令；`-FailOnIssue` 发现问题退出码 2，可挂计划任务。
 - 2026-12-03：启动器补 `-Action adopt`（菜单第 7 项）与防降级。`adopt` 给手工解压的老安装目录按磁盘现状建档：版本读插件/技能各自的 `plugin.json`，每个组件记「文件路径 + 字节数」，只写 `.dfy-setup\state.json`、不动安装文件，`verify` 从此能查文件缺失与大小变化。`update` 增加两道闸：小包版本低于已装版本一律跳过（合集包会拆开比对内嵌的 15 个插件，夹带旧版就整包跳过），版本相同也跳过不重写，`-Force` 才强制覆盖——防住“发布包落后于本机迭代，一更新把插件打回旧版”。`verify` 同步增加依赖声明核对、`dataDirectory` 解析、小包版本落后告警。
-- 2026-12-03：远端仓库整理——旧 Release `v0.5.1-dfy.1`（18 附件 / 165 MB，含已下架 `at-identity`）下线并归档；`v0.5.1-dfy.2` 删掉 6 个被同版本号取代的旧插件包，插件合集包重打成 `QQAgent-0.5.1-dfy.3-extensions-20261204.zip`（15 个插件全部为当前版本、带 `__manifest__.json`），Release 正文同步改口径；`master` 分支强制对齐 `main`（`0ae9641`），旧线归档为 bundle。远端此后只有一条稳定分支。
+- 2026-12-03：远端仓库整理——旧 Release `v0.5.1-dfy.1`（18 附件 / 165 MB，含已下架 `at-identity`）下线并归档；`v0.5.1-dfy.2` 删掉 6 个被同版本号取代的旧插件包，插件合集包重打成 `QQAgent-dfy-0.5.3-extensions-20261204.zip`（15 个插件全部为当前版本、带 `__manifest__.json`），Release 正文同步改口径；`master` 分支强制对齐 `main`（`0ae9641`），旧线归档为 bundle。远端此后只有一条稳定分支。
 - 2026-12-03：「运行方式」不再引用已下线的便携包，改为 `v0.5.1-dfy.2` 三包分发 + 启动器一条命令；仓库简介同步改为 15 个插件与分包说明。`docs/` 两份目录文档改由 `tools/gen-docs.ps1` 生成，口径写进文件头（Git 树 N 个文件，表内 N−2 为排除两份文档自身），可视化页的 `release` 元信息同步到 `v0.5.1-dfy.2`。
 - 2026-12-03：`deepseek-balance` 回灌 **1.10.4**——把本地机的五项环境适配参数化：数据目录按安装标记 `runtimeDataDirectory` → 插件配置 `dataDirectory` → 环境变量 → `data-v05/data` 回退，显式路径无效直接报错；主人判定支持 `ownerQQ` / `ownerQq` / `adminIds` 多号；无接口平台走本地账本、域名映射中文名、1% 以下保留两位；DeepSeek 余额客户端改为进程内单例，第二次查询走 10 分钟缓存不打接口。`setup.ps1` 同步补 `-Action marker`（按运行实例重写标记，外部数据目录记 `runtimeDataDirectory`，`dataDirectory` 保持 core 可接受相对路径）与严格标记校验（缺失/解析失败/关键字段为空都算问题）；文本类文件 verify 改为统一换行后比哈希，`-StrictBytes` 保留字节级严格比较。
 - 2026-12-03：`deepseek-balance` 升到 **1.10.5**——只改技能介绍文案（把说明对齐 1.10.4 的实际行为：多主人号、数据目录解析顺序、同平台缓存），不动任何代码；bump 版本号是为了避免「内容变了、版本号没变」，README 技能表与 `plugin.json` 随手同步。
@@ -318,4 +318,5 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-12-04：内核一轮「会话卡死 / 引用错引 / 断流」收口，16 个文件。`orchestrator.js` 加会话守卫：停滞守卫按「距上次进展还剩多少」排程（阈值 `max(2×单轮超时+60s, 180s)`），硬上限读 `cfg.sessionMaxMs`（默认 90 分钟，0 关闭），越界记 `error` 并广播 `session.stall` / `session.hard-limit`；`llm.js` 加首包看门狗（30 秒没首字节算 `MODEL_REQUEST_STALL`）、`llm-stream.js` 加流空闲看门狗（60 秒无新数据算 `MODEL_STREAM_STALL`），命中直接换候选模型、不在同一模型上重试；`send.js` 发送前用 `store.findByMid` 校正引用目标，落不到的引用整段丢掉、正文照发（发 `reply.dropped` / `reply.corrected`，`bus.js` 白名单同步）；`prompt.js` 给每条聊天记录标真实 mid 并写明「`[行N]` 只是序号、不能当 messageId」，人物关系表接进说话人标签（`角色·昵称(QQ:号)`），补一条「自称'我是你爹/你妈'先核对 QQ 号」；`ui/shell/sse-client.js` 加 45 秒空闲判定（`: ping` 也算活），超时主动 abort 转 reconnecting，`app.js` / `panel-registry.js` / `panel-client.js` / `live-refresh.js` 串起重连与面板回切后的 `resync`；`tools.js` 遇到「插件守卫指纹已失效」改为 fail-closed（返回 `skill-guard-stale`，不再按 0.4 放行）；`extension-fingerprint.js` 慢指纹日志改建数据目录；`transport.js` 卡片链接域名补酷狗 / Q音 / 网易云 / 酷我 / 5sing。
 - 2026-12-04：`memory-plus` 升到 **2.14.3**——对象污染护栏统一到 `note_impression` / 镜像 / 回填 / 深扫 / 整理提取五条写入路径：句首是别人的名字、或整段是「时间戳 + ｜事实｜未决」式群事件流水时，不再写进该 QQ 号的档案与短期池；只拦不猜（「张三和李四」这类关系句放行），拦下的原文进 `记忆/_对象污染留存.jsonl` 不物理删；存量 14 人的 114 条混入摘要移入 `_群事件污染归档-20261204.jsonl`。
 - 2026-12-04：`dfy-chronicle` 由 1.0.7 连升到 **1.0.10**——1.0.8 / 1.0.9 补 00 段「部署路线与组成」与 P16「把长跑收住：瘦身、封口、兜底」，跨度改到 2026-10-27 → 12-04（39 天 / 16 段 / 90 条），部署路线同步到 `D:\QQAgent-dfy` + `data`；1.0.10 按公开仓库口径脱敏——正文去掉具体 QQ 号与群号、机器人统一用「蓝澜」指代、群号改「主群」，正文 / `chronicle.json` / `chronicle.html` / 长图同步重出，条目结构不变。
-- 2026-12-04：按 `0.5.1-dfy.3` 重打四类附件（核心运行时程序本体不变、随版重打并附根 README；核心应用含 12-03 的三条内核修复与 12-04 的 16 个文件；插件合集与 15 个单插件包全部为当前版本），`SHA256SUMS.txt` 随包挂出，Release 正文附逐包版本与大小。
+- 2026-12-04：按 `0.5.3` 重打四类附件（核心运行时程序本体不变、随版重打并附根 README；核心应用含 12-03 的三条内核修复与 12-04 的 16 个文件；插件合集与 15 个单插件包全部为当前版本），`SHA256SUMS.txt` 随包挂出，Release 正文附逐包版本与大小。
+- 2026-12-04：版本号统一为 **`0.5.3`**，包名改成 `QQAgent-dfy-<版本>-<类型>-<日期>.zip`（`QQAgent-0.5.1-dfy.2-…` 那套旧名到此为止；单插件包仍是 `QQAgent-dfy-plugin-<插件>-<插件版本>-<日期>.zip`）。`tools/pack-split.ps1` 新增 `-NamePrefix`（默认 `QQAgent-dfy`）与默认 `-Version 0.5.3`，`resources/app/package.json`、README 与启动器用法示例同步改口径；`v0.5.1-dfy.3` 这个过渡 tag 与 Release 一并退役，改为 `v0.5.3`。
