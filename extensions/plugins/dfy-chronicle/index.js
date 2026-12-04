@@ -62,6 +62,18 @@ function buildDocs() {
     ].join('\n')
   });
 
+  add({
+    id: 'DEPLOY', kind: '部署', title: '部署路线与组成', date: data.span,
+    text: [
+      '部署路线：',
+      ...(data.deploy?.route || []).map((s) => `${s.sn} ${s.title}｜${s.text}`),
+      '',
+      '组成：',
+      ...(data.deploy?.parts || []).map((p) => `${p.title}｜${p.text}`),
+      data.deploy?.note ? `\n${data.deploy.note}` : ''
+    ].filter(Boolean).join('\n')
+  });
+
   for (const p of data.phases) {
     add({
       id: p.id, kind: '主线', title: p.title, date: p.date, ver: p.ver, tag: p.tag,
@@ -197,9 +209,9 @@ function overviewText() {
   const incs = data.incidents.map((i) => `${i.id} ${clip(i.name, 14)}${i.flag ? `（${i.flag}）` : ''}`).join('；');
   return [
     header(),
-    `版本：0.4.0 → dfy.1~6 → 0.5.1；现役 memory-plus 2.12.0 / topic-ledger 1.2.9 / affinity 1.7.1。`,
+    `版本：0.4.0 → dfy.1~6 → 0.5.1-dfy.2；现役 memory-plus 2.14.2 / topic-ledger 1.3.8 / affinity 1.7.3。`,
     '',
-    '主线十一句：',
+    `主线十六段：`,
     phases,
     '',
     `事故十起：${incs}`,
@@ -209,7 +221,7 @@ function overviewText() {
 }
 
 function detailText(doc) {
-  if (!doc) return '没有这个编号。可用 P1~P13、I1~I10、N1~N8、R1~R7、E1~E3、O1~O6，或 OVERVIEW。';
+  if (!doc) return '没有这个编号。可用 P1~P16、I1~I10、N1~N8、R1~R7、E1~E3、O1~O6、DEPLOY，或 OVERVIEW。';
   const head = `[${doc.id}｜${doc.kind}] ${doc.title}${doc.date ? `｜${doc.date}` : ''}`;
   return `${head}\n${clip(doc.text, 1400)}`;
 }
@@ -218,7 +230,7 @@ function registerTools(a) {
   a.registerTool({
     id: 'chronicle_overview',
     name: '调试编年史总览',
-    description: '本机本机 2026-10-27→11-27 的调试编年史总览：32 天、8 个版本号、13 段主线、10 起事故、32 条入档。'
+    description: '本机 2026-10-27→12-04 的调试编年史总览：39 天、8 个版本号、16 段主线、10 起事故、90 条入档。'
       + '问「以前调试过什么」「总共出过哪些事故」「版本怎么演进」时先用它建立时间轴。',
     category: 'memory',
     icon: '📜',
@@ -258,7 +270,7 @@ function registerTools(a) {
   a.registerTool({
     id: 'chronicle_get',
     name: '调试编年史详情',
-    description: '按编号取编年史全文：P1~P13 主线段落、I1~I10 事故、N1~N8 数字、R1~R7 定型口径、E1~E3 证据地图、O1~O6 未决项、OVERVIEW 总览。'
+    description: '按编号取编年史全文：P1~P16 主线段落、I1~I10 事故、N1~N8 数字、R1~R7 定型口径、E1~E3 证据地图、O1~O6 未决项、DEPLOY 部署路线、OVERVIEW 总览。'
       + '先 chronicle_search 拿编号，再取全文；回答要带日期和证据出处。',
     category: 'memory',
     icon: '📖',

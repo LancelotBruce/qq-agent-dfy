@@ -1,10 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { resolveDataDir, APP_ROOT } from './env.js';
 
-// 安装根目录 = 本文件(src/kernel)向上四级；探针日志写到 data-v05/logs，不写死盘符。
-const __installRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
+// 探针日志写到数据目录的 logs/（经 env 解析，支持 profile 后缀与 QQ_AGENT_DATA_DIR），不写死盘符。
 
 // 覆盖清单、源码和 UI 资产；不是代码沙箱，外部依赖仍必须可信。
 export function pluginFingerprint(dir, { excludeEntry = null, dependenciesOnly = false, identityRoot = null } = {}) {
@@ -16,7 +15,7 @@ export function pluginFingerprint(dir, { excludeEntry = null, dependenciesOnly =
     if (took >= 200) {
       try {
         const line = `${new Date().toISOString()} ${took}ms files=${lastStats.count} bytes=${lastStats.bytes} dir=${dir}\n`;
-        const slowLog = path.join(__installRoot, 'data-v05', 'logs', 'fp-slow.log');
+        const slowLog = path.join(resolveDataDir(process.env, APP_ROOT), 'logs', 'fp-slow.log');
         fs.appendFileSync(slowLog, line, 'utf8');
       } catch { /* 诊断失败不影响主流程 */ }
     }

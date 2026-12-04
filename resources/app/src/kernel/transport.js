@@ -22,7 +22,7 @@ export const PLACEHOLDER = {
 // 0.4 的 media-links 会把链接当正文投给插件，0.5 只渲染占位符 → 插件收不到链接、
 // 认领链路整条断掉（2026-11-14 20:17 群卡片无任何插件日志即此因）。
 // 这里只抽"已知媒体平台的链接"，原样附在占位符后面，不改变其他卡片的语义。
-const CARD_LINK_HOSTS = /^(?:https?:\/\/)?(?:[\w-]+\.)*(?:bilibili\.com|b23\.tv|douyin\.com|iesdouyin\.com|xiaoheihe\.cn)(?::\d+)?\//i;
+const CARD_LINK_HOSTS = /^(?:https?:\/\/)?(?:[\w-]+\.)*(?:bilibili\.com|b23\.tv|douyin\.com|iesdouyin\.com|xiaoheihe\.cn|kugou\.com|y\.qq\.com|music\.163\.com|163cn\.tv|kuwo\.cn|5sing)(?::\d+)?\//i;
 export function extractCardLinks(data) {
   const raw = typeof data === 'string' ? data : (data && typeof data === 'object' ? JSON.stringify(data) : '');
   if (!raw || raw.length > 20000) return [];

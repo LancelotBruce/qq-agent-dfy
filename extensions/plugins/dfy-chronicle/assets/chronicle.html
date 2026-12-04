@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>本机调试编年史 · 2026</title>
+<title>大肥鱼调试编年史 · 2026</title>
 <link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Noto+Serif+SC:wght@400;600;700;900&family=Noto+Sans+SC:wght@300;400;500;700&display=swap">
 <style>
   :root{
@@ -80,12 +80,36 @@
   .meta span::before{content:"·";margin-right:8px;color:var(--red-soft)}
 
   /* 统计条 */
-  .stats{display:grid;grid-template-columns:repeat(6,1fr);border:1px solid var(--ink);border-top:none;margin-bottom:64px}
+  .stats{display:grid;grid-template-columns:repeat(6,1fr);border:1px solid var(--ink);border-top:none;margin-bottom:14px}
   .stat{padding:24px 20px 20px;border-right:1px solid var(--rule)}
   .stat:last-child{border-right:none}
   .stat .n{font-family:"Noto Serif SC",serif;font-weight:900;font-size:46px;line-height:1;letter-spacing:-.01em}
   .stat .n small{font-size:16px;font-weight:600;margin-left:4px;color:var(--muted)}
   .stat .l{font-size:12.5px;letter-spacing:.14em;color:var(--muted);margin-top:10px}
+
+  /* 当前进度 */
+  .progress{
+    display:flex;flex-wrap:wrap;gap:8px 22px;align-items:baseline;
+    padding:12px 18px;margin:0 0 64px;border:1px solid var(--rule);background:var(--paper-2);
+    font-size:12.5px;color:var(--muted);line-height:1.6;
+  }
+  .progress b{font-family:"Noto Serif SC",serif;color:var(--red);letter-spacing:.08em;font-weight:700}
+
+  /* ===== 部署路线 ===== */
+  .deploy-grid{display:grid;grid-template-columns:1.05fr .95fr;gap:34px}
+  .mini-title{font-family:"Noto Serif SC",serif;font-size:18px;margin:0 0 10px;color:var(--teal);letter-spacing:.06em}
+  .route,.parts{border-top:2px solid var(--ink);padding-top:16px}
+  .step{display:grid;grid-template-columns:38px 1fr;gap:12px;padding:14px 0;border-bottom:1px solid var(--rule);align-items:start}
+  .step .sn{font-family:"Noto Serif SC",serif;font-size:22px;font-weight:900;color:var(--red);line-height:1.2}
+  .step h4{margin:0 0 4px;font-size:16px;font-family:"Noto Serif SC",serif}
+  .step p{margin:0;font-size:13.5px;line-height:1.65;color:var(--ink-2)}
+  .part-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .part{background:var(--card);border:1px solid var(--rule);padding:14px 16px;min-height:112px}
+  .part h4{margin:0 0 6px;font-size:15px;font-family:"Noto Serif SC",serif}
+  .part p{margin:0;font-size:12.8px;line-height:1.65;color:var(--muted)}
+  .part code,.step code,.deploy-note code{font-family:"Cascadia Mono",Consolas,"SF Mono",monospace;font-size:12px;background:rgba(27,26,23,.055);padding:1px 5px;border-radius:2px;color:#33302A;overflow-wrap:anywhere}
+  .deploy-note{margin-top:24px;padding:16px 20px;background:var(--paper-2);border-left:3px solid var(--teal);font-size:13.5px;line-height:1.8;color:var(--ink-2)}
+
 
   /* ===== 导航 ===== */
   nav.toc{
@@ -247,6 +271,8 @@
     .phase .tag{display:inline-block;margin-top:0}
     .phase .node{display:none}
     .ev-grid{grid-template-columns:1fr}
+    .deploy-grid{grid-template-columns:1fr;gap:28px}
+    .part-grid{grid-template-columns:1fr}
     .num-grid,.rules{grid-template-columns:1fr}
     .open-item{grid-template-columns:1fr;gap:6px}
     .sec-head{grid-template-columns:64px 1fr}
@@ -274,36 +300,46 @@
 
     <div class="hero">
       <div>
-        <h1 class="title">本机<em>调试编年史</em></h1>
+        <h1 class="title">大肥鱼<em>调试编年史</em></h1>
         <p class="sub">
-          从上游 <b>0.4.0</b> 到本机 <b>0.5.1</b>，从“每轮 14,500 tokens”到“按需发 11 个工具”。<br>
+          从上游 <b>0.4.0</b> 到本机 <b>0.5.1-dfy.2</b>，从“每轮 14,500 tokens”到“按需发 11 个工具”。<br>
           这里不重复正文，只把散落在两处 <b>记录\</b>、<b>报表\</b> 与 <b>备份归档\</b> 里的过程，按时间重新串成一条可读的线。
         </p>
       </div>
-      <div class="seal"><span>本機</span><span>日誌</span></div>
+      <div class="seal"><span>大肥魚</span><span>日誌</span></div>
     </div>
 
     <div class="meta">
-      <span>时间跨度 2026-10-27 → 11-27</span>
-      <span>32 天</span>
+      <span>时间跨度 2026-10-27 → 12-04</span>
+      <span>39 天</span>
       <span>2 代内核</span>
       <span>8 个版本号</span>
-      <span>17 个插件 / 技能</span>
+      <span>18 个自建插件 / 技能</span>
     </div>
 
     <div class="stats">
-      <div class="stat"><div class="n">32<small>天</small></div><div class="l">连续调试跨度</div></div>
+      <div class="stat"><div class="n">39<small>天</small></div><div class="l">连续调试跨度</div></div>
       <div class="stat"><div class="n">8<small>版</small></div><div class="l">0.4 → dfy.6 → 0.5.1</div></div>
       <div class="stat"><div class="n">10<small>起</small></div><div class="l">有档案的事故</div></div>
-      <div class="stat"><div class="n">17<small>个</small></div><div class="l">插件与技能</div></div>
-      <div class="stat"><div class="n">34<small>条</small></div><div class="l">编年史入档条目</div></div>
+      <div class="stat"><div class="n">18<small>个</small></div><div class="l">自建插件与技能</div></div>
+      <div class="stat"><div class="n">90<small>条</small></div><div class="l">编年史要点</div></div>
       <div class="stat"><div class="n">4<small>类</small></div><div class="l">文档/日志/备份/报表</div></div>
+    </div>
+
+    <div class="progress">
+      <b>当前进度 · 2026-12-04</b>
+      <span>16 段主线 / 90 条要点</span>
+      <span>扩展 37 个，35 个在用</span>
+      <span>memory-plus 2.14.2</span>
+      <span>dfy-chronicle 1.0.10</span>
+      <span>GitHub main 单主线</span>
     </div>
   </header>
 
   <!-- ============ 导航 ============ -->
   <nav class="toc">
     <ul>
+      <li><a href="#deploy"><span class="idx">00</span>部署路线</a></li>
       <li><a href="#timeline"><span class="idx">01</span>编年</a></li>
       <li><a href="#incidents"><span class="idx">02</span>事故谱</a></li>
       <li><a href="#numbers"><span class="idx">03</span>数字演进</a></li>
@@ -313,12 +349,59 @@
     </ul>
   </nav>
 
+  <!-- ============ 00 部署路线 ============ -->
+  <section id="deploy">
+    <div class="sec-head">
+      <div class="sec-no">00</div>
+      <div>
+        <h2 class="sec-title">先看它怎么跑：部署路线与组成</h2>
+        <p class="sec-desc">这不是安装手册，是一张“从开机到回消息”的线路图。看懂这四段，后面的每次改版才知道自己动的是哪一层。</p>
+      </div>
+    </div>
+
+    <div class="deploy-grid">
+      <div class="route">
+        <h3 class="mini-title">部署路线</h3>
+        <div class="step">
+          <div class="sn">01</div>
+          <div><h4>QQNT 登录</h4><p>桌面 QQ 登录机器人 <code>蓝澜</code>。QQ 只提供登录态与消息通道，不跑业务逻辑。</p></div>
+        </div>
+        <div class="step">
+          <div class="sn">02</div>
+          <div><h4>宿主启动</h4><p><code>D:\QQAgent-dfy\QQ Agent.exe</code> 拉起 Electron 内核，读取 <code>data\config.json</code>，开控制台 <code>127.0.0.1:3210</code>。</p></div>
+        </div>
+        <div class="step">
+          <div class="sn">03</div>
+          <div><h4>协议端接入</h4><p>宿主 <code>autoStart</code> 拉起 <code>protocols\SnowLuma</code>，本机回环 WS 连 OneBot；启动脚本不再手动起协议端，避免双注入。</p></div>
+        </div>
+        <div class="step">
+          <div class="sn">04</div>
+          <div><h4>模型与扩展</h4><p>内核组装 system、tools 与 history，走主模型、视觉模型和兜底；插件在 <code>before-context</code>、<code>before-llm-messages</code> 等钩子上挂记忆、台账、语气与媒体能力。</p></div>
+        </div>
+      </div>
+
+      <div class="parts">
+        <h3 class="mini-title">组成</h3>
+        <div class="part-grid">
+          <div class="part"><h4>内核</h4><p><code>resources\app</code>：消息 ingest、prompt、LLM、工具、调度、WebUI。</p></div>
+          <div class="part"><h4>协议端</h4><p><code>protocols\SnowLuma</code>：OneBot 11；只由宿主 autoStart 拉起。</p></div>
+          <div class="part"><h4>扩展</h4><p><code>extensions\plugins</code> + <code>extensions\skills</code>：18 个自建，15 插件 + 3 技能。</p></div>
+          <div class="part"><h4>数据</h4><p><code>data</code>：账号、会话、消息、记忆、台账、日志；不进 git，不上远端。</p></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="deploy-note">
+      <b>一句话路线：</b>QQNT 登录 → <code>D:\QQAgent-dfy\QQ Agent.exe</code> 起内核 → 宿主 autoStart 起 SnowLuma → OneBot 回环 → 内核组装提示词与工具 → 插件 / 技能按需挂载 → 回复走 QQ。数据只在 <code>data</code> 本地落盘。
+    </div>
+  </section>
+
   <!-- ============ 01 编年 ============ -->
   <section id="timeline">
     <div class="sec-head">
       <div class="sec-no">01</div>
       <div>
-        <h2 class="sec-title">编年：十三段，一条主线</h2>
+        <h2 class="sec-title">编年：十六段，一条主线</h2>
         <p class="sec-desc">每一段只回答三个问题：改了什么、为什么改、验成了没有。左侧日期即归档文件名里的时间，右侧“证据”指向可复核的原档。</p>
       </div>
     </div>
@@ -384,7 +467,7 @@
           <ul>
             <li><b>提示注入加固</b>：<code>sanitizeUserText</code> 三道处理（全角【】降半角、压平 U+2028/2029 与零宽/双向字符、群名片与引用同样净化），8 条用例 <b>8/8</b></li>
             <li><b>时间视图</b>：消息只带 <code>MM-DD HH:MM</code>，弱模型算不出新旧 → 新增 <code>describeAge</code>（Nm前 / Nh前 / Nd前），单测 <b>13/13</b></li>
-            <li><b>黑话入库</b>：群 2000000000 的 12,392 条语料离线挖掘，12 条进 <code>store.json</code>「群内黑话」分类；常驻段 13 条压到 <b>1 条（1,042 B）</b></li>
+            <li><b>黑话入库</b>：主群的 12,392 条语料离线挖掘，12 条进 <code>store.json</code>「群内黑话」分类；常驻段 13 条压到 <b>1 条（1,042 B）</b></li>
             <li><b>版本号</b>定为 <code>0.4.1-dfy.1</code>，读 <code>compareSemver</code> 确认 <code>-dfy</code> 不会触发内建更新检查；脱敏包按 <code>.zcodeignore</code> 手写 8 目录 + 6 文件，复扫又抓出 19 个 <code>*.bak-*</code></li>
           </ul>
           <div class="metrics"><span class="metric">注入用例 <b>8/8</b></span><span class="metric">时间用例 <b>13/13</b></span><span class="metric">常驻黑话 13 → <b>1 条</b></span></div>
@@ -417,7 +500,7 @@
           <h3>“你不准记账”，她为什么还在记</h3>
           <p class="lede">主人下过禁令，她仍说“我脑子里有本账”。三层逐层排除后，发现不是后台在写盘，也不是标签错挂，而是人设里的禁令太抽象。</p>
           <ul>
-            <li>三层排除：后台插件在写盘？→ 素材在流动但不解释她的话；记忆标签归属是<b>别人</b>（示例用户）；人设只有一行「-禁止说话记账」</li>
+            <li>三层排除：后台插件在写盘？→ 素材在流动但不解释她的话；记忆标签归属是<b>别人</b>（怀瑾）；人设只有一行「-禁止说话记账」</li>
             <li>修法：把抽象禁令改成<b>可判定的原句</b>（<code>roleText</code> 726→780 字）；顺手修 <code>ownerIds</code> 类型 bug（返回 <code>Set</code> 却调 <code>.map</code>）</li>
             <li>留下<b>四步取证法</b>：① 捞原话（筛 <code>senderId==='self'</code>）② 排后台（比 mtime）③ 看人设/提示词 ④ 改完必须重启（<code>getConfig()</code> 有内存缓存）</li>
           </ul>
@@ -543,19 +626,85 @@
           <p class="lede">不做强制自启，只做一个默认关的独立开关：需要无人值守回线时才开，其余时间启动项保持干净。它只负责把 QQ 拉起来，不管登录。</p>
           <ul>
             <li><b>为什么单做一层</b>：<code>overrides</code> 组合层能执行系统命令、写注册表；普通插件没有这条权限。新层 <code>qq-autostart</code>，<code>order=30</code>，只注册 <code>/api/qq-autostart</code> 和设置页资源。</li>
-            <li><b>开启做什么</b>：写 <code>HKCU\Software\Microsoft\Windows\CurrentVersion\Run\QQAgentQQAutoStart</code>，指向 <code>tools\start-qq.vbs</code>；脚本按设定延迟（5–300 秒，默认 45）用 <code>wscript</code> 拉起 <code>D:\<QQ安装目录>\QQNT\QQ.exe</code>，窗口正常显示。</li>
+            <li><b>开启做什么</b>：写 <code>HKCU\Software\Microsoft\Windows\CurrentVersion\Run\QQAgentQQAutoStart</code>，指向 <code>tools\start-qq.vbs</code>；脚本按设定延迟（5–300 秒，默认 45）用 <code>wscript</code> 拉起 <code>D:\PTencent\QQNT\QQ.exe</code>，窗口正常显示。</li>
             <li><b>关闭做什么</b>：删启动值和 VBS；状态同时检查“启动项在 + 脚本在”，脚本丢了会提示重新保存，避免留一个指向空文件的死启动项。</li>
             <li><b>边界</b>：不碰 <code>DaFeiYuWatchdog.lnk</code>/<code>start-watchdog.vbs</code>，不碰 SnowLuma 的 <code>autoStart</code>，不代填密码、不自动登录；QQ 本身没设自动登录时，开机后仍要扫码。</li>
-            <li><b>实测</b>：默认 <code>enabled=false</code>；开→关一次，Run 值和 VBS 都清干净；重启加载后接口 GET/POST 正常，设置页返回 200 且卡片已注入；OneBot 恢复 <code>ready</code>，<code>self=1000000001</code>。</li>
+            <li><b>实测</b>：默认 <code>enabled=false</code>；开→关一次，Run 值和 VBS 都清干净；重启加载后接口 GET/POST 正常，设置页返回 200 且卡片已注入；OneBot 恢复 <code>ready</code>，<code>self=蓝澜</code>。</li>
           </ul>
           <div class="metrics"><span class="metric">默认 <b>关</b></span><span class="metric">延迟 <b>45s</b>（5–300）</span><span class="metric">只写 <b>HKCU Run</b></span></div>
           <div class="src"><code>resources\app\overrides\qq-autostart</code> · <code>GET/POST /api/qq-autostart</code> · 2026-11-27 22:20 实测</div>
         </div>
       </article>
 
-    </div>
+      <article class="phase">
+        <div class="when"><div class="range">11-27→12-02</div><div class="ver">0.5.1 · 收尾</div><div class="tag">固化</div></div>
+        <div class="node"></div>
+        <div class="card">
+          <h3>把能跑的系统收成能维护的系统</h3>
+          <p class="lede">主线功能已经齐了，后面不再加“大功能”，转做收尾：拆掉自愈链、把代码管起来、把记忆策略定成能解释的规则，顺手把好感度和余额这类“日常要用”的东西做成主人能直接下口的工具，再让编年史自己跟上进度。</p>
+          <ul>
+            <li><b>11-27 拆自愈</b>：<code>main.js</code> 里 <code>ensureWatchdog</code> / <code>stopWatchdog</code> / 手动停旗标与 spawn 联动整段移除，<code>tools\dafeiyu-watchdog.ps1</code>、启停脚本和开机自启项一并归档；退出按钮保留连点 4 次确认，但退出链路改成纯优雅退出。保留的只有日志轮转 <code>DaFeiYu-Log-Trim</code>，以及 <code>data-v05\watchdog</code> 下只读采样、不常驻的两个脚本。</li>
+            <li><b>11-28 本地 git</b>：<code>QQAgent-0.5</code> 初始化本地仓库，首提交 <code>63e2f32</code>；入库 <code>resources/app</code>、<code>extensions/plugins</code>、<code>extensions/skills</code>，<code>data-v05</code>、<code>protocols</code>、<code>logs</code> 与运行时产物一律忽略。仓库无远端，先解决“改完能回滚”，不解决“多人协作”。</li>
+            <li><b>11-28 好感度可手调</b>：<code>affinity</code> 1.7.2 新增 <code>grant</code> 工具——主人一句「给 XX 加 N 点好感度」直接落库，支持 QQ 号或群昵称、正负都可、单次上限 ±100，<code>manualCount / manualTotal / lastGrantBy / lastGrantNote</code> 留痕；顺手修掉「同一批 @ 我的人里判定取到别人那条」的问题，改为优先取 <code>atMe</code> 命中的那条，并把这个工具放进常驻工具表。真机验收 +50 落库、留痕正确，不再回「好感那数字我拨不动」。</li>
+            <li><b>11-28 好感度收到 500 满分</b>：<code>affinity</code> 1.7.3 按全群最高分 11,202 等比折算（ratio 0.044635），22 人全部重算；等级门槛改 25 / 100 / 250 / 500，主人恒 500、下限 −250。踩了一个坑：改完重启分数被还原成旧值——旧 <code>affinity-名单.csv</code> 里存着旧分数、插件按内容指纹自动回读覆盖；删表重跑后由插件重建，问题消失。折算后全群最高 500、次高 320、第三 302。</li>
+            <li><b>11-29 记忆定策</b>：<code>memory-plus</code> 从 2.13.0 走到 2.13.18——短期保留 30 天、原始存档保留 45 天、长期 30 天未命中回落；晋升改成“记满 3 次或跨 3 个不同天任一满足”；补历史回填和全量深扫，5 个会话 31,881 条最终写入 35 条短期；合并阈值用 155 条真实印象定到 0.30，避免同义句误合。</li>
+            <li><b>11-29 轻状态</b>：<code>dfy-state</code> 0.1.0 落地——精力、心情、不适、困意四项，全局一份，<code>/状态</code> 只有主人能调；默认只在后台记账、不注入提示词，先观察再加权重。</li>
+            <li><b>11-30 编年史</b>：<code>dfy-chronicle</code> 1.0.6 → 1.0.7，把提示词瘦身的三笔账补齐：11-07 总账 −2,267 字符/轮、dfy.6 按需工具加载 tokens −42.4%、ai-flavor 1.0.1 风格指令改挂 user 末尾；入档 34 条，长图重出。</li>
+            <li><b>12-01 稳定化</b>：<code>ai-flavor</code> 1.0.2 补“算账腔 / 称重腔 / 托词腔”三类；<code>conversation-memory</code> 1.1.2 修 emoji 代理对被截断导致的网关 400；<code>topic-ledger</code> 1.3.6 把会话名失败从 warn 降噪。</li>
+            <li><b>12-01 主模型换成免费额度</b>：主用 provider 由 DeepSeek 切到电信星辰 MaaS（<code>Xing4.1-Preview</code>，11-27→12-15 送 10 亿 tokens）；视觉仍走 DeepSeek，后台整理走 <code>deepseek-chat</code>。实测速率 148.8 万 tokens/小时，10 亿满打满算够连跑 672 小时；按每天 5 小时算，到活动结束也只用掉约四分之一，额度根本不是瓶颈。</li>
+            <li><b>12-01 余额查询跨平台</b>：<code>deepseek-balance</code> 1.9.2 → 1.10.0，新建 <code>providers.js</code> 三路分流——有公开接口的直查（DeepSeek <code>/user/balance</code>、硅基流动 <code>/user/info</code>、OpenRouter <code>/credits</code>、Kimi <code>/users/me/balance</code>）；已知不开放接口的走本地账本（星辰、智谱、百炼、火山、混元、OpenAI 等，数据取自宿主 <code>/api/usage/breakdown?by=provider</code>）；没登记过的按 8 条常见路径探一轮，命中就写进缓存。星辰实测 20 多个路径全 404，网关只开了 <code>models</code> 与 <code>chat/completions</code>，额度只能去控制台看。</li>
+            <li><b>12-01 余额文案三改</b>：1.10.1 把五行压到三行以内、删掉长解释；1.10.2 当日用量按供应商分列（每平台一行 token + 次数 + 该平台花费，免费额度型标「（免费）」，只有一家有量时回落紧凑格式）；1.10.3 修「插件发一条、模型又复述一条」——根因是工具返回值里带着余额正文，模型看到就当新消息重发，改成只回一句内部指令（别复述、别重排版），正文不再回灌。群存档实测两条相隔 3 秒，改后只发一条。</li>
+            <li><b>12-02 同源插件换机适配</b>：同一份余额插件搬到另一台机，暴露两个硬编码毛病——<code>ownerQQ</code> 存的是「逗号分隔多主人」整串，旧代码拿整串和单个发送者比对，永远判成非主人，两位主人查余额全被拒；数据目录只认 <code>data-v05</code> / <code>data</code>，那台目录叫「数据」读不到核心配置，平台名与额度全空。改成分隔符拆成主人列表逐条比对、目录探测加「数据」并优先读环境变量兜底；顺手把域名型平台名换中文、剩余百分比不再把 99.7% 四舍五入成 100%。修后主人发「查余额」回三行正常数据。</li>
+            <li><b>现役补强</b>：<code>group-pacing</code> 1.0.2 把忙时档位保持从 60 秒延到 120 秒；<code>fish-find-chicken</code> 1.2.0 接 SauceNAO / 谷歌 Lens 反查，全程不走模型。</li>
+          </ul>
+          <div class="metrics"><span class="metric">15 段 / <b>83 条</b></span><span class="metric">扩展 <b>36</b> / 在用 <b>34</b></span><span class="metric">记忆 <b>30 / 45 天</b></span><span class="metric">本地 git <b>无远端</b></span></div>
+          <div class="src"><code>data-v05\config.json</code> 2026-12-01 备份 · <code>memory-plus</code> 2.13.18 · <code>affinity</code> 1.7.3 · <code>deepseek-balance</code> 1.10.3 · <code>dfy-state</code> 0.1.0 · <code>.git</code> 63e2f32→499240b</div>
+        </div>
+      </article>
 
-    <div class="interval"><span>以下为横切面</span></div>
+      <article class="phase">
+        <div class="when"><div class="range">11-29 → 12-02</div><div class="ver">0.5.1 · 人设与认人</div><div class="tag">说话</div></div>
+        <div class="node"></div>
+        <div class="card">
+          <h3>让她像个人，也让她认得出人</h3>
+          <p class="lede">功能齐了之后，最影响体感的不再是代码，而是她“怎么说话、说的是谁”。这段把角色卡从一堆形容词收成四段式，把内核两段说话规则并成一段，也第一次把“谁在跟谁说话”写成能查的关系表。</p>
+          <ul>
+            <li><b>11-29 人设审查</b>：旧卡 973 字 + 人设库 74 条逐条过一遍，产出《机器人人设审查》——P0/P1/P2 分级、末尾 7 段执行记录。判定的病根不是“写得少”，是<b>形容词最多、示例为零</b>，且同一条规则散在角色卡、人设库、风格插件三处。</li>
+            <li><b>四段式收口</b>：基础设定 / 对外行为 / 内心性格 / 禁忌规则，<code>roleText</code> 落在 <b>993 字</b>（删重复、补刹车后的净结果）；磁盘、运行态、模板 <code>customPersonas[0]</code> 三份逐字一致。人设库只留人物 <b>42 条</b>，32 条调试档案（#52–#83）迁出到 <code>记录\调试编年史\调试档案-迁出-20261129</code>。</li>
+            <li><b>两次“别这么改”</b>：不写“玩不了游戏、没有游戏账号”这类列举——她编造“玩过游戏”的素材来自群友画像，列举压不住，改成通用两条；不用“禁止骂人”的禁令补丁，改<b>性格层</b>：底色写“温文尔雅”，把“顶回去 / 戳穿 / 回怼”全改软，再补“被怼了就怼回去，但不带脏字、不戳人痛处”。</li>
+            <li><b>一条规则只能有一个家</b>：跨 L0 内核 → L1 角色卡 → L2 人设库 → L3 风格插件盘点。内核 <code>humanRhythm</code> 去“草”，<code>antiAiFlavor</code>“阴阳”改“调侃”，<code>securityRules</code> 的推脱话换口径；<code>ai-flavor</code> 三处【说人话·硬约束】降为【参考】；<code>group-manner</code> 字数与气质口径对齐。</li>
+            <li><b>12-01 说话段合并</b>：去 AI 味 275 + 主体性 122 → <b>【像个人，不像客服】248 字</b>，每轮省 149；群聊 system <b>3,944 → 3,752</b>。保留拒绝、装傻、已读乱回、推销词黑名单、主动开口，只去掉字面重复的“你不是客服 / 不是应声虫”；四段→两段按“等你看过这批表现再说”暂缓。</li>
+            <li><b>同批提示词收口</b>：汇报禁令三段并一段，删去与工具协议重复的机制说明；记忆工具名对齐真实 id，并写明延迟工具要先 <code>tool_search</code>。</li>
+            <li><b>认人</b>：新增【本轮对象定位】+【谁在说话说的是谁】，<code>historyCount</code> <b>30 → 60</b>；@ 归属按 <code>atMe</code> 分流，不再一律当成叫自己；<code>person.relations</code> 固定关系表落地（怀瑾口中的“姐姐”=蓝澜自己），人物关系段删掉写死的“姐姐=自己”。</li>
+            <li><b>自称</b>：孤 / 朕 / 本宫不得借用、不得当称呼；出站兜底把借来的自称改回本人口吻，引号与成语不动。中间试过结构字段（记录行标“自称「…」”）和独立扩展层 <code>self-voice-guard</code>，都因“不够通用”撤掉，最后落在角色卡约束——机制能撤，规则留在卡里。</li>
+            <li><b>值班台与面板</b>：<code>dfy-state</code> 0.1.0 注入阈值对齐，修“状态好也注入”；插件工作进度改成“蓝澜值班台”两栏（左插件清单 / 右任务日志）；档案面板打开慢、白屏改成桥接层缓存优先 + 候选重试 + 启动预热；超大图单边超 8192 又压不下来就跳过并报清楚，模型侧遇 <code>image too large</code> 摘掉媒体重试一次。</li>
+          </ul>
+          <div class="metrics"><span class="metric">人设 <b>973 → 993 字</b></span><span class="metric">说话段 <b>397 → 248</b></span><span class="metric">群聊 system <b>3,944 → 3,752</b></span><span class="metric">认人 history <b>30 → 60</b></span></div>
+          <div class="src"><code>人设\机器人人设审查-20261129.md</code> · <code>人设\全局统筹-20261129.md</code> · <code>data-v05\config.json</code> · <code>resources\app\src\kernel\prompt.js</code> · <code>.git</code> 63e2f32→499240b</div>
+        </div>
+      </article>
+
+      <article class="phase">
+        <div class="when"><div class="range">12-03→12-04</div><div class="ver">0.5.1-dfy.2 · 收口</div><div class="tag">稳定</div></div>
+        <div class="node"></div>
+        <div class="card">
+          <h3>把长跑收住：瘦身、封口、兜底</h3>
+          <p class="lede">12-02 切到 <b>0.5.1-dfy.2</b> 后，重点从“再加功能”转成“别在长跑里坏”。这两天做的是四件事：清会话簿、修引用错位、给卡死加硬顶、把安装与目录收回 D 盘。已经生效的部分都带可复核数字；没做完的不写成完成。</p>
+          <ul>
+            <li><b>12-02 版本落点</b>：<code>0.5.1-dfy.2</code> 把写盘与轮次内核收口，插件同批升到 <code>memory-plus</code> 2.14.1、<code>fish-find-chicken</code> 1.3.0、<code>ai-flavor</code> 1.0.3；12-03 再同步到 2.14.2 / 1.3.1 / 1.0.4，并新增 <code>music-link-voice</code> 1.1.0，现役扩展到 <b>37 个 / 35 在用</b>。</li>
+            <li><b>12-03 安装链补齐</b>：根目录 <code>setup.cmd</code> 接 <code>setup.ps1</code>，安装按现状 <code>adopt</code> 建档、防降级，<code>-Action verify</code> 查结构 / 清单 / 插件三层；装完即写 <code>.qq-agent-install.json</code> 标记。这个标记缺一次，扩展根就会回退到 <code>resources\app</code>，插件全部静默不加载——现在先修标记，再启动。</li>
+            <li><b>12-03 仓库收成单主线</b>：GitHub 只留 <code>origin/main</code>，<code>master</code> 删除；远端走 <code>ssh.github.com:443</code> 避开 22 端口超时。本机脱敏快照 HEAD <b>6218ae9</b>，标签 <code>v0.5.1-dfy.2</code>；安装内容以三包分发为准，不再靠“本机能跑”当版本证明。</li>
+            <li><b>12-03 会话登记簿瘦身</b>：<code>keepSessionFiles</code> 设 1,000 后，<code>data\sessions</code> 从 <b>6,606 → 1,000</b> 个文件、<b>652.6 → 128.2MB</b>，<code>session-index-cache.json</code> <b>17.8 → 3.14MB</b>；重启后主进程 <b>896.5 → 311.5MB</b>，5 进程合计 653.6MB。之前“剩 96MB”的估值是错的：后台会把保留的 1,000 条重新挂回索引，实际落点在 300–450MB。</li>
+            <li><b>12-03 引用错引封口</b>：根因不是模型乱写，是 <code>prompt.js</code> 只给带媒体的行输出 <code>#mid</code>，纯文字行没有 id，模型却仍被要求引用同一行的 <code>#</code> 后数字。修成<b>全行带 <code>#mid</code></b>，规则写死“没有 # 的行不许引用、不许借别行 id”；<code>send.js</code> 加 <code>resolveReplyTarget</code> 校验，落不到本会话就丢 reply 保正文；<code>bus.js</code> 补 <code>reply.dropped/corrected</code> 白名单，无协议 mid 直接丢。断言 <b>22/22</b>，纯文字行实测输出 <code>#mid</code> 前缀。</li>
+            <li><b>12-04 卡死加硬顶</b>：第 20 条按五层拆，先落 L1 停滞守卫、L2 会话硬上限，L5 观测提示只出设计、UI 还没做。L1 <code>stallMs = max(2 × timeoutMs + 60s, 180s)</code>，现役 <code>timeoutMs=90000</code> 得 <b>240s</b>；锚点用 <code>progress.updatedAt ?? startedAt</code>，避开 <code>sessions.create</code> 不写 progress 的 NaN 静默失效；kill 终态写 <code>error + session_stall</code>，带 <code>__aborted</code> 不向群里补错误消息。L2 <code>sessionMaxMs=5400000</code>（<b>90 分钟</b>），低于理论最坏 108 分钟。L1 重排改成按剩余时间 <code>max(1000, stallMs-(now-anchor))</code>，恒定 <code>anchor+240s</code>，断言 <b>7/7</b>；首包另加 <b>30 秒</b>看门狗，超时切候选并埋 TTFT。05:50 重启后已在跑，真实挂死流量待验收；L3 流空闲、L4 工具超时、L5 的 UI 倒计时和日计数仍未做。</li>
+            <li><b>12-04 目录与宿主收口</b>：E 盘 <code>E:\Desktop\大肥鱼专用</code> 递归清零并退役，<code>开源</code> <b>15,135 文件 / 1,715.2MB</b> 集中到 <code>D:\大肥鱼专用\开源</code>；<code>D:\QQAgent-dfy</code> 停机整理时整目录只读，整理后 <b>10,129 个文件</b>全部解除、残留 0。重启自检 <code>stage=ready</code>、<code>selfId=蓝澜</code>、<code>transportReady=true</code>、<code>connected=true</code>，版本 <code>0.5.1-dfy.2</code>，OneBot 端口 <code>59910/59909</code>。死壳 <code>src\onebot.js</code>、<code>src\thinking.js</code> 删除，指纹日志改走 <code>resolveDataDir</code> 写 <code>data\logs\fp-slow.log</code>；<code>build-core</code> 还有 7 个文件待回灌，未算完成。</li>
+          </ul>
+          <div class="metrics"><span class="metric">16 段 / <b>90 条</b></span><span class="metric">会话 <b>6,606 → 1,000</b></span><span class="metric">内存 <b>896.5 → 311.5MB</b></span><span class="metric">扩展 <b>37 / 35</b></span></div>
+          <div class="src"><code>记录\QQAgent-优化记录.md</code> 12-04 02:22 · <code>记录\整理日志-20261204.md</code> 12-04 05:52 · <code>D:\QQAgent-dfy\data\config.json</code> · <code>.git</code> 6218ae9 / v0.5.1-dfy.2</div>
+        </div>
+      </article>
+
+    </div>
   </section>
 
   <!-- ============ 02 事故谱 ============ -->
@@ -607,12 +756,12 @@
       <div class="numrow"><div class="k">单次调用成本</div><div class="a">$0.0092</div><div class="b">$0.0038</div></div>
 
       <div class="numrow"><div class="k">/api/status 最慢</div><div class="a">6.6 s</div><div class="b">0.035 s</div></div>
-      <div class="numrow"><div class="k">扩展状态</div><div class="a">36 total</div><div class="b">31 active / 5 disabled</div></div>
+      <div class="numrow"><div class="k">扩展状态</div><div class="a">36 total</div><div class="b">37 total / 35 active</div></div>
 
       <div class="numrow"><div class="k">识图失败率</div><div class="a">73.1%</div><div class="b">0（真图 5/5）</div></div>
       <div class="numrow"><div class="k">OneBot 开机恢复</div><div class="a">77 s（需人工删锁）</div><div class="b">21 s（全自动）</div></div>
     </div>
-    <p class="tbl-note">口径来源：11-07 全天 197 次调用统计；dfy.6 改造前后同口径对比；11-26 改前/改后各一次真实重启实测。</p>
+    <p class="tbl-note">口径来源：11-07 全天 197 次调用统计；dfy.6 改造前后同口径对比；11-26 改前/改后各一次真实重启实测；扩展状态取 12-04 控制台。</p>
   </section>
 
   <!-- ============ 04 证据 ============ -->
@@ -628,15 +777,15 @@
     <div class="ev-grid">
       <div class="ev">
         <h4>成文复盘 <span>DOC</span></h4>
-        <p class="hint">在 <code><工作目录>\记录</code> 与 <code><工作目录></code>，按卷合并。</p>
+        <p class="hint">在 <code>D:\大肥鱼专用\记录</code> 与 <code>E:\Desktop\大肥鱼专用</code>，按卷合并。</p>
         <ul>
-          <li><span class="s">15.9 KB</span><span class="f">01-主线-0.4到0.5.1.md</span><span class="p"><工作目录>\记录\ · 11-19 14:59</span></li>
-          <li><span class="s">13.1 KB</span><span class="f">02-方案与解析.md</span><span class="p"><工作目录>\记录\ · 上游取舍</span></li>
-          <li><span class="s">12.0 KB</span><span class="f">03-事故与修复.md</span><span class="p"><工作目录>\记录\ · 事故 + 排错手册</span></li>
-          <li><span class="s">19.9 KB</span><span class="f">QQA-迭代历史-2026年11月.md</span><span class="p"><工作目录>\记录\台账与编年史\ · 11-24 21:11</span></li>
-          <li><span class="s">8.1 KB</span><span class="f">2026-11-26-OneBot未连接排障.md</span><span class="p"><工作目录>\记录\ · 今天 15:28</span></li>
-          <li><span class="s">19.1 KB</span><span class="f">2026-11-20-小黑盒转发插件.md</span><span class="p"><工作目录>\记录\ · 11-21 21:25</span></li>
-          <li><span class="s">9.9 KB</span><span class="f">记忆审计插件-设计交接-20261119.md</span><span class="p"><工作目录>\记录\</span></li>
+          <li><span class="s">15.9 KB</span><span class="f">01-主线-0.4到0.5.1.md</span><span class="p">D:\大肥鱼专用\记录\ · 11-19 14:59</span></li>
+          <li><span class="s">13.1 KB</span><span class="f">02-方案与解析.md</span><span class="p">D:\大肥鱼专用\记录\ · 上游取舍</span></li>
+          <li><span class="s">12.0 KB</span><span class="f">03-事故与修复.md</span><span class="p">D:\大肥鱼专用\记录\ · 事故 + 排错手册</span></li>
+          <li><span class="s">19.9 KB</span><span class="f">QQA-迭代历史-2026年11月.md</span><span class="p">E:\Desktop\大肥鱼专用\记录\台账与编年史\ · 11-24 21:11</span></li>
+          <li><span class="s">8.1 KB</span><span class="f">2026-11-26-OneBot未连接排障.md</span><span class="p">E:\Desktop\大肥鱼专用\记录\ · 今天 15:28</span></li>
+          <li><span class="s">19.1 KB</span><span class="f">2026-11-20-小黑盒转发插件.md</span><span class="p">E:\Desktop\大肥鱼专用\记录\ · 11-21 21:25</span></li>
+          <li><span class="s">9.9 KB</span><span class="f">记忆审计插件-设计交接-20261119.md</span><span class="p">D:\大肥鱼专用\记录\</span></li>
         </ul>
       </div>
 
@@ -644,10 +793,10 @@
         <h4>运行日志 <span>LOG</span></h4>
         <p class="hint">机器写的原始证据；崩溃、断线、token 轮换都先落在这里。</p>
         <ul>
-          <li><span class="s">22 个 · 3.98 MB</span><span class="f">data-v05\logs\YYYY-MM-DD.log</span><span class="p"><工作目录>\QQAgent-0.5\ · 11-19 → 11-26</span></li>
+          <li><span class="s">22 个 · 3.98 MB</span><span class="f">data-v05\logs\YYYY-MM-DD.log</span><span class="p">D:\大肥鱼专用\QQAgent-0.5\ · 11-19 → 11-26</span></li>
           <li><span class="s">0.43 MB</span><span class="f">data-v05\boot-diag.log</span><span class="p">启动诊断，含 fatal 与 startup-failed</span></li>
           <li><span class="s">0.16 MB</span><span class="f">logs\watchdog.log</span><span class="p">守护判定、重拉、清锁记录</span></li>
-          <li><span class="s">71.8 KB</span><span class="f">cache-probe-20261106.log</span><span class="p"><工作目录>\记录\日志\ · 1,353 行 / 177 次 CUT</span></li>
+          <li><span class="s">71.8 KB</span><span class="f">cache-probe-20261106.log</span><span class="p">D:\大肥鱼专用\记录\日志\ · 1,353 行 / 177 次 CUT</span></li>
           <li><span class="s">2.7 KB</span><span class="f">snowluma-2026-11-05-EPIPE日志样本.txt</span><span class="p">日志风暴原件</span></li>
           <li><span class="s">5 份</span><span class="f">日志\临时输出\</span><span class="p">debug_tail / all_short / merged_mem / route_test / 当晚数据</span></li>
           <li><span class="s">存档</span><span class="f">data-v05\sessions\</span><span class="p">每轮 systemPrompt / userPrompt / 结束原因</span></li>
@@ -658,12 +807,12 @@
         <h4>版本与数据 <span>BACKUP</span></h4>
         <p class="hint">能回滚、能量化，才算把经验固化成资产。</p>
         <ul>
-          <li><span class="s">11-19 / 11-22 / 11-24</span><span class="f">备份归档\本体与插件 · 坏掉-20261119-1715 · 记忆重构前_20261124</span><span class="p"><工作目录>\备份归档\</span></li>
+          <li><span class="s">11-19 / 11-22 / 11-24</span><span class="f">备份归档\本体与插件 · 坏掉-20261119-1715 · 记忆重构前_20261124</span><span class="p">D:\大肥鱼专用\备份归档\</span></li>
           <li><span class="s">11-25</span><span class="f">备份归档\_syntax\</span><span class="p">memory-plus index.mjs / profile.mjs 语法快照</span></li>
-          <li><span class="s">544.6 KB</span><span class="f">本机-插件集-稳定版-20261122.zip</span><span class="p"><工作目录>\备份\</span></li>
-          <li><span class="s">481.7 KB</span><span class="f">缓存命中基线-全量合并.csv</span><span class="p"><工作目录>\报表\数据\ · 10-28 → 11-24 单日</span></li>
+          <li><span class="s">544.6 KB</span><span class="f">大肥鱼-插件集-稳定版-20261122.zip</span><span class="p">E:\Desktop\大肥鱼专用\备份\</span></li>
+          <li><span class="s">481.7 KB</span><span class="f">缓存命中基线-全量合并.csv</span><span class="p">D:\大肥鱼专用\报表\数据\ · 10-28 → 11-24 单日</span></li>
           <li><span class="s">31 KB</span><span class="f">缓存命中率对照报表-20261105至08.html</span><span class="p">可交互对照页</span></li>
-          <li><span class="s">19.4 / 7.3 KB</span><span class="f">历史台账总览.md · 台账指标测试报告.md</span><span class="p"><工作目录>\</span></li>
+          <li><span class="s">19.4 / 7.3 KB</span><span class="f">历史台账总览.md · 台账指标测试报告.md</span><span class="p">E:\Desktop\大肥鱼专用\</span></li>
           <li><span class="s">18 份</span><span class="f">data-v05\extension-cache 各插件快照</span><span class="p">含 2.6.x → 2.12.0 的 memory-plus 全部代际</span></li>
         </ul>
       </div>
@@ -699,7 +848,7 @@
       <div class="sec-no">06</div>
       <div>
         <h2 class="sec-title">还挂着的：两个没做完，四个已闭环</h2>
-        <p class="sec-desc">档案不只记“做成了什么”，也记“知道没做、先不做”的部分。以下按 11-27 运行态复核；已闭环的留在表里做对照，不再算缺口。</p>
+        <p class="sec-desc">档案不只记“做成了什么”，也记“知道没做、先不做”的部分。以下按 12-02 运行态复核；已闭环的留在表里做对照，不再算缺口。</p>
       </div>
     </div>
 
@@ -740,16 +889,19 @@
   <!-- ============ 尾 ============ -->
   <footer>
     <div class="foot-l">
-      <div class="mark">本机调试编年史</div>
-      <p>本页只做索引与串联，细节、原始日志与逐版 diff 仍以 <code>记录\</code> 三卷本、<code>2026-11-26-OneBot未连接排障.md</code> 与 <code>备份归档\</code> 为准。资料截至 2026-11-27 22:20；现役版本以运行态 <code>extension-cache</code> 的 <code>plugin.json</code> 为准。</p>
+      <div class="mark">大肥鱼调试编年史</div>
+      <p>本页只做索引与串联，细节、原始日志与逐版 diff 仍以 <code>记录\</code> 三卷本、<code>2026-11-26-OneBot未连接排障.md</code> 与 <code>备份归档\</code> 为准。资料截至 2026-12-04；现役版本以运行态 <code>extension-cache</code> 的 <code>plugin.json</code> 为准。</p>
     </div>
     <div class="foot-r">
-      <strong>2026 · 11</strong>
+      <strong>2026 · 12</strong>
       QQA / DFY<br>
-      32 DAYS · 10 INCIDENTS
+      39 DAYS · 16 PHASES
     </div>
   </footer>
 
 </div>
 </body>
 </html>
+
+
+

@@ -2,13 +2,23 @@
 // The final message stays identical to the non-streaming tool-loop contract.
 const MAX_FRAME=1024*1024,MAX_TEXT=8*1024*1024,MAX_TOOLS=128;
 const text=value=>typeof value==='string'?value:Array.isArray(value)?value.filter(p=>p?.type==='text').map(p=>p.text||'').join(''):'';
-export async function readChatStream(response,{signal,onDelta=()=>{},reasoningOf=delta=>delta.reasoning_content||delta.reasoning||''}={}){
+export async function readChatStream(response,{signal,onDelta=()=>{},reasoningOf=delta=>delta.reasoning_content||delta.reasoning||'',onFirstByte=()=>{},idleTimeoutMs=0,abortController=null}={}){
   if(!response.body?.getReader)throw Error('模型流没有可读取的响应体');
   const reader=response.body.getReader(),decoder=new TextDecoder(),calls=[],callsByIndex=new Map(),callsById=new Map();
-  let buffer='',data=[],frameSize=0,characters=0,ended=false,done=false,content='',reasoning='',model='',id='',finishReason=null,usage=null,completed=false;
+  let buffer='',data=[],frameSize=0,characters=0,ended=false,done=false,content='',reasoning='',model='',id='',finishReason=null,usage=null,completed=false,firstByteFired=false;
   const abort=()=>{void reader.cancel(signal.reason).catch(()=>{});};
   if(signal?.aborted){abort();throw signal.reason??Error('已中止');}
   signal?.addEventListener('abort',abort,{once:true});
+  let idleTimer=null;
+  const clearIdle=()=>{if(idleTimer){clearTimeout(idleTimer);idleTimer=null;}};
+  const armIdle=()=>{
+    if(!idleTimeoutMs||!abortController||abortController.signal?.aborted)return;
+    clearIdle();
+    idleTimer=setTimeout(()=>{
+      if(abortController.signal?.aborted)return;
+      abortController.abort(Object.assign(new Error('模型流空闲超时（'+Math.ceil(idleTimeoutMs/1000)+' 秒无新数据）'),{code:'MODEL_STREAM_STALL'}));
+    },idleTimeoutMs);
+  };
   const append=(current,value)=>{characters+=value.length;if(characters>MAX_TEXT)throw Error('模型流输出超过显示上限');return current+value;};
   function emit(){
     if(!data.length)return;const raw=data.join('\n');data=[];frameSize=0;
@@ -60,7 +70,7 @@ export async function readChatStream(response,{signal,onDelta=()=>{},reasoningOf
   }
   function line(value){
     if(!value){emit();return;}if(value.startsWith(':'))return;
-    if(value.startsWith('data:')){const part=value.slice(5).replace(/^ /,'');data.push(part);frameSize+=part.length;}
+    if(value.startsWith('data:')){if(!firstByteFired){firstByteFired=true;onFirstByte();}const part=value.slice(5).replace(/^ /,'');data.push(part);frameSize+=part.length;}
     if(frameSize>MAX_FRAME)throw Error('模型流单帧过大');
   }
   function result(){
@@ -71,7 +81,8 @@ export async function readChatStream(response,{signal,onDelta=()=>{},reasoningOf
   try{
     while(true){
       if(signal?.aborted)throw signal.reason??Error('已中止');
-      const chunk=await reader.read();if(signal?.aborted)throw signal.reason??Error('已中止');
+      if(firstByteFired)armIdle();
+      const chunk=await reader.read();clearIdle();if(signal?.aborted)throw signal.reason??Error('已中止');
       if(chunk.done){ended=true;break;}buffer+=decoder.decode(chunk.value,{stream:true});
       let at;while((at=buffer.indexOf('\n'))!==-1){const value=buffer.slice(0,at).replace(/\r$/,'');buffer=buffer.slice(at+1);line(value);if(done)break;}
       if(done)break;
@@ -85,5 +96,5 @@ export async function readChatStream(response,{signal,onDelta=()=>{},reasoningOf
     // still return that bill to the runner (which blocks tool execution).
     if(signal?.aborted&&finishReason!=null&&usage)return result();
     throw error;
-  }finally{signal?.removeEventListener('abort',abort);if(!ended)void reader.cancel().catch(()=>{});try{reader.releaseLock();}catch{/* A cancelled reader may still be releasing its pending read. */}}
+  }finally{clearIdle();signal?.removeEventListener('abort',abort);if(!ended)void reader.cancel().catch(()=>{});try{reader.releaseLock();}catch{/* A cancelled reader may still be releasing its pending read. */}}
 }

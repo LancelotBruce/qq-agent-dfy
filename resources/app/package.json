@@ -1,6 +1,6 @@
 {
   "name": "qq-agent",
-  "version": "0.5.1-dfy.2",
+  "version": "0.5.1-dfy.3",
   "description": "QQ Agent 0.5 —— DSH 薄内核 + 全插件架构（行为等价 0.4，实现从零）",
   "type": "module",
   "main": "electron/main.js",

@@ -75,6 +75,7 @@ export function createOrchestrator({
   const wakeHold = new Map();     // chatKey -> { until, timer }：被叫醒后的跟聊窗口
   const banCache = new Map();     // chatKey -> { muted, checkedAt }
   const aborters = new Map();     // sessionId -> AbortController
+  const sessionGuards = new Map(); // sessionId -> { hardTimer, stallTimer }：L1 停滞守卫 + L2 硬上限（第 20 条）
   const mentionedDuringRun = new Set(); // sessionId：忙时已收到 @我，此后的消息留给下一批
   const wakeChecks = new Set();   // 正在等禁言查询的唤醒；此时尚未创建运行控制器
   const contextPrefixes = createPromptContextPrefix(); // Per-account, bounded, in-memory layout hints.
@@ -701,6 +702,7 @@ export function createOrchestrator({
     // 同一个控制器覆盖所有尝试和退避；中止后不能为重试创建新信号。
     const controller = new AbortController();
     aborters.set(session.id, controller);
+    armSessionGuard(session.id);
     const contextScope = store.watchContext?.(session.id, () => {
       if (session.status !== 'running' || controller.signal.aborted) return;
       const error = Object.assign(new Error('消息撤回或删除，当前上下文已失效'), { __aborted: true, __contextInvalidated: true });
@@ -750,6 +752,7 @@ export function createOrchestrator({
       }
     }
     mentionedDuringRun.delete(session.id);
+    disarmSessionGuard(session.id);
     aborters.delete(session.id);
     contextScope?.stop();
     drainCapacity();
@@ -903,6 +906,7 @@ export function createOrchestrator({
       activeTopic: activeFor(chatKey)?.topic ?? null,
       anchorState, memberNotes: c.memberNotes ?? {}, speakerFormat: speakerFormatFn, now: new Date(now()), proactive,proactiveContext:activity?.context,
       cacheStableTranscript,memoryRecords, selfLabel,
+      relations: c.persona?.relations ?? [],
       conversationMessages,
       contextPrefix:useContextPrefix?contextPrefixes.forChat(chatKey,{memText,memoryRecords,stickerListText,windowStart:conversationMessages[0]?.id??null}):null,
     });
@@ -1285,6 +1289,69 @@ export function createOrchestrator({
     return { ok: true, restored };
   }
 
+  // ---------- 会话卡死守卫（第 20 条 L1 停滞 + L2 硬上限）----------
+  // 强制终止：与 abortSession 的 running 分支同构，但终态记为 error（非 aborted），
+  // 以便在存档/列表里区分「卡死被守卫终止」与「用户主动中止」。
+  function killStalledSession(sessionId, reason, eventName, finishReason) {
+    const s = sessions.peek(sessionId);
+    if (!s || s.status !== 'running') return false;
+    mentionedDuringRun.delete(sessionId);
+    const ac = aborters.get(sessionId);
+    if (ac) ac.abort(Object.assign(new Error(reason), { __aborted: true }));
+    sessions.finish(sessionId, 'error', { error: reason, finishReason });
+    bus?.emit(eventName, { sessionId, chatKey: s.chatKey, reason, startedAt: s.startedAt, endedAt: Date.now() });
+    log.warn?.(`[orch] ${reason}：会话 ${sessionId}（${s.chatKey}）已强制终止`);
+    return true;
+  }
+
+  function disarmSessionGuard(sessionId) {
+    const g = sessionGuards.get(sessionId);
+    if (!g) return;
+    sessionGuards.delete(sessionId);
+    if (g.stallTimer) { clearTimeoutFn(g.stallTimer); wakeTimers.delete(g.stallTimer); }
+    if (g.hardTimer) { clearTimeoutFn(g.hardTimer); wakeTimers.delete(g.hardTimer); }
+  }
+
+  function armSessionGuard(sessionId) {
+    disarmSessionGuard(sessionId);
+    const c = cfg();
+    const hardMs = Number(c.sessionMaxMs) || 0; // 0 = 关闭 L2
+    const timeoutMs = Number(c.api?.timeoutMs) || 180000;
+    // L1 停滞阈值：自适应，至少 3 分钟；现役 timeoutMs=90000 → 240s。
+    const stallMs = Math.max(2 * timeoutMs + 60000, 180000);
+    const rec = { hardTimer: null, stallTimer: null };
+
+    // L2 硬上限：一次性，自 arm 起算，不随停滞重排重置。
+    rec.hardTimer = hardMs > 0 ? setTimeoutFn(() => {
+      const s = sessions.peek(sessionId);
+      if (!s || s.status !== 'running') { disarmSessionGuard(sessionId); return; }
+      disarmSessionGuard(sessionId);
+      killStalledSession(sessionId, '会话运行超过硬上限', 'session.hard-limit', 'session_hard_limit');
+    }, hardMs) : null;
+
+    // L1 停滞守卫：stallMs 后检查 progress 最后更新时间；活跃则只重排停滞定时器，硬上限保留。
+    const stallCheck = () => {
+      const s = sessions.peek(sessionId);
+      const cur = sessionGuards.get(sessionId);
+      if (!s || s.status !== 'running' || !cur) { disarmSessionGuard(sessionId); return; }
+      const anchor = s.progress?.updatedAt ?? s.startedAt ?? now();
+      if (now() - anchor >= stallMs) {
+        disarmSessionGuard(sessionId);
+        killStalledSession(sessionId, '会话停滞超时（无进度更新）', 'session.stall', 'session_stall');
+      } else {
+        if (cur.stallTimer) { clearTimeoutFn(cur.stallTimer); wakeTimers.delete(cur.stallTimer); }
+        // 按“距上次进展还剩多少”重排，而不是再等满一个 stallMs——否则最坏要 2×stallMs 才判死。
+        cur.stallTimer = setTimeoutFn(stallCheck, Math.max(1000, stallMs - (now() - anchor)));
+        wakeTimers.add(cur.stallTimer);
+      }
+    };
+    rec.stallTimer = setTimeoutFn(stallCheck, stallMs);
+
+    sessionGuards.set(sessionId, rec);
+    if (rec.hardTimer) wakeTimers.add(rec.hardTimer);
+    wakeTimers.add(rec.stallTimer);
+  }
+
   function abortSession(id) {
     const s = sessions.peek(id);
     if (!s) return { ok: false, error: '会话不存在' };
@@ -1301,6 +1368,7 @@ export function createOrchestrator({
     }
     if (s.status === 'running') {
       mentionedDuringRun.delete(id);
+      disarmSessionGuard(id);
       const ac = aborters.get(id);
       if (ac) ac.abort(Object.assign(new Error('用户中止'), { __aborted: true }));
       sessions.finish(id, 'aborted', { error: null, finishReason: '用户中止' });
@@ -1319,6 +1387,7 @@ export function createOrchestrator({
       if (session?.status === 'waiting') sessions.discard(session.id);
     }
     mentionedDuringRun.clear();
+    sessionGuards.clear();
     for (const check of wakeChecks) {
       check.cancelled = true;
       check.controller?.abort(new Error('全局中止'));

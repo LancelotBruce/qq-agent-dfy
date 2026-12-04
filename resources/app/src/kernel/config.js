@@ -73,6 +73,9 @@ export function buildDefaultConfig({ portOffset = 0, personaText = '' } = {}) {
     allowAllWhenEmpty: false,
     blocklist: {}, globalBlocklist: [], communityExemptions: [],
     wakeDelayMs: 2000, drainDelayMs: 1200, maxConcurrentRuns: 2, sessionRetryAttempts: 2,
+    // 会话硬上限（第 20 条 L2，2026-12-04）：单会话最长运行毫秒，0 = 关闭。
+    // 超过即强制终止，防卡死会话占满并发槽导致全站静默。
+    sessionMaxMs: 5400000,
     send: {
       minGapMs: 1000, maxGapMs: 3000, byLengthMs: 20,
       maxPerMinute: 80, maxPerHour: 500, hardSplitAt: 4000, dedupeWindowMs: 8000,
@@ -95,7 +98,7 @@ export function buildDefaultConfig({ portOffset = 0, personaText = '' } = {}) {
       contextTier: 4, historyCount: 80, keywords: [], randomPercent: 10,
       promptAnchor: { enabled: true, maxExtraRead: 50 },
       unifiedTier: true, groupSliderPos: {}, groupPeakPos: {},
-      keepSessionFiles: 0,
+      keepSessionFiles: 0,   // 0 = 不限量（保留全部会话文件，永不清理）；正整数 = 保留最近 N 个已完成会话
       peakSchedule: {
         enabled: false,
         peak: { start: '09:00', end: '18:00', sliderPos: 10 },

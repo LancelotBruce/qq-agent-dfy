@@ -33,6 +33,9 @@ window.addEventListener('message',event=>{
     if(m.params?.name==='refresh-policy')setRefreshInterval(m.params.payload?.interval);
     // 主题推送由 theme.js 统一消费（shell 在面板 ready 时推一次，之后变更再广播）。
     if(m.params?.name==='theme')window.dispatchEvent(new CustomEvent('qq-theme',{detail:m.params.payload}));
+    // 第19条B/C：宿主在「SSE 重连成功」与「缓存面板回切」时派 resync，
+    // 统一转成 window 事件，让共用 live-refresh 原语的面板自动重拉（无需逐个订阅）。
+    if(m.params?.name==='resync')window.dispatchEvent(new CustomEvent('panel-resync',{detail:m.params.payload}));
     if(m.params?.name==='visual-style')window.dispatchEvent(new CustomEvent('qq-visual-style',{detail:m.params.payload}));
     if(m.params?.name==='visual-editor'){const state=m.params.payload;visualEditorState=state;visualPicker.set(state?.active===true&&state?.picking===true);visualPicker.preview(state?.page===panel?state.state:null);if(state?.command==='parent'&&state?.page===panel)visualPicker.parent();if(state?.active&&typeof state.ticket==='string'&&state.ticket!==visualEditorTicket){visualEditorTicket=state.ticket;void rpc('appearance.select',{ack:state.ticket}).catch(()=>{});}}
     for(const fn of events)fn(m.params?.name,m.params?.payload);

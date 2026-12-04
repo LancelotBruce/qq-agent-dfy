@@ -81,6 +81,9 @@ export class PanelRegistry {
       // 不要 appendChild：iframe 节点在 DOM 里挪位置会触发整页重载，只靠层级显示即可。
       this.current={id,frame:cached.frame,bridge:cached.bridge,definition,lease:cached.lease};
       try{cached.bridge.event?.('panel-resume',{});}catch{/* 面板没监听这个事件也正常 */}
+      // 第19条C：缓存恢复后必须让面板重拉数据，否则切回看到的是摘下那一刻的旧画面。
+      // refresh 为统一契约事件；panel-resume 仅作兼容保留。
+      try{cached.bridge.event?.('resync',{reason:'panel-resume'});}catch{/* 面板没监听也正常 */}
       return cached.frame;
     }
     await this.parkCurrent();

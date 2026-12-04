@@ -12,6 +12,8 @@ import {buildModelRequestHeaders} from './model-request-headers.js';
 const DEFAULT_TIMEOUT_MS = 180_000;
 const MIN_TIMEOUT_MS = 5_000;
 const RETRY_BACKOFF = [1000, 2000]; // 1000 * 2^attempt，无抖动无上限封顶（仅 2 次）
+const STALL_TIMEOUT_MS = 30_000; // 首字节看门狗：SSE 收到首个 data 块即解除，零字节静默抛 MODEL_REQUEST_STALL
+const STREAM_IDLE_TIMEOUT_MS = 60_000; // 流空闲看门狗：首字节后 60s 无新 data 块即抛 MODEL_STREAM_STALL 供降级
 
 // 线上兜底：请求体里任何孤立代理字符（emoji 被按码元截断切成半对是常见来源）
 // 都会被序列化成 "\ud83c" 这种半截转义，部分网关直接 400
@@ -99,6 +101,8 @@ function stripMediaParts(body) {
 const NOT_RETRY_HTTP = new Set([401, 400, 403, 404, 405, 409, 413, 422, 421]);
 export function isRetryableError(error) {
   if (error?.modelRetriesExhausted || error?.code === 'MODEL_REQUEST_DEADLINE') return false;
+  if (error?.code === 'MODEL_REQUEST_STALL') return true; // 首包静默：可降级，切换候选且不重试同模型
+  if (error?.code === 'MODEL_STREAM_STALL') return true; // 流空闲静默：可降级，切换候选且不重试同模型
   const msg = String(error?.message ?? error ?? '');
   if (/aborted|中止|已取消|cancel/i.test(msg)) return false; // abort 不重试——中止按钮要真的停得住
   if (error?.status && NOT_RETRY_HTTP.has(Number(error.status))) return false;
@@ -400,6 +404,20 @@ export async function chatCompletion(args) {
     else signal.addEventListener('abort', onAbort, { once: true });
   }
   const timer = setTimeout(() => controller.abort(Object.assign(new Error(`模型请求超时（${Math.ceil(timeoutMs / 1000)} 秒）`), {code:'MODEL_REQUEST_DEADLINE'})), timeoutMs);
+  // 首包看门狗（缺陷1/3）：端点 accept 后零字节静默，30s 内无首个 SSE data 块即抛 MODEL_REQUEST_STALL 供降级。
+  // 收到首个 data 块（onFirstByte）即永久解除；只计零字节，绝不当总时长上限。
+  let stallTimer = null;
+  let ttftStartedAt = 0;
+  const stallMs = Math.min(STALL_TIMEOUT_MS, timeoutMs); // 不长于单请求总预算
+  const clearStall = () => { if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; } };
+  const armStall = () => {
+    clearStall();
+    ttftStartedAt = Date.now();
+    stallTimer = setTimeout(() => {
+      if (controller.signal.aborted) return;
+      controller.abort(Object.assign(new Error(`模型首包超时（${Math.ceil(stallMs / 1000)} 秒内无任何数据）`), {code:'MODEL_REQUEST_STALL'}));
+    }, stallMs);
+  };
 
   const headers=buildModelRequestHeaders({baseUrl:api.baseUrl,apiKey:api.apiKey,sessionId:args.sessionId,headers:{'content-type':'application/json'}});
 
@@ -420,14 +438,17 @@ export async function chatCompletion(args) {
       reportProgress(args, {phase:'request', model:reqBody.model, requestStartedAt:Date.now(), timeoutMs});
       if(reqBody.stream)progress({reset:true,content:'',reasoning:''});
       requestJson = JSON.stringify(safeWireValue(reqBody));
+      armStall();
       res = await untilAborted(() => doFetch(url, { method: 'POST', headers, body: requestJson, signal: controller.signal }), controller.signal);
     } catch (err) {
       if (signal?.aborted) throw signal.reason ?? err; // 外部中止原样上抛
-      if (controller.signal.aborted && /模型请求超时/.test(String(controller.signal.reason?.message ?? ''))) {
-        throw controller.signal.reason;
+      const abortedReason = controller.signal.reason;
+      if (controller.signal.aborted) {
+        if (abortedReason?.code === 'MODEL_REQUEST_STALL') throw abortedReason; // 首包静默：抛可降级错误
+        if (/模型请求超时/.test(String(abortedReason?.message ?? ''))) throw abortedReason;
       }
       if (/abort/i.test(String(err?.name ?? err?.message ?? '')) && controller.signal.aborted) {
-        throw controller.signal.reason ?? err;
+        throw abortedReason ?? err;
       }
       throw new Error(`模型请求失败：${err?.message ?? err}`);
     }
@@ -502,7 +523,8 @@ export async function chatCompletion(args) {
       throw err;
     }
     reportProgress(args, {phase:'receiving', model:reqBody.model});
-    if(/text\/event-stream/i.test(res.headers.get('content-type')||''))return readChatStream(res,{signal:controller.signal,onDelta:progress,reasoningOf:extractReasoning});
+    if(/text\/event-stream/i.test(res.headers.get('content-type')||''))return readChatStream(res,{signal:controller.signal,idleTimeoutMs:STREAM_IDLE_TIMEOUT_MS,abortController:controller,onDelta:progress,reasoningOf:extractReasoning,onFirstByte:()=>{clearStall();const ttft=Date.now()-ttftStartedAt;args.onTTFT?.({model:reqBody.model,ttftMs:ttft});log.info?.(`[llm] 首字节到达 ${reqBody.model} ttft=${ttft}ms`);}});
+    clearStall(); // 非流式：拿到响应头即解除看门狗，正文交给 deadline
     let data;
     const rawText = await untilAborted(() => res.text(), controller.signal);
     try { data = JSON.parse(rawText); }
@@ -555,6 +577,7 @@ export async function chatCompletion(args) {
     throw err;
   } finally {
     clearTimeout(timer);
+    clearStall();
     if (signal) signal.removeEventListener('abort', onAbort);
   }
 }
@@ -565,6 +588,7 @@ export async function chatCompletionWithRetry(args, retries = 2) {
   // All HTTP attempts, parameter fallbacks and backoffs for one generation
   // share the configured wait. Session retries must not multiply this budget.
   const budget = Math.max(MIN_TIMEOUT_MS, Number(args.overrides?.timeoutMs ?? cfg?.api?.timeoutMs) || DEFAULT_TIMEOUT_MS);
+  const startedAt = Date.now();
   const requestDeadline = Date.now() + budget;
   const deadlineError = () => Object.assign(new Error(`模型请求超时（已等待 ${Math.ceil(budget / 1000)} 秒，停止自动重试）`), {code:'MODEL_REQUEST_DEADLINE', modelRetriesExhausted:true});
   const controller = new AbortController();
@@ -611,6 +635,12 @@ export async function chatCompletionWithRetry(args, retries = 2) {
         lastError = err;
         if (controller.signal.aborted) throw controller.signal.reason ?? err;
         if (err?.code === 'MODEL_TARGET_INVALID') throw err;
+        if (err?.code === 'MODEL_REQUEST_STALL' || err?.code === 'MODEL_STREAM_STALL') {
+          const elapsed = Math.round((Date.now() - startedAt) / 1000);
+          const next = candidates[ci + 1];
+          console.warn?.(`[llm] 首包/流空闲超时（${cand.model}，${elapsed}s）${next ? `，切换候选 ${next.model}` : '，无更多候选'}：${err?.message}`);
+          break; // 首字节/流空闲静默：不重试同模型，直接切换候选
+        }
         if (args.signal?.aborted || !isRetryableError(err)) break; // 4xx 换下一个候选（SUSPECT 复刻：注释与代码不符，以代码为准）
         if (attempt < retries) {
           const wait = RETRY_BACKOFF[Math.min(attempt, RETRY_BACKOFF.length - 1)];

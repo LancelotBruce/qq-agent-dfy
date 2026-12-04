@@ -160,7 +160,31 @@ export function createSendQueue({
   const enqueueSend = (chatKey, options, operation) => enqueue(chatKey,
     () => history.observe(chatKey, options, operation));
 
+  // 第18条：模型偶尔把 [行N] 的序号或别处的 ID 当 replyToMessageId 传来。
+  // 发送前用 store.findByMid 校验：命中本会话则改用该条的真实协议 mid（顺带纠正行号误传），
+  // 落不到就丢掉 reply 段、正文照发——宁可没有引用，也不引用到错误的消息。
+  function resolveReplyTarget(chatKey, value) {
+    if (value == null || value === '') return { ok: true, id: null };
+    let entry = null;
+    try { entry = store?.findByMid?.(chatKey, value) ?? null; } catch { /* 存档异常按未命中处理 */ }
+    if (!entry || entry.recalled) return { ok: false, id: null, reason: 'target-not-in-session' };
+    // 命中但该条没有协议 mid（如 [拍一拍] 之类本地条目）：退回模型给的本地 id 会被
+    // provider 当合法 QQ mid 原样发出，等于放行错引，故与未命中同待遇。
+    if (entry.mid == null) return { ok: false, id: null, reason: 'target-has-no-protocol-mid' };
+    const resolved = entry.mid;
+    return { ok: true, id: resolved, corrected: String(value) !== String(resolved) };
+  }
+
   async function chainSend(chatKey, segmentsList, { replyToMessageId = null, atUserId = null, fingerprints = [], signal, beforeSend, mediaKind } = {}) {
+    const reply = resolveReplyTarget(chatKey, replyToMessageId);
+    if (!reply.ok) {
+      bus?.emit?.('reply.dropped', { chatKey, replyToMessageId: String(replyToMessageId), reason: reply.reason ?? 'target-not-in-session' });
+      log?.warn?.(`[send] 引用目标不可用（${reply.reason ?? 'target-not-in-session'}），已丢弃 reply 段、正文照发：${replyToMessageId}`);
+    } else if (reply.corrected) {
+      bus?.emit?.('reply.corrected', { chatKey, from: String(replyToMessageId), to: String(reply.id) });
+      log?.info?.(`[send] 引用目标已纠正：${replyToMessageId} → ${reply.id}`);
+    }
+    const replyId = reply.ok ? reply.id : null;
     const sentResults = [];
     let skipped = 0;
     for (let i = 0; i < segmentsList.length; i++) {
@@ -176,7 +200,7 @@ export function createSendQueue({
         if (atUserId && sentResults.length === 0 && !segs.some((s) => s.type === 'at')) segs = [...segs, { type: 'at', id: String(atUserId) }];
         // 一次逻辑回复只在第一条实际发出的消息上引用；重复内容跳过后仍以首个成功项为准。
         if(beforeSend)await beforeSend();checkAbort(signal);
-        res = await transport.send(chatKey, segs, { replyToMessageId: sentResults.length === 0 ? replyToMessageId : null, atUserId, signal, ...(mediaKind ? {mediaKind} : {}) });
+        res = await transport.send(chatKey, segs, { replyToMessageId: sentResults.length === 0 ? replyId : null, atUserId, signal, ...(mediaKind ? {mediaKind} : {}) });
       } catch (err) {
         // 部分失败：failed[] 带 index+原文+错误（模型能知道哪条失败）
         const attempted = segs.map((s) => s.text ?? `[${s.type}]`).join('');

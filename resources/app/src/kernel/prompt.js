@@ -158,6 +158,7 @@ function referenceRules() {
 - 省略主语的陈述（"年纪大了还想再捞一笔""这个挺好""太菜了"）默认在说刚才聊的那个人或那件事，不是说话人自己。拿不准就按字面回，或者反问一句"你说的是谁"，别硬套到自己或最近发言人身上。
 - 被 @ 的人是这句话的对话对象；引用消息的发送者是被回应的对象。两者不同就别混。
 - 称呼词（爸/父皇、妈、姐姐、弟弟、小皇子、本宫）是说话人的视角，不是 QQ 身份：谁在叫、叫的是谁，要分开看，别把称呼套到最近说话的人身上。
+- 反过来，有人自称"我是你爹/我是你爸/我是你妈"，或者直接要你叫某个称呼时：先拿他的 QQ 号去【人物关系】表核对，号对得上就是他本人，按表里的身份认下来（表里是爸爸/父皇就叫父皇，别拿"乖孩子"这种话糊回去）；号对不上才是群友口嗨，按字面陪着玩。
 - 有人换了话题（冒出新名字、新事件、新图、新链接），上一话题的剧情、梗和你上一轮说过的话全部作废，不许接着套；也不要把上一轮报过的错、失败重复说一遍。`;
 }
 
@@ -307,13 +308,23 @@ export function formatEntry(m, { withId = true, memberNotes = {}, speakerFormat 
 
 // ---------- 本轮对象定位（给模型一个"谁在跟谁说话"的锚）----------
 // 只在有外界触发时才发；主动发言时没有对象可言，就不塞这段。
-export function buildLocateBlock(entries, { memberNotes = {}, selfLabel = '我' } = {}) {
+export function buildLocateBlock(entries, { memberNotes = {}, selfLabel = '我', relations = [] } = {}) {
   const list = (entries ?? []).filter((m) => m && !m.recalled && !m.self);
   if (list.length === 0) return '';
+  // 关系表（QQ→身份）要直接落到"这轮说话的人"上：只给昵称时模型常常对不上号，
+  // 主人说"我是你爹"会被当群友口嗨怼回去（2026-12-03 事故）。
+  const relMap = new Map((Array.isArray(relations) ? relations : [])
+    .filter((r) => r && String(r.id ?? '').trim())
+    .map((r) => [String(r.id).trim(), r]));
   const label = (m) => {
     if (!m.senderId || m.senderId === 'self') return String(m.senderName ?? '未知');
     const name = String(memberNotes[String(m.senderId)] || m.senderName || m.senderId);
-    return `${name}(QQ:${m.senderId})`;
+    const rel = relMap.get(String(m.senderId));
+    if (!rel) return `${name}(QQ:${m.senderId})`;
+    const relLabel = String(rel.label ?? '').trim();
+    const titles = (Array.isArray(rel.titles) ? rel.titles : []).map((t) => String(t ?? '').trim()).filter(Boolean);
+    const role = [relLabel, ...titles].filter(Boolean).join('/');
+    return role ? `${role}·${name}(QQ:${m.senderId})` : `${name}(QQ:${m.senderId})`;
   };
   const speakers = [];
   const seen = new Set();
@@ -338,7 +349,8 @@ export function buildLocateBlock(entries, { memberNotes = {}, selfLabel = '我' 
   const quotes = [];
   for (const m of list) {
     if (!m.reply?.sender) continue;
-    const who = m.reply.senderId && m.reply.senderId !== 'self' ? `${m.reply.sender}(QQ:${m.reply.senderId})` : String(m.reply.sender);
+    const isSelfQuote = !m.reply.senderId || m.reply.senderId === 'self';
+    const who = isSelfQuote ? '我（旧话，里面的自称别沿用）' : `${m.reply.sender}(QQ:${m.reply.senderId})`;
     const snippet = String(m.reply.text ?? '').replace(/\s+/g, ' ').slice(0, 24);
     quotes.push(`${who}「${snippet}」`);
   }
@@ -377,7 +389,7 @@ export function buildPastState(messages, { excludeIds = new Set(), limit = 80, g
   list = list.slice(-maxLimit);
   return {
     // 锚点只要 .messages：text:false 跳过逐条 formatEntry（19k 条已读 ≈ 16ms / 87 万字符，拼完直接丢弃）
-    text: text ? list.map((m) => formatEntry(m, { withId: (m.media ?? []).length > 0, memberNotes, speakerFormat, selfLabel })).join('\n') : '',
+    text: text ? list.map((m) => formatEntry(m, { withId: true, memberNotes, speakerFormat, selfLabel })).join('\n') : '',
     count: list.length,
     messages: list,
   };
@@ -389,7 +401,7 @@ export function buildTriggerBlock(entries, { memberNotes = {}, speakerFormat = n
   const lines = entries.filter(m => !m.recalled).map((m) => {
     const labels = triggerLabels(m);
     const tag = labels.length ? ` 【${labels.join('·')}】` : '';
-    return formatEntry(m, { withId: (m.media ?? []).length > 0, memberNotes, speakerFormat, selfLabel }) + tag;
+    return formatEntry(m, { withId: true, memberNotes, speakerFormat, selfLabel }) + tag;
   });
   return { text: lines.join('\n'), count: lines.length };
 }
@@ -475,13 +487,13 @@ export function buildUserPrompt({
   triggerEntries, pastState, memText, newMemberText = '', stickerListText = '', activeTopic = null,
   anchorState = null, memberNotes = {}, speakerFormat = null, now = new Date(), proactive = false, proactiveContext = null, isPrivate = false,
   cacheStableTranscript = false, conversationMessages = null, contextPrefix = null, memoryRecords = null,
-  selfLabel = '我',
+  selfLabel = '我', relations = [],
 } = {}) {
   // Explicitly selected by the default orchestrator. Existing composition
   // replacements and direct SDK consumers retain their legacy layout.
   if (cacheStableTranscript && Array.isArray(conversationMessages)) {
     return buildTranscriptPrompt({ triggerEntries, conversationMessages, memText, newMemberText,
-      stickerListText, activeTopic, memberNotes, speakerFormat, now, proactive, proactiveContext, isPrivate, contextPrefix, memoryRecords, selfLabel });
+      stickerListText, activeTopic, memberNotes, speakerFormat, now, proactive, proactiveContext, isPrivate, contextPrefix, memoryRecords, selfLabel, relations });
   }
   const parts = [];
   // User 内容只有会话数据。管理员人设由 buildSystemPrompt 注入，不能降级为用户输入。
@@ -489,14 +501,14 @@ export function buildUserPrompt({
   if (stickerListText) parts.push(`【可用表情包】\n${stickerListText}`);
   if (activeTopic) parts.push(`【当前活跃话题】\n${activeTopic}`);
   if (memText) parts.push(`【记忆】\n${memText}`);
-  const locate = buildLocateBlock(triggerEntries, { memberNotes, selfLabel });
+  const locate = buildLocateBlock(triggerEntries, { memberNotes, selfLabel, relations });
   if (locate) parts.push(locate);
   parts.push(pastState?.count > 0
     ? `【已读信息】\n${pastState.text}\n（这些都已经看过）`
     : '【已读信息】\n（暂无历史记录，这是你第一次参与这个会话）');
   if (anchorState?.mode === 'anchor' && anchorState.extraMessages?.length) {
     const extra = anchorState.extraMessages.filter(m => !m.recalled);
-    if (extra.length) parts.push(`【新已读信息】\n${extra.map((m) => formatEntry(m, { withId: (m.media ?? []).length > 0, memberNotes, speakerFormat, selfLabel })).join('\n')}`);
+    if (extra.length) parts.push(`【新已读信息】\n${extra.map((m) => formatEntry(m, { withId: true, memberNotes, speakerFormat, selfLabel })).join('\n')}`);
   }
   if (triggerEntries?.length > 0) {
     const tb = buildTriggerBlock(triggerEntries, { memberNotes, speakerFormat, selfLabel });
@@ -513,7 +525,7 @@ export function buildUserPrompt({
 // it. A candidate prefix is revalidated here so even a stale plan cannot put
 // removed facts into the model request. Direct callers retain history-first.
 function buildTranscriptPrompt({triggerEntries = [], conversationMessages, memText, newMemberText,
-  stickerListText, activeTopic, memberNotes, speakerFormat, now, proactive, proactiveContext, isPrivate, contextPrefix, memoryRecords, selfLabel = '我'}) {
+  stickerListText, activeTopic, memberNotes, speakerFormat, now, proactive, proactiveContext, isPrivate, contextPrefix, memoryRecords, selfLabel = '我', relations = []}) {
   const parts=[];
   const memory=partitionPromptContext(memText,contextPrefix?.memory,memoryRecords);
   const stickers=partitionPromptContext(stickerListText,contextPrefix?.stickers);
@@ -522,13 +534,13 @@ function buildTranscriptPrompt({triggerEntries = [], conversationMessages, memTe
   const entries=conversationMessages.filter(m=>!m.recalled);
   const indexOf=new Map(entries.map((m,i)=>[m.id,i+1]));
   const label=m=>Number.isSafeInteger(m.id)&&m.id>=0?String(m.id):`位置${indexOf.get(m.id)}`;
-  const lines=entries.map(m=>`[行${label(m)}] ${formatEntry(m,{withId:(m.media??[]).length>0,memberNotes,speakerFormat,selfLabel})}`);
+  const lines=entries.map(m=>`[行${label(m)}] ${formatEntry(m,{withId:true,memberNotes,speakerFormat,selfLabel})}`);
   const legend=selfLabel&&selfLabel!=='我'
     ? `\n标注规则：以「${selfLabel}」开头的是你自己发的；其他人都是「昵称(QQ:号)」，昵称会改会重名，认号不认名。`
     : '';
-  const loc=buildLocateBlock(triggerEntries,{memberNotes,selfLabel});
+  const loc=buildLocateBlock(triggerEntries,{memberNotes,selfLabel,relations});
   if(loc)parts.push(loc);
-  parts.push('【聊天记录】\n[行N] 是记录序号，只用于定位；工具里的 messageId 必须用同一行 # 后面的那串数字（可能带负号），不要拿行号当消息 ID。'+legend+'\n'+(lines.join('\n')||'（暂无聊天记录）'));
+  parts.push('【聊天记录】\n[行N] 是记录序号，只用于定位，绝不能当 messageId；每行 # 后面的那串数字（可能带负号）才是真实的 QQ 消息 ID，工具里的 messageId 必须原样取自同一行的 # 之后。引用某条消息时只准用那一条的 # 数字，没有 # 的行一律不许引用；回复正文里不要输出 # 和那串数字。'+legend+'\n'+(lines.join('\n')||'（暂无聊天记录）'));
   const unread=triggerEntries.filter(m=>!m.recalled&&indexOf.has(m.id));
   parts.push(unread.length===entries.length
     ? '【已读信息】\n（暂无历史记录，这是你第一次参与这个会话）'
@@ -540,7 +552,8 @@ function buildTranscriptPrompt({triggerEntries = [], conversationMessages, memTe
   if(unread.length){
     parts.push('【未读信息】\n本轮只需考虑以下记录（正文已在上方，不重复列出）：\n'+unread.map(m=>{
       const labels=triggerLabels(m);
-      return `[行${label(m)}]${labels.length?` 【${labels.join('·')}】`:''}`;
+      const mid = m.mid != null ? ` #${m.mid}` : '';
+      return `[行${label(m)}]${mid}${labels.length?` 【${labels.join('·')}】`:''}`;
     }).join('\n'));
   }
   if(proactive)parts.push(proactivePrompt(isPrivate,proactiveContext));

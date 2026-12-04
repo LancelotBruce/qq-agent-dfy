@@ -1,4 +1,4 @@
-﻿# QQ Agent dfy · 安装 / 更新 / 启动 三合一
+# QQ Agent dfy · 安装 / 更新 / 启动 三合一
 #
 # 解决的问题：zip 覆盖解压只增不删。老版是 ABCDE、新版只剩 ABDE 时，C 会永久留在插件目录里
 # （幽灵文件：扫目录自动注册的插件会把它当现行代码跑，下架的插件更是永远删不掉）。
@@ -12,7 +12,7 @@
 #   pwsh tools/install/setup.ps1 -Action status          # 看装了什么、有多少残留
 #   pwsh tools/install/setup.ps1 -Action install  -Source <小包目录> -Target <安装目录>
 #   pwsh tools/install/setup.ps1 -Action update   -Source <小包目录> -DryRun   # 先预览：删什么、装什么
-#   pwsh tools/install/setup.ps1 -Action download -Tag v0.5.1-dfy.2            # 从 Release 拉最新小包
+#   pwsh tools/install/setup.ps1 -Action download -Tag v0.5.1-dfy.3            # 从 Release 拉最新小包
 #   pwsh tools/install/setup.ps1 -Action launch                               # 启动并等控制台起来
 #   pwsh tools/install/setup.ps1 -Action marker                               # 按运行实例重写安装标记
 #   pwsh tools/install/setup.ps1 -Action marker -Offline                      # 不查实例，按目标目录直接补标记

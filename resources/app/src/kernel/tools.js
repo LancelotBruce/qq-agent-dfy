@@ -154,6 +154,12 @@ export function createToolRegistry({
             return { ok: false, code: 'skill-guard', reason: verdict.reason ?? '被技能守卫拦截' };
           }
         } catch (e) {
+          const guardMsg = String(e?.message ?? e);
+          // 指纹失效不是"普通异常"：热重载窗口内旧实例已被替换，放行等于护栏短暂失效 → fail-closed
+          if (guardMsg.includes('指纹已失效')) {
+            log.warn?.(`[tools] tool.guard(${toolId}) 守卫指纹失效，按 fail-closed 拦截：${guardMsg}`);
+            return { ok: false, code: 'skill-guard-stale', reason: '插件守卫指纹已失效（疑似热重载窗口），该工具暂不可用' };
+          }
           log.error?.(`[tools] tool.guard(${toolId}) 抛异常但按 0.4 行为放行：${e}`);
         }
       }
@@ -239,6 +245,12 @@ export function createToolRegistry({
           const verdict = typeof provider === 'function' ? provider(toolId, args) : null;
           if (verdict && verdict.block) return { ok: false, error: `被技能守卫拦截：${verdict.reason ?? ''}` };
         } catch (e) {
+          const guardMsg = String(e?.message ?? e);
+          // 同上：调用级同样 fail-closed，否则热重载瞬间敏感工具（send_message 等）会被静默放行
+          if (guardMsg.includes('指纹已失效')) {
+            log.warn?.(`[tools] tool.guard(${toolId}) 调用级守卫指纹失效，按 fail-closed 拒绝：${guardMsg}`);
+            return { ok: false, error: '插件守卫指纹已失效（疑似热重载窗口），本次调用未执行' };
+          }
           log.error?.(`[tools] tool.guard(${toolId}) 调用级异常按 0.4 行为放行：${e}`);
         }
       }

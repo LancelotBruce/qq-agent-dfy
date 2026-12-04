@@ -14,6 +14,10 @@ const NAMES = new Set([
   'llm.call', 'telemetry.tick', 'reminder.fire', 'market.install', 'feedback', 'status',
   // 周期同步结果（价格源 / 云端屏蔽名单，2026-10-06）：内核 emit，面板与日志可观察
   'price-update', 'blocklist-sync', 'management.update',
+  // 引用诊断（第 18 条，2026-12-03）：内核内部诊断事件，不开放给插件订阅
+  'reply.dropped', 'reply.corrected',
+  // 会话卡死守卫（第 20 条，2026-12-04）：停滞/硬上限强制终止诊断，不开放给插件订阅
+  'session.stall', 'session.hard-limit',
 ]);
 
 // 插件可订阅的子集：只读观察类事件。写操作类事件（message.out 等）不开放给插件——

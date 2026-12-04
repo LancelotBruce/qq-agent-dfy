@@ -14,7 +14,7 @@ param(
   [string]$CoreSrc = '',
   [string]$PlugSrc = '',
   [string]$OutDir  = '',
-  [string]$Version = '0.5.1-dfy.2',
+  [string]$Version = '0.5.1-dfy.3',
   [switch]$SplitCore,
   [string]$PrevRef = '',
   [switch]$NoManifest,

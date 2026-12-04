@@ -10,10 +10,11 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 
 PLUGIN = Path(__file__).resolve().parent.parent
-SRC = Path(r"<工作目录>\记录\档案\调试编年史.html")
-IMG = Path(r"<工作目录>\记录\档案\调试编年史-长图.png")
+SRC = Path(r"D:\大肥鱼专用\记录\档案\调试编年史.html")
+IMG = Path(r"D:\大肥鱼专用\记录\档案\调试编年史-长图.png")
 DATA = PLUGIN / "assets" / "chronicle.json"
 ASSET = PLUGIN / "assets" / "chronicle.png"
+PLUGIN_JSON = PLUGIN / "plugin.json"
 
 # 发布版脱敏：源档保留真实群号/账号，插件资产只放示例值
 SANITIZE = {
@@ -37,6 +38,7 @@ def txt(el):
 def main():
     soup = BeautifulSoup(SRC.read_text(encoding="utf-8"), "html.parser")
     phases, incidents, numbers, evidence, rules, open_items = [], [], [], [], [], []
+    deploy = {"route": [], "parts": [], "note": ""}
 
     for i, art in enumerate(soup.select("#timeline article.phase"), 1):
         when, card = art.select_one(".when"), art.select_one(".card")
@@ -53,6 +55,17 @@ def main():
             "metrics": [txt(m) for m in card.select(".metrics .metric")],
             "source": txt(card.select_one(".src")),
         })
+
+    # 00 部署路线与组成
+    for step in soup.select("#deploy .step"):
+        deploy["route"].append({
+            "sn": txt(step.select_one(".sn")),
+            "title": txt(step.select_one("h4")),
+            "text": txt(step.select_one("p")),
+        })
+    for part in soup.select("#deploy .part"):
+        deploy["parts"].append({"title": txt(part.select_one("h4")), "text": txt(part.select_one("p"))})
+    deploy["note"] = txt(soup.select_one("#deploy .deploy-note"))
 
     for i, tr in enumerate(soup.select("#incidents table tbody tr"), 1):
         tds = tr.find_all("td")
@@ -88,13 +101,30 @@ def main():
 
     stats = [{"num": txt(s.select_one(".n")), "unit": txt(s.select_one(".u")), "label": txt(s.select_one(".l"))} for s in soup.select(".stats .stat")]
 
+    meta = [txt(x) for x in soup.select(".meta span")]
+    span = meta[0].replace("时间跨度", "").strip() if meta else "2026-10-27 → 2026-12-04"
+    days = int(re.search(r"\d+", meta[1]).group()) if len(meta) > 1 and re.search(r"\d+", meta[1]) else 39
+    extension_count = 18
+    if len(meta) > 4:
+        m = re.search(r"\d+", meta[4])
+        if m:
+            extension_count = int(m.group())
+
+    plugin_version = ""
+    try:
+        plugin_version = json.loads(PLUGIN_JSON.read_text(encoding="utf-8")).get("version", "")
+    except Exception:
+        pass
+
     data = {
         "id": "dfy-chronicle",
+        "version": plugin_version,
         "title": "本机调试编年史",
-        "subtitle": txt(soup.select_one(".lede")),
-        "span": "2026-10-27 → 2026-11-27",
-        "days": 32, "versions": 8, "incidentCount": len(incidents), "extensionCount": 17,
+        "subtitle": txt(soup.select_one(".hero .sub")),
+        "span": span,
+        "days": days, "versions": 8, "incidentCount": len(incidents), "extensionCount": extension_count,
         "stats": stats,
+        "deploy": deploy,
         "phases": phases, "incidents": incidents,
         "incidentNote": txt(soup.select_one("#incidents .tbl-note")),
         "numbers": numbers, "numberNote": txt(soup.select_one("#numbers .tbl-note")),
@@ -103,11 +133,13 @@ def main():
         "rules": rules, "open": open_items,
         "sources": {
             "html": str(SRC), "image": str(IMG),
-            "mainline": r"<工作目录>\记录\01-主线-0.4到0.5.1.md",
-            "plans": r"<工作目录>\记录\02-方案与解析.md",
-            "incidents": r"<工作目录>\记录\03-事故与修复.md",
-            "monthly": r"<工作目录>\记录\台账与编年史\QQA-迭代历史-2026年11月.md",
-            "latest": r"<工作目录>\记录\排障\2026-11-26-OneBot未连接排障.md"
+            "mainline": r"D:\大肥鱼专用\记录\01-主线-0.4到0.5.1.md",
+            "plans": r"D:\大肥鱼专用\记录\02-方案与解析.md",
+            "incidents": r"D:\大肥鱼专用\记录\03-事故与修复.md",
+            "monthly": r"D:\大肥鱼专用\记录\台账与编年史\QQA-迭代历史-2026年11月.md",
+            "latest": r"D:\大肥鱼专用\记录\排障\2026-11-26-OneBot未连接排障.md",
+            "optimization": r"D:\大肥鱼专用\记录\QQAgent-优化记录.md",
+            "cleanup": r"D:\大肥鱼专用\记录\整理日志-20261204.md",
         },
         "builtAt": datetime.datetime.now().isoformat(timespec="seconds")
     }
@@ -116,7 +148,7 @@ def main():
     DATA.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     ASSET.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(IMG, ASSET)
-    print(f"ok: {len(phases)} phases / {len(incidents)} incidents / {len(numbers)} numbers -> {DATA}")
+    print(f"ok: {len(phases)} phases / {sum(len(p['items']) for p in phases)} items / {len(incidents)} incidents -> {DATA}")
 
 
 if __name__ == "__main__":
