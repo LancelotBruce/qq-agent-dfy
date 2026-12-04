@@ -1,1 +1,0 @@
-import {host} from '../.compat-04/host.js'; import {createLegacyOneBotClient} from "<工作目录>/data-v05/extension-cache/<缓存目录>/app/bundled/compat-04/host-modules.js"; export const OneBotClient=createLegacyOneBotClient(host());
