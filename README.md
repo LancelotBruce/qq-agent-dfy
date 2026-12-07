@@ -51,7 +51,7 @@ pwsh tools/install/setup.ps1 -Action install  -Source .\release-split -Target D:
 
 | 目录 | 文件数 | 是什么 | 什么时候动 |
 |---|---|---|---|
-| `resources/app/` | 514 | 上游内核源码快照（对应安装根的 `resources\app`） | 只有改内核才动 |
+| `resources/app/` | 514 | 内核源码：源自上游 0.5，已按本机长期使用演进并脱敏（对应安装根的 `resources\app`） | 只有改内核才动 |
 | `extensions/` | 133 | 16 个插件 + 3 个技能（实际启用位置） | 日常改插件就在这里 |
 | `tools/` | 7 | `pack-split.ps1` 打包（含 `__manifest__.json` 清单）、`apply-package.ps1` 单包安全安装、`install/` 整套安装启动器、`mp-diag.ps1` 记忆晋升诊断、`gen-docs.ps1` 重生成两份目录文档 | 改打包或安装规则才动 |
 | `docs/` | 3 | 自动生成的目录树与可视化页，外加一份同类开源项目参考清单 | 每次提交后重生成，不用手改 |
