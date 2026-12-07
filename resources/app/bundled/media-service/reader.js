@@ -9,6 +9,11 @@ import { safeFetch, downloadImageAsDataUrl, detectMime, validateMediaUrl } from 
 const MB = 1024 * 1024;
 // 模型网关的硬上限：单边超过 8192 像素整轮请求会被 400 打回（实测长截图 522×8758 踩过）。
 const MAX_SIDE = 8192;
+// 长截图切片默认值：主进程原生后端按高度分段，避免整张被压成一条窄条。
+const SLICE_DEFAULTS = {
+  enabled: true, sliceHeight: 1600, overlap: 100, maxParts: 12,
+  maxSliceHeight: 2400, minRatio: 2.5, maxWidth: 1568, jpegQuality: 80,
+};
 const http = (value) => /^https?:\/\//i.test(String(value ?? ''));
 const clamp = (value, fallback, max) => Math.max(1, Math.min(max, Math.floor(value !== undefined && Number.isFinite(Number(value)) ? Number(value) : Number(fallback) || 3)));
 const message = (err) => String(err?.message ?? err);
@@ -146,6 +151,65 @@ export function createMediaReader({ cfg, transport, capability, log = console, f
     if (!mime) throw new Error('文件不是 png/jpg/gif/webp 图片');
     return { buffer, mime, bytes: buffer.length, size: imageSize(buffer), dataUrl: `data:${mime};base64,${buffer.toString('base64')}` };
   }
+  // 主进程原生图像后端（Electron nativeImage）：惰性探测，非 Electron 环境或隔离上下文拿不到时返回 null，回退现有链路。
+  let _niCache;
+  async function nativeImageBackend() {
+    if (_niCache !== undefined) return _niCache;
+    if (process.versions?.electron === undefined || process.type !== 'browser') { _niCache = null; return null; }
+    try {
+      const electron = await import('electron');
+      _niCache = electron?.nativeImage ?? null;
+    } catch { _niCache = null; }
+    return _niCache;
+  }
+  function sliceOptions() {
+    const cfg = readCfg().media?.slice ?? {};
+    return { ...SLICE_DEFAULTS, ...cfg };
+  }
+  async function sliceLongImage(data, signal, opts, ni) {
+    let img = ni.createFromBuffer(data.buffer);
+    const decoded = img.getSize();
+    if (!decoded.width || !decoded.height) return null;
+    let w = decoded.width, h = decoded.height;
+    if (h <= opts.sliceHeight || h / w < opts.minRatio) return null;
+    if (w > opts.maxWidth) {
+      const nw = opts.maxWidth, nh = Math.max(1, Math.round(h * nw / w));
+      img = img.resize({ width: nw, height: nh, quality: 'good' });
+      w = nw; h = nh;
+    }
+    if (h <= opts.sliceHeight) return null;
+    // 段高自适应：默认 1600 先算段数，超过 maxParts 时在 1600～maxSliceHeight 之间反解段高；
+    // 反解仍超过软上限则放弃切片，交给 tooBig 守卫按原语义跳过，绝不硬发超限原图。
+    let sliceHeight = opts.sliceHeight;
+    const spanCount = (seg) => {
+      let n = 1; for (let y = seg - opts.overlap; y < h; y += seg - opts.overlap) n += 1; return n;
+    };
+    if (spanCount(sliceHeight) > opts.maxParts) {
+      const n = opts.maxParts;
+      const needed = Math.ceil((h + (n - 1) * opts.overlap) / n);
+      const limit = Math.max(opts.sliceHeight, opts.maxSliceHeight ?? opts.sliceHeight);
+      if (needed > limit) return null;
+      sliceHeight = Math.max(opts.sliceHeight, needed);
+    }
+    const step = Math.max(1, sliceHeight - opts.overlap);
+    const spans = [];
+    for (let y = 0; y < h; y += step) spans.push({ y, segH: Math.min(sliceHeight, h - y) });
+    // 过窄的尾段并入前一段并向下延长到底，避免把最底部（新消息）整段丢掉。
+    if (spans.length > 1 && spans.at(-1).segH < (sliceHeight >> 1)) {
+      spans.pop();
+      spans.at(-1).segH = h - spans.at(-1).y;
+    }
+    if (spans.length > opts.maxParts) return null;
+    const parts = [];
+    for (const span of spans) {
+      if (signal?.aborted) throw signal.reason ?? new Error('已取消');
+      const piece = img.crop({ x: 0, y: span.y, width: w, height: span.segH });
+      const buf = piece.toJPEG(opts.jpegQuality);
+      if (!buf || !buf.length) throw new Error('长图切片输出为空');
+      parts.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${buf.toString('base64')}` } });
+    }
+    return parts;
+  }
   async function readImage(media, { signal, maxBytes = 5 * MB, localRoots = [] } = {}) {
     const errors = []; const tried = new Set();
     const attempt = async (source, trustedLocal = false) => {
@@ -153,7 +217,12 @@ export function createMediaReader({ cfg, transport, capability, log = console, f
       if (!source || tried.has(key)) return null;
       tried.add(key);
       try {
-        if (http(source)) return await downloadImageAsDataUrl(source, { ...fetchOptions(), signal, maxBytes });
+        if (http(source)) {
+          const downloaded = await downloadImageAsDataUrl(source, { ...fetchOptions(), signal, maxBytes });
+          // downloadImageAsDataUrl 只返回 {dataUrl,buffer,mime,bytes}，缺 size 会让 tooBig 恒 false、
+          // 8192 硬上限守卫失效，超限长图被整张塞进请求后遭 400。这里补上从字节解出的宽高。
+          return { ...downloaded, size: downloaded.size ?? imageSize(downloaded.buffer) };
+        }
         if (/^data:image\/[\w.+-]+;base64,/i.test(source)) return imageBytes(Buffer.from(String(source).split(',')[1], 'base64'), maxBytes);
         const file = trustedLocal ? localPath(source) : controlledMediaPath(source, localRoots);
         if (!file) throw new Error('本地图片不在受控目录中');
@@ -184,6 +253,19 @@ export function createMediaReader({ cfg, transport, capability, log = console, f
       if (typeof support === 'function') {
         try { gifUnsupported = await cancellable(Promise.resolve(support(data.mime)), signal) === false; }
         catch (err) { if (signal.aborted) throw err; }
+      }
+    }
+    // 长截图切片：非 GIF、狭长超阈值时，先用主进程原生后端分段；后端不可用或片数超限再走 ffmpeg/原图回退。
+    if (data.mime !== 'image/gif') {
+      const opts = sliceOptions();
+      if (opts.enabled !== false) {
+        try {
+          const ni = await nativeImageBackend();
+          if (ni) {
+            const parts = await sliceLongImage(data, signal, opts, ni);
+            if (parts?.length) return { ...data, parts, converted: 'long-slice' };
+          }
+        } catch (err) { if (signal.aborted) throw err; log.warn?.(`长图切片失败，回退原图：${message(err)}`); }
       }
     }
     const side = Math.max(Number(data.size?.width) || 0, Number(data.size?.height) || 0);

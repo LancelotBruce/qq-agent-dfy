@@ -1,4 +1,4 @@
-// OneBot 11 适配层：把「引用一张图 + /某群友找鸡」接进任何 OneBot 实现。
+// OneBot 11 适配层：把「引用一张图 + /鱼鱼找鸡」接进任何 OneBot 实现。
 //
 // 跟漫画下载一样，只跟你换一个函数：`onebot(action, params)`。
 //
@@ -43,7 +43,7 @@ async function publicImageUrl(bytes, mimeType) {
   try {
     return await uploadPublicImage(bytes, mimeType, { timeoutMs: 20000 });
   } catch (error) {
-    console.warn('[某群友找鸡] litterbox 不可用，改走 tmpfiles：', error?.message ?? error);
+    console.warn('[鱼鱼找鸡] litterbox 不可用，改走 tmpfiles：', error?.message ?? error);
   }
   const form = new FormData();
   form.append('file', new Blob([bytes], { type: mimeType || 'image/jpeg' }), mimeType === 'image/png' ? 'fish-find.png' : 'fish-find.jpg');
@@ -73,7 +73,7 @@ const DEFAULTS = {
   sendOnMiss: false,
   cooldownSec: 30,
   // 安全加固：本机文件读取白名单根目录。留空 = 完全禁止从消息参数读本地文件。
-  // 原版允许「/某群友找鸡 <任意本地路径>」——群成员可借此把机器人所在机器的任意文件
+  // 原版允许「/鱼鱼找鸡 <任意本地路径>」——群成员可借此把机器人所在机器的任意文件
   // 上传到搜索引擎（任意文件读取+外传、文件存在性探针），故默认关闭，仅管理员
   // 可自行在 config.json 里指定一个白名单目录放开。
   localPathRoot: ''
@@ -94,7 +94,7 @@ async function sendText(onebot, key, text) {
   const [kind, id] = String(key).split(':');
   const action = kind === 'group' ? 'send_group_msg' : 'send_private_msg';
   const params = kind === 'group' ? { group_id: Number(id), message: text } : { user_id: Number(id), message: text };
-  try { await onebot(action, params); } catch (error) { console.warn('[某群友找鸡] 发文字失败：', error?.message ?? error); }
+  try { await onebot(action, params); } catch (error) { console.warn('[鱼鱼找鸡] 发文字失败：', error?.message ?? error); }
 }
 
 /** 从被引用/当前消息里取图。OneBot 的图是 url 或 file，直接抓它的 url 最省事。 */
@@ -132,7 +132,7 @@ async function quotedImage(event, onebot) {
         if (img) return img;
         break; // 消息拿到了只是里面没图，重试也没意义
       } catch (error) {
-        console.warn(`[某群友找鸡] 取被引用的消息失败（第${attempt}次）：`, error?.message ?? error);
+        console.warn(`[鱼鱼找鸡] 取被引用的消息失败（第${attempt}次）：`, error?.message ?? error);
         if (attempt === 1) await sleep(500);
       }
     }
@@ -143,18 +143,18 @@ async function quotedImage(event, onebot) {
 const lastUse = new Map();
 
 /**
- * 处理一条消息里的 /某群友找鸡。
+ * 处理一条消息里的 /鱼鱼找鸡。
  * @returns {Promise<{handled: boolean}>} handled=false 表示不归我管。
  */
 export async function handleFishCommand({ text, key, event = null, onebot, config = {}, onLog = null }) {
   const cfg = loadConfig(config);
   const raw = String(text ?? '').trim();
   // 命令可能带「[引用 xx：…]」前缀（QQ 引用渲染），所以不锚定开头；
-  // 斜杠可省（用户习惯直接发「某群友找鸡」），「某群友找鸡」四字足够独特。
-  const m = raw.match(/某群友找鸡(?:\s+(.+))?$/);
+  // 斜杠可省（用户习惯直接发「鱼鱼找鸡」），「鱼鱼找鸡」四字足够独特。
+  const m = raw.match(/鱼鱼找鸡(?:\s+(.+))?$/);
   if (!m) return { handled: false };
   if (!cfg.enabled) {
-    await sendText(onebot, key, '某群友找鸡现在是关的（config.json 的 enabled）');
+    await sendText(onebot, key, '鱼鱼找鸡现在是关的（config.json 的 enabled）');
     return { handled: true };
   }
 
@@ -189,7 +189,7 @@ export async function handleFishCommand({ text, key, event = null, onebot, confi
     image = await quotedImage(event, onebot);
   }
   if (!image) {
-    await sendText(onebot, key, '要引用有图的那条再发 /某群友找鸡');
+    await sendText(onebot, key, '要引用有图的那条再发 /鱼鱼找鸡');
     return { handled: true };
   }
 
@@ -203,7 +203,7 @@ export async function handleFishCommand({ text, key, event = null, onebot, confi
     try {
       publicUrl = await publicImageUrl(image.bytes, image.mimeType);
     } catch (error) {
-      console.warn('[某群友找鸡] 图床上传失败，按 URL 的引擎本次跳过：', error?.message ?? error);
+      console.warn('[鱼鱼找鸡] 图床上传失败，按 URL 的引擎本次跳过：', error?.message ?? error);
     }
   }
   // 传不上去就别让 Yandex 去开一个空的 ?url= 页面 —— 实测那样会卡在
@@ -212,7 +212,7 @@ export async function handleFishCommand({ text, key, event = null, onebot, confi
     ? cfg.engines
     : (Array.isArray(cfg.engines) ? cfg.engines.filter((id) => !NEEDS_URL.includes(id)) : cfg.engines);
   if (Array.isArray(cfg.engines) && Array.isArray(runEngines) && cfg.engines.length !== runEngines.length) {
-    console.warn('[某群友找鸡] 没有公网直链，yandex/bing/google 本次跳过');
+    console.warn('[鱼鱼找鸡] 没有公网直链，yandex/bing/google 本次跳过');
   }
 
   const log = (line) => {
@@ -242,7 +242,7 @@ export async function handleFishCommand({ text, key, event = null, onebot, confi
         onLog: log
       });
     } catch (error) {
-      log(`[某群友找鸡] 推断账号失败：${error?.message ?? error}`);
+      log(`[鱼鱼找鸡] 推断账号失败：${error?.message ?? error}`);
     }
   }
   const merged = [...accounts, ...inferred].slice(0, Math.max(1, Number(cfg.maxAccounts) || 3));
@@ -270,7 +270,7 @@ export async function handleFishCommand({ text, key, event = null, onebot, confi
       await onebot(action, params);
       return { handled: true };
     } catch (error) {
-      console.warn('[某群友找鸡] 图文混排被拒，改成两条：', error?.message ?? error);
+      console.warn('[鱼鱼找鸡] 图文混排被拒，改成两条：', error?.message ?? error);
       try { await onebot(action, { ...params, message: [message[0]] }); } catch {}
       await sleep(400);
     }

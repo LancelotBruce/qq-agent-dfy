@@ -209,7 +209,7 @@ export function buildMemoryBlock({
     const nm = String(p.name || '').trim();
     if (!uid) return nm || '用人';
     if (!nm || nm === uid) return `QQ:${uid}`;
-    return `${uid}（${nm}）`;
+    return `QQ:${uid}(${nm})`;
   };
 
   // ── 长期记忆 ──

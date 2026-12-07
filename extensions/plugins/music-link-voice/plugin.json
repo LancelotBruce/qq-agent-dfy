@@ -1,10 +1,10 @@
 {
   "id": "music-link-voice",
   "name": "音乐链接转语音",
-  "version": "1.1.0",
+  "version": "2.7.0",
   "apiVersion": 1,
   "category": "media",
-  "description": "群里有人转发酷狗 / QQ音乐 / 网易云 / 酷我的歌曲链接，就把这首歌变成一条 QQ 语音条发出来；也支持「/点歌 歌名」和模型调用。走 Q音音频，不经过模型，零 token。付费歌需在设置里填会员 uin 与 key。",
+  "description": "两条路径：① 群里出现音乐链接，钩子直接转成 QQ 语音条（不花 token）；② 是否在点歌由系统提示词交给模型判断，模型判断后调 music_voice，插件负责认歌 → 认版本 → 没版权直说 → 取音频 → 发语音条，绝不拿近似歌凑数。插件不再用关键词猜意图，也不改写模型输出。付费歌需在设置里填会员 uin 与 key。",
   "author": "本地自建",
   "enabledByDefault": true,
   "permissions": [
@@ -23,13 +23,19 @@
     "maxSeconds": 0,
     "caption": false,
     "cooldownSec": 5,
+    "atSong": true,
+    "atSongCooldownSec": 15,
+    "atSongAnnoyMax": 3,
+    "atSongIntro": true,
+    "atSongThink": true,
+    "thinkModel": "",
     "timeoutMs": 15000
   },
   "configSchema": {
     "autoLink": {
       "type": "boolean",
       "label": "自动处理链接",
-      "description": "默认开启。开启后群里出现音乐链接就直接转语音（模型不介入、不花 token）；关掉后只能用 /点歌 或 music_voice 工具。"
+      "description": "默认开启。群里出现音乐链接就直接转语音（模型不介入、不花 token）；关掉后只能靠 music_voice 工具或 /点歌。"
     },
     "allowSenders": {
       "type": "string",
@@ -74,6 +80,36 @@
       "type": "number",
       "label": "同群冷却（秒）",
       "description": "默认 5 秒，防止同一群里连发链接把发送队列塞满。0 = 不限制。"
+    },
+    "atSong": {
+      "type": "boolean",
+      "label": "允许点歌",
+      "description": "默认开启。总开关：关掉后 music_voice 工具与 /点歌 都拒绝执行。是否在点歌、点的是哪首由模型判断，插件不认触发词。"
+    },
+    "atSongCooldownSec": {
+      "type": "number",
+      "label": "点歌冷却（秒）",
+      "description": "默认 15 秒，同一个群里的点歌请求冷却时间内只处理第一条，防止刷屏。0 = 不限制。"
+    },
+    "atSongAnnoyMax": {
+      "type": "number",
+      "label": "同一首歌厌烦阈值（次）",
+      "description": "默认 3。插件跨轮次记住每个群每首歌今天发过几次：第 2 次起介绍句带印象，第 3 次起语气不耐烦，达到这个次数后再点同一首就傲娇拒发、不再发送。设大一点可放宽，设 1 则发过一次就拒发。"
+    },
+    "atSongIntro": {
+      "type": "boolean",
+      "label": "点歌先介绍一句",
+      "description": "默认开启。语音条前先发一行介绍：歌名、歌手、哪年的什么版本（录音室/现场/综艺现场/翻唱/伴奏…），再跟一句 20 字左右的评价。关掉就只发语音条。"
+    },
+    "atSongThink": {
+      "type": "boolean",
+      "label": "先让 AI 认歌",
+      "description": "默认开启。把口语描述（「适合下雨天听的」）先用宿主配的模型翻成具体歌名，认不出来再退回关键词搜索。关掉就是纯关键词匹配、零 token。"
+    },
+    "thinkModel": {
+      "type": "string",
+      "label": "认歌用的模型（可选）",
+      "description": "留空 = 跟宿主 api.model 一样。想更省钱可以填 deepseek-chat 之类。"
     },
     "timeoutMs": {
       "type": "number",

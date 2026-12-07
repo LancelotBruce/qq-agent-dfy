@@ -18,8 +18,11 @@ const sanitize = (s) => String(s).replace(/[^a-z0-9_]/gi, '_');
 // Protocol ids are signed integers, never local archive ids. Legacy null ids
 // must not match each other; wire notices may serialize a numeric id as text.
 function protocolMid(value) {
-  if (!['number', 'string'].includes(typeof value) || (typeof value === 'string' && !/^-?\d+$/.test(value.trim()))) return null;
-  const mid = Number(value);
+  // 模型引用消息时常把聊天记录里的 #mid 前缀一起抄进来（prompt.js 的 idPrefix 就是 `#${mid} `），
+  // 剥掉井号再校验，否则 '#2016372308' 这类合法引用会被当成非法值直接丢弃。
+  const text = typeof value === 'string' ? value.trim().replace(/^#/, '') : value;
+  if (!['number', 'string'].includes(typeof value) || (typeof value === 'string' && !/^-?\d+$/.test(text))) return null;
+  const mid = Number(text);
   return Number.isSafeInteger(mid) && mid !== 0 ? mid : null;
 }
 
@@ -94,14 +97,16 @@ export function createChatStore({ dataDir, log = console, maxMessagesPerChat = (
   function messageIndex(st) {
     let index = messageIndexes.get(st);
     if (index) return index;
-    const byMid = new Map(); let ordered = true, previous = -Infinity;
+    const byMid = new Map(), lastMid = new Map(); let ordered = true, previous = -Infinity, newestTs = -Infinity;
     for (const entry of st.messages) {
       const mid = protocolMid(entry.mid);
-      if (mid !== null && !byMid.has(mid)) byMid.set(mid, entry); // preserve first-match semantics
+      if (mid !== null) { if (!byMid.has(mid)) byMid.set(mid, entry); lastMid.set(mid, entry); } // first-match + 最新同 mid（撞号拆弹用）
+      const ts = Number(entry.ts);
+      if (Number.isFinite(ts) && ts > newestTs) newestTs = ts;
       if (!Number.isSafeInteger(entry.id) || entry.id < previous) ordered = false;
       previous = entry.id;
     }
-    index = { byMid, ordered }; messageIndexes.set(st, index); return index;
+    index = { byMid, lastMid, ordered, newestTs }; messageIndexes.set(st, index); return index;
   }
   // Host-only retry identities: clearing a chat or rebuilding the store changes
   // its incarnation, even when local ids are reused. Never persisted or in SDK.
@@ -334,12 +339,31 @@ export function createChatStore({ dataDir, log = console, maxMessagesPerChat = (
     return { chatKey, messages: entries.slice(start, end).map(entry => project(chatKey, entry)), total, offset, hasMore: start > 0 };
   }
 
-  function findByMid(chatKey, mid, { forContext = false, contextSessionId = null } = {}) {
+  // QQ mid 是 32 位有符号、按秒滚动：约 87 天后旧 mid 值会撞上新消息（撞号窗口）。
+  // 引用目标解析（第 7 条 C）要求「引用目标必须新鲜」：撞号/过旧一律返回 null，
+  // 由 send.js 兜底丢 reply 段（宁可没有引用，也不引用到错误消息）。
+  const REPLY_TARGET_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000; // 撞号/陈旧兜底（数月尺度）
+  // 第18条E（2026-12-06）：锚点时效——模型会引「真实但锚点错误」的旧消息（如 2 小时前
+  // 自己的发言），90 天窗拦不住；引用目标必须落在本会话最新消息前 30 分钟内。
+  const REPLY_ANCHOR_MAX_AGE_MS = 30 * 60 * 1000;
+
+  function findByMid(chatKey, mid, { forContext = false, contextSessionId = null, replyTarget = false } = {}) {
     const st = ensure(chatKey);
     const target = protocolMid(mid);
-    // mid 优先；找不到时兼容模型误传的「[行N] 记录序号」（本地 id，仅正整数）。
-  const entry = target === null ? null
-    : (messageIndex(st).byMid.get(target) ?? st.messages.find((m) => m.id === target) ?? null);
+    const index = messageIndex(st);
+    let entry = null;
+    if (target !== null) {
+      // mid 优先；找不到时兼容模型误传的「[行N] 记录序号」（本地 id，仅正整数）。
+      entry = index.byMid.get(target) ?? st.messages.find((m) => m.id === target) ?? null;
+      if (replyTarget && entry) {
+        // 撞号拆弹：byMid 是 first-match（最老的同 mid 条目），同 mid 多条时优先取最新；
+        // 且必须落在新鲜窗内（相对本会话最新消息），否则返回 null 交给发送侧兜底。
+        const horizon = index.newestTs - Math.min(REPLY_TARGET_MAX_AGE_MS, REPLY_ANCHOR_MAX_AGE_MS);
+        const fresh = (c) => (c && Number(c.ts) >= horizon ? c : null);
+        entry = fresh(index.lastMid.get(target)) ?? fresh(entry);
+        // chatKey 校验是结构性的：st 按 chatKey 分桶，条目必然属于本会话，无需逐条比对。
+      }
+    }
     if (forContext && entry && !entry.recalled) captureContext(contextSessionId, chatKey, [entry]);
     return forContext ? entry && !entry.recalled ? project(chatKey, entry, true) : null : entry;
   }

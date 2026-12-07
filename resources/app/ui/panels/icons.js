@@ -18,6 +18,7 @@ const GLYPHS = Object.freeze({
   logs:[line('sheet','M6 3.5h12a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 19V5A1.5 1.5 0 0 1 6 3.5z'),line('records','M8 8h8M8 12h8M8 16h5')],
   settings:[line('rail','M3.5 6h17M3.5 12h17M3.5 18h17'),solid('control-a','M10 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0z'),solid('control-b','M18 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0z'),solid('control-c','M12 18a2 2 0 1 1-4 0 2 2 0 0 1 4 0z')],
   community:[line('avatar','M15.5 7.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0z'),line('shoulders','M5 21v-2a7 7 0 0 1 14 0v2'),line('identity','M8.5 18.5h7')],
+  progress:[line('rail','M4.6 12h14.8'),solid('cursor','M8.2 12a1.9 1.9 0 1 1-3.8 0 1.9 1.9 0 0 1 3.8 0z'),line('nodes','M14.9 12a1.9 1.9 0 1 1-3.8 0 1.9 1.9 0 0 1 3.8 0zM21.6 12a1.9 1.9 0 1 1-3.8 0 1.9 1.9 0 0 1 3.8 0z')],
   model:[line('shell','M7.5 5.5h9a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1zM9 2.5v3M15 2.5v3M9 18.5v3M15 18.5v3M2.5 9h4M2.5 15h4M17.5 9h4M17.5 15h4'),line('network','M9 9.5h6M9 9.5l3 6 3-6'),solid('nodes','M10 9.5a1 1 0 1 1-2 0 1 1 0 0 1 2 0zM16 9.5a1 1 0 1 1-2 0 1 1 0 0 1 2 0zM13 15.5a1 1 0 1 1-2 0 1 1 0 0 1 2 0z')],
   shield:[line('shell','M12 3l8 3v6c0 4.2-3 7.2-8 9-5-1.8-8-4.8-8-9V6z'),line('lock','M9.5 11.5v-2a2.5 2.5 0 0 1 5 0v2M8.5 11.5h7v5h-7z'),solid('keyhole','M12.7 14a.7.7 0 1 1-1.4 0 .7.7 0 0 1 1.4 0z')],
   globe:[line('shell','M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z'),line('meridians','M3.5 9h17M3.5 15h17M12 3a18 18 0 0 0 0 18 18 18 0 0 0 0-18z')],
@@ -58,6 +59,10 @@ const GLYPHS = Object.freeze({
   'status-onebot-pending':[line('endpoints','M3.5 4h6v6h-6zM3.5 15h6v6h-6z'),line('bridge','M9.5 7H13v11H9.5M13 12h5V8'),pending()],
   'status-model-ready':[line('network','M5 6.5h9M5 12h9M5 17.5h7M7 6.5L12 12 7 17.5'),line('nodes','M6.5 6.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM6.5 17.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM17 6.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM16 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0z'),ready()],
   'status-model-pending':[line('network','M5 6.5h9M5 12h9M5 17.5h7M7 6.5L12 12 7 17.5'),line('nodes','M6.5 6.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM6.5 17.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM17 6.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM16 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0z'),pending()],
+  // 插件面板自带导航入口（台账 / 进度条 / 记忆），原先取不到名字会回退成通用 panel 图标。
+  'topic-ledger-panel':[line('shell','M6.6 4h10.8A1.6 1.6 0 0 1 19 5.6v12.8A1.6 1.6 0 0 1 17.4 20H6.6A1.6 1.6 0 0 1 5 18.4V5.6A1.6 1.6 0 0 1 6.6 4z'),line('spine','M9.2 4v16'),line('rows','M11.8 9h4.4M11.8 12.5h4.4M11.8 16h2.8'),solid('tally','M6.1 8a1 1 0 1 1 2 0 1 1 0 0 1-2 0z')],
+  'fish-find-chicken-panel':[line('track','M5 9.4h13.6a1.6 1.6 0 0 1 1.6 1.6v2.4a1.6 1.6 0 0 1-1.6 1.6H5a1.6 1.6 0 0 1-1.6-1.6v-2.4A1.6 1.6 0 0 1 5 9.4z'),solid('filled','M4.4 10.3h7v3.8h-7a1.9 1.9 0 0 1 0-3.8z')],
+  'memory-plus':[line('stock-top','M12 3.6l7.6 3.4L12 10.4 4.4 7z'),line('stock-mid','M4.4 12L12 15.4 19.6 12'),line('stock-base','M4.4 16.4L12 19.8l7.6-3.4')],
 });
 const ALIASES = Object.freeze({extension:'plugins',plugin:'plugins',chat:'chats',session:'sessions',profile:'community',chart:'usage',gear:'settings'});
 const preferences = new WeakMap();

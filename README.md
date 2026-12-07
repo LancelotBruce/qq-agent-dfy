@@ -1,4 +1,4 @@
-# QQ Agent 0.5.1 · 内核源码与扩展插件（脱敏副本）
+# QQ Agent 0.5 · 内核源码与扩展插件（脱敏副本）
 
 > **非官方二开版本。** 原作者为 **Kondius**（[GitHub](https://github.com/K0nd1us) ｜ [博客](https://www.kondius.cn/) ｜ [原项目 QQ-agent](https://github.com/K0nd1us/QQ-agent)）。授权依据与使用边界见文末「原作者与开源声明」。
 >
@@ -10,18 +10,18 @@
 
 QQ Agent 是一套「薄内核 + 全插件」架构的 QQ 机器人桌面端：Electron 外壳负责界面与控制台，内核负责会话调度、提示词组装与插件加载，具体能力（记忆、表情、群聊分寸、链接解析等）全部由 `extensions/` 下的插件与技能提供。
 
-本仓库是 **0.5.1 版本的源码快照**，只保留可读、可改的代码部分：
+本仓库是 **0.5 稳定版（当前 `0.5.4`）的源码快照**，只保留可读、可改的代码部分：
 
 - 仓库内包含：内核 `resources/app` 的 `src / ui / bundled / overrides / docs / examples / scripts`，以及 `extensions` 下的全部插件与技能
-- 仓库内不包含：Electron 运行时二进制（`QQ Agent.exe`、`*.dll`、`*.pak`）、`node_modules`、OneBot 协议端的程序与配置、任何账号 / 密钥 / 令牌 / 聊天记录 / 记忆库 / 表情库 / 日志。**clone 下来的目录不能直接双击运行**；可运行的整包见 Releases 页 `v0.5.3` 的三个分包（核心运行时 / 核心应用 / 插件合集，说明见下方「运行方式」与「发布包」）
+- 仓库内不包含：Electron 运行时二进制（`QQ Agent.exe`、`*.dll`、`*.pak`）、`node_modules`、OneBot 协议端的程序与配置、任何账号 / 密钥 / 令牌 / 聊天记录 / 记忆库 / 表情库 / 日志。**clone 下来的目录不能直接双击运行**；可运行的整包见 Releases 页 `v0.5.4` 的三个分包（核心运行时 / 核心应用 / 插件合集，说明见下方「运行方式」与「发布包」）
 - 文中出现的 `1000000000`、`2000000000` 一类号码均为占位值，不是真实账号
 
 ## 运行方式
 
-**整包改成三包分发。** 11-26 那个单文件便携包随旧 Release `v0.5.1-dfy.1` 下线（附件已归档，不再对外）。现行稳定版 `v0.5.3` 把整包拆成三个附件：核心运行时（155 MB）、核心应用（3 MB 上下）、插件合集（3.9 MB），按「发布包」一节的顺序解压到同一目录即可运行。启动器也能一条命令拉齐再装：
+**整包改成三包分发。** 11-26 那个单文件便携包随旧 Release `v0.5.1-dfy.1` 下线（附件已归档，不再对外）。现行稳定版 `v0.5.4` 把整包拆成三个附件：核心运行时（155 MB）、核心应用（3 MB 上下）、插件合集（3.9 MB），按「发布包」一节的顺序解压到同一目录即可运行。启动器也能一条命令拉齐再装：
 
 ```powershell
-pwsh tools/install/setup.ps1 -Action download -Tag v0.5.3 -Source .\release-split
+pwsh tools/install/setup.ps1 -Action download -Tag v0.5.4 -Source .\release-split
 pwsh tools/install/setup.ps1 -Action install  -Source .\release-split -Target D:\QQAgent
 ```
 
@@ -31,7 +31,7 @@ pwsh tools/install/setup.ps1 -Action install  -Source .\release-split -Target D:
 
 要拿到可运行的客户端，有两种方式：
 
-1. **直接下发布包**：从 Releases 下 `v0.5.3` 依次解压核心运行时、核心应用、插件合集到同一短路径，双击 `启动.cmd`；或者直接用上面那条 `download` + `install` 命令
+1. **直接下发布包**：从 Releases 下 `v0.5.4` 依次解压核心运行时、核心应用、插件合集到同一短路径，双击 `启动.cmd`；或者直接用上面那条 `download` + `install` 命令
 2. **自行组装**：Electron 运行时 + 本仓库的 `resources/app`，在 `resources/app` 下补 `npm install --omit=dev` 生成 `node_modules`；或者拿已有的同版本安装目录，把本仓库的 `resources/app` 与 `extensions/` 覆盖进去，这是最快的替代法
 
 下面的步骤适用于**已经拿到整包**之后（无论是别人传给你的，还是你自行组装的同结构目录）：
@@ -137,7 +137,7 @@ pwsh tools/install/setup.ps1 -Action marker                  # 按运行实例�
 pwsh tools/install/setup.ps1 -Action marker -Offline         # 实例没启动也能补：按目标目录直接生成标记
 pwsh tools/install/setup.ps1 -Action update -DryRun           # 先预览：装什么、删什么、哪些被防降级跳过
 pwsh tools/install/setup.ps1 -Action update                   # 按清单更新，幽灵文件进 trash
-pwsh tools/install/setup.ps1 -Action download -Tag v0.5.3  # 直接从 Release 拉，不必手动下
+pwsh tools/install/setup.ps1 -Action download -Tag v0.5.4  # 直接从 Release 拉，不必手动下
 pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控制台起来
 ```
 
@@ -217,9 +217,9 @@ pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控�
 
 | 附件 | 大小（约） | 装什么 | 什么时候需要更新 |
 |---|---|---|---|
-| `QQAgent-dfy-0.5.3-core-runtime-YYYYMMDD.zip` | 155 MB | `QQ Agent.exe` + Electron 运行时（`*.dll`、`*.pak`、`locales`、`icudtl.dat` 等），不含 `resources/app` | 只有换 Electron / 换程序本体时才重打 |
-| `QQAgent-dfy-0.5.3-core-app-YYYYMMDD.zip` | 2.5~6 MB | `resources/app`（内核源码 `src`/`ui`/`bundled`/`overrides` 与 `node_modules`），不含 `extensions/` | 每次改内核、界面就重打这一个 |
-| `QQAgent-dfy-0.5.3-extensions-YYYYMMDD.zip` | 3.7 MB | `extensions/plugins`（15 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
+| `QQAgent-dfy-0.5.4-core-runtime-YYYYMMDD.zip` | 155 MB | `QQ Agent.exe` + Electron 运行时（`*.dll`、`*.pak`、`locales`、`icudtl.dat` 等），不含 `resources/app` | 只有换 Electron / 换程序本体时才重打 |
+| `QQAgent-dfy-0.5.4-core-app-YYYYMMDD.zip` | 2.5~6 MB | `resources/app`（内核源码 `src`/`ui`/`bundled`/`overrides` 与 `node_modules`），不含 `extensions/` | 每次改内核、界面就重打这一个 |
+| `QQAgent-dfy-0.5.4-extensions-YYYYMMDD.zip` | 3.7 MB | `extensions/plugins`（15 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
 
 安装顺序：先把运行时包解压到一个目录，再把应用包解压到**同一目录**（覆盖 `resources/app`），最后把插件包解压到**同一目录**（包内已保留 `extensions/` 层级）。三者都不含协议端、账号、聊天记录与任何个人数据。
 
@@ -231,10 +231,10 @@ pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控�
 
 ```powershell
 # 默认 dry-run：只打印将复制、将隔离、将保留的文件，不改任何东西
-pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-dfy-0.5.3-extensions-20261204.zip -Target D:\QQAgent
+pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-dfy-0.5.4-extensions-20261207.zip -Target D:\QQAgent
 
 # 确认无误后再真正执行
-pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-dfy-0.5.3-extensions-20261204.zip -Target D:\QQAgent -Apply
+pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-dfy-0.5.4-extensions-20261207.zip -Target D:\QQAgent -Apply
 ```
 
 脚本以**包内实际文件**为准扫描目标插件目录：包内没有、目标多出来的文件不直接删，移到 `_install-backup/<时间戳>/`；`config.json`、`data/**`、`*.local.json`、`.env`、`node_modules/**` 默认保留，规则在 `tools/apply-package.keep.json`。清单里的 `removedPlugins` 整目录移入备份。单插件包同样适用，把 `-Package` 换成对应的单插件 zip 即可。安装前先退出 QQ Agent；复制完成后重启宿主，或对改动插件做热重载。
@@ -321,3 +321,7 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-12-04：按 `0.5.3` 重打四类附件（核心运行时程序本体不变、随版重打并附根 README；核心应用含 12-03 的三条内核修复与 12-04 的 16 个文件；插件合集与 15 个单插件包全部为当前版本），`SHA256SUMS.txt` 随包挂出，Release 正文附逐包版本与大小。
 - 2026-12-04：版本号统一为 **`0.5.3`**，包名改成 `QQAgent-dfy-<版本>-<类型>-<日期>.zip`（`QQAgent-0.5.1-dfy.2-…` 那套旧名到此为止；单插件包仍是 `QQAgent-dfy-plugin-<插件>-<插件版本>-<日期>.zip`）。`tools/pack-split.ps1` 新增 `-NamePrefix`（默认 `QQAgent-dfy`）与默认 `-Version 0.5.3`，`resources/app/package.json`、README 与启动器用法示例同步改口径；`v0.5.1-dfy.3` 这个过渡 tag 与 Release 一并退役，改为 `v0.5.3`。
 - 2026-12-04：发布前自查修两处。① 删掉 `resources/app/src/` 下 6 个 11-14 兼容补丁的残渣文件（`config.js`、`onebot.js`、`llm.js`、`logger.js`、`thinking.js`、`skills/config.js`）：它们首行 `import {host} from '../.compat-04/host.js'`，其中 `onebot.js` / `thinking.js` 还留着字面占位路径 `<工作目录>/data-v05/extension-cache/<缓存目录>/…`。宿主从未引用它们——`.compat-04` 只在运行期由 `bundled/compat-04` 投影进 `data/extension-cache/<代>/app/`，删掉后核心应用包 871 → 865 个文件。② `memory-plus` 2.14.3 → **2.14.4**：`CHANGELOG.md` 里出现的账号号码与昵称改为称呼（仅修当前文件；该号码早已随公开仓库历史提交存在，需要彻底消除只能改写历史）。Release 正文与三个核心哈希随重打一并更新。
+- 2026-12-07：`0.5.4` 从本机稳定运行态提取（内核 27 个文件更新 + 5 个新增、删除 4 个已停用文件）。新增 `src/kernel/progress.js`——插件工作进度的**唯一写入口**，落 `<数据目录>/plugin-progress/<插件 id>.json`，v2 结构区分 `running` / `history` / `steps`，面板只读；新增 `src/kernel/reply-stats.js`——订阅 `reply.dropped` / `reply.corrected` 两个此前无人消费的引用诊断事件，累计计数并暴露给 `/api/status`（纯内存，重启归零）；新增控制台「插件工作进度」面板（`ui/panels/progress/` 三件 + `manifest.json` / `panel-registry.js` 注册）。同一批同步的还有 `orchestrator.js` / `llm` 首包与流空闲看门狗、`send.js` 引用校正、`prompt.js` 说话人标签、`plugin-loader.js` 收尾顺序、`sessions` 面板与设置面板 `protocol-login` 的本地补丁。删掉 `src/console/mcp-adapter.js`、`src/console/panel-protocol.js`、`src/install/migration.js`、`src/kernel/transport-notice.js` 四个早期占位模块（运行期早已不引用）。
+- 2026-12-07：插件七个版本跃迁。`affinity` **1.7.5** 对外给只读能力 `affinity.read(chatKey, uids)`（不写库、不落盘、查不到返回 `known:false`）；`dfy-state` **0.1.0 → 0.5.0**，心情多一路来源——按本轮开口的人去问好感度，只取触发批里的人、只认档位不认分数，走能力而不是直读别人的 `data/affinity.json`，`/状态` 显示同一份缓存；`fish-find-chicken` **1.4.2** 补「最接近的图源」的相似度与作者、新增 `ui/handshake.js` 把自己挂进进度面板；`memory-plus` **2.15.0** 整理过程写入进度文件（阶段文字实时落盘、结束后留 12 条历史），并修掉 `ctx.store.recent` 传对象当条数的老错——`slice(-NaN)` 会把整个会话史当成窗口；`music-link-voice` **1.1.0 → 2.7.0** 点歌链路重做：不再用关键词猜意图，改由模型判断后调 `music_voice`，插件负责认歌 → 认版本 → 没版权直说 → 取音频，语音条前先报歌名 / 歌手 / 哪个版本，同一首歌按次数递进（第 2 次带印象、第 3 次不耐烦、到阈值拒发）；`viper-mode` **1.1.2** 首次入库，语料 116 → 152 句，补「判决式 / 降格式 / 反问式」三类不靠证据链的句子；`xhh-post` **1.1.0** 先判体裁（资讯 / 攻略 / 评测 / 观点 / 玩梗）再决定怎么转，玩梗帖不再被压成资讯。
+- 2026-12-07：脱敏与口径。`dfy-state` 的 `ownerQq` 回落占位 `1000000000`（真实主人号只存在本机 `data/config.json`，不进仓库），`dfy-state` / `memory-plus` 的 CHANGELOG 里出现的账号号码改为称呼；`memory-plus` 2.14.4 条目保留，2.15.0 补写。
+- 2026-12-07：包名与版本串统一到 `0.5.4`（`resources/app/package.json`、`tools/pack-split.ps1` 默认值、README 与启动器示例），按 `0.5.4` 重打核心三包与 15 个单插件包。

@@ -38,6 +38,7 @@ import { unavailable, assertForwardUrl, openDataDir, resetDataDir } from './rout
 import { KEY_READ_DENIED_MESSAGE, keyEndpointAllowed } from './key-access.js';
 import { createProviderAdapters } from './provider-adapters.js';
 import { requestModelEndpoint } from './model-request.js';
+import { readProgressSnapshot } from '../kernel/progress.js';
 import { buildModelRequestHeaders } from '../kernel/model-request-headers.js';
 import { createPriceUpdateAdapters, resolveCustomPrice, builtinModelPrice, manualModelPrice } from './price-update-adapters.js';
 import { createSearchProviderAdapter } from './search-provider-adapter.js';
@@ -389,6 +390,11 @@ export function registerConsoleRoutes(http, deps) {
   const priceAdapterFor = method => typeof priceUpdates[method] === 'function' ? priceUpdates
     : fallbackPriceUpdates ??= createPriceUpdateAdapters({ dataDir, config, version, fetchImpl: deps.fetchImpl });
   const routeDeps = { ...deps, resolveModelPrice: (model, currentCfg) => priceAdapterFor('resolve').resolve(model, currentCfg) ?? deps.resolveModelPrice?.(model, currentCfg) ?? null };
+  // 进度条面板只读：插件写、宿主落盘（kernel/progress.js），这里只做归一化聚合。
+  const progressRoot = dataDir ?? (typeof config.file === 'string' ? path.dirname(config.file) : null);
+  http.route('GET', '/api/progress', async () => (progressRoot
+    ? { ok: true, ...readProgressSnapshot(progressRoot) }
+    : { ok: true, now: Date.now(), running: [], history: [], sources: [], unavailable: true }));
   deps.bindInstallZip?.(installExtensionZip);
   // Standalone callers predate the capability host. Production resolves the
   // selected service on every request, including after enable/disable or pins.
@@ -584,7 +590,10 @@ export function registerConsoleRoutes(http, deps) {
     const cost = { cost: todayPrice.cost ?? 0, source: todayPrice.source ?? 'none', breakdown: todayPrice.breakdown ?? { fresh: 0, cached: 0, output: 0 }, prices: todayPrice.prices ?? { in: 0, out: 0, cached: 0 }, matched: todayPrice.matched ?? null, peak: Boolean(todayPrice.peak), hasPeakTiers: Boolean(todayPrice.hasPeakTiers) };
     const plugins = (loader?.listEntries?.() ?? []).map(serializeSkill);
     const reset = deps.resetStatus?.() ?? null;
-    return { ok: true, version, dataDir, uptimeMs: Date.now() - startedAt, onebot: ob, orchestrator: { paused: !!orch.paused, running: orch.running ?? [], waiting: orch.waiting ?? [], consolidating: orch.consolidating ?? false, proactive: orch.proactive ?? null }, usage: { tokens: usage.totalTokens ?? 0, runs: usage.runs ?? 0, search: usage.webSearchCount ?? 0, ...usage }, cost, cacheHitRate: todayPrompt ? Math.min(1, todayCached / todayPrompt) : 0, plugins, ...(reset ? { reset } : {}) };
+    // 第18条/未完成清单第4项：引用诊断累计计数（进程级，重启归零，与 uptimeMs 同语义）。
+    // 此前 reply.dropped/reply.corrected 零订阅、emit 空转，无法按天验收「引用错对象」。
+    const replyStats = safe(() => deps.replyStats?.snapshot?.() ?? null, null);
+    return { ok: true, version, dataDir, uptimeMs: Date.now() - startedAt, onebot: ob, orchestrator: { paused: !!orch.paused, running: orch.running ?? [], waiting: orch.waiting ?? [], consolidating: orch.consolidating ?? false, proactive: orch.proactive ?? null }, usage: { tokens: usage.totalTokens ?? 0, runs: usage.runs ?? 0, search: usage.webSearchCount ?? 0, ...usage }, cost, cacheHitRate: todayPrompt ? Math.min(1, todayCached / todayPrompt) : 0, plugins, ...(replyStats ? { replyStats } : {}), ...(reset ? { reset } : {}) };
   });
   http.route('GET', '/api/usage/stats', async ({ query }) => { const range = query.range ?? query.days ?? '7'; const {stats}=await withUsageChatNames(usageRows(sessions, range, dataDir, cfg(), routeDeps)); return { ok: true, range: String(range), ...stats }; });
   http.route('GET', '/api/usage/breakdown', async ({ query }) => {

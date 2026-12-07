@@ -175,4 +175,4 @@ export async function segmentsToText(segments, opts = {}) {
 
 // 撤回/拍一拍等事件在存档层的文本化（事件 → 占位消息）
 export const POKE_TEXT = (operatorName, operatorId, targetName, targetId) =>
-  `[拍一拍] ${operatorName}(QQ:${operatorId}) 拍了拍 ${targetName}(QQ:${targetId})`;
+  `[拍一拍] QQ:${operatorId}(${operatorName}) 拍了拍 QQ:${targetId}(${targetName})`;

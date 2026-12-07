@@ -27,6 +27,10 @@ body[data-panel=sessions] #list .session-title-text .list-entry-open > strong { 
 body[data-panel=sessions] #list .session-chat-name { flex:0 1 auto;max-width:40%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis; }
 .session-row-metrics { display: inline-flex; align-items: baseline; gap: 6px; white-space: nowrap; }
 .session-state-label { flex: 0 0 auto; font-size: 10px; font-weight: 600; color: var(--session-status-color,var(--muted)); }
+/* L5 会话级 stall 徽标：红色描边，与既有 data-status 配色叠加；stalled 行微弱红底便于在一列表里一眼定位。 */
+.session-stall-badge { flex: 0 0 auto; padding: 1px 5px; border: 1px solid var(--bad); border-radius: var(--r-sm); color: var(--bad); font: 600 10px/1.5 var(--font-mono); }
+#list .list-item[data-stalled="true"] { background: color-mix(in srgb,var(--bad) 6%,var(--surface)); }
+#list .list-item[data-stalled="true"] .session-state-label { color: var(--bad); }
 .session-row-title strong { min-width: 0; }
 .session-chat-name { font-size: 12px; }
 .session-cache { white-space: nowrap; }

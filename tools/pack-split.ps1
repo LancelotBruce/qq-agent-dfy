@@ -14,7 +14,7 @@ param(
   [string]$CoreSrc = '',
   [string]$PlugSrc = '',
   [string]$OutDir  = '',
-  [string]$Version = '0.5.3',
+  [string]$Version = '0.5.4',
   [string]$NamePrefix = 'QQAgent-dfy',   # 包名前缀：QQAgent-dfy-<版本>-core-runtime-<日期>.zip
   [switch]$SplitCore,
   [string]$PrevRef = '',

@@ -221,7 +221,8 @@ export function createMemoryStore({ dataDir, log = console, cfg = () => ({}) } =
         if (!uidRaw) return note || nmRaw || '未知';
         const label = String(note || nmRaw || '').trim();
         if (!label || label === uidRaw || /^\d+$/.test(label)) return `QQ:${uidRaw}`;
-        return `${uidRaw}（${label}）`;
+        // 与聊天记录、人物关系表统一成 QQ:号(昵称)，模型不用在两种写法之间换算
+        return `QQ:${uidRaw}(${label})`;
       })();
       for (const imp of m.impressions) lines.push(`- ${who}：${imp.content}`);
     }

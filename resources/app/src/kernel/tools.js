@@ -46,6 +46,10 @@ export function createToolRegistry({
   const tools = new Map(); // id -> def
   const collisions = new Map(); // id -> [{ ownerId, bundled, at }] 跨 owner 覆盖留痕（诊断用）
 
+  // 第29条：这些工具的正确性不依赖插件守卫/钩子的结论。守卫因「指纹失效」而无法表态时，
+  // 拦下它们等于让机器人彻底失声（沿用旧实例永久失效、只能重启），放行才是可用的降级。
+  const SEND_TOOLS = new Set(['send_message', 'send_to', 'send_poke', 'finish']);
+
   // 注册守卫（SPEC §7.4）：id 必须 [a-zA-Z0-9_-]{1,64}，name/execute 必填，违规抛错；
   // 重复 id 覆盖（SPEC §7.4）。同owner 重复注册 = 热重载路径，正常；
   // 跨owner 撞裸 id 只在捆绑域发生（用户插件走<skillId>__<toolId> 前缀隔离，
@@ -157,6 +161,11 @@ export function createToolRegistry({
           const guardMsg = String(e?.message ?? e);
           // 指纹失效不是"普通异常"：热重载窗口内旧实例已被替换，放行等于护栏短暂失效 → fail-closed
           if (guardMsg.includes('指纹已失效')) {
+            // 发送类工具：守卫已无法表态，放行（降级）。其余工具维持 fail-closed。
+            if (SEND_TOOLS.has(toolId)) {
+              log.warn?.(`[tools] tool.guard(${toolId}) 守卫指纹失效，发送类工具降级放行（建议重启）：${guardMsg}`);
+              continue;
+            }
             log.warn?.(`[tools] tool.guard(${toolId}) 守卫指纹失效，按 fail-closed 拦截：${guardMsg}`);
             return { ok: false, code: 'skill-guard-stale', reason: '插件守卫指纹已失效（疑似热重载窗口），该工具暂不可用' };
           }
@@ -201,6 +210,7 @@ export function createToolRegistry({
     }
     return validate(args, tool.params, tool.id);
   }
+
 
   // 八步执行管线（DSH §7.2）。beforeToolHooks: (toolId, args) => {block, reason}[]（插件附加否决）
   async function invoke(toolId, args, {
@@ -248,6 +258,10 @@ export function createToolRegistry({
           const guardMsg = String(e?.message ?? e);
           // 同上：调用级同样 fail-closed，否则热重载瞬间敏感工具（send_message 等）会被静默放行
           if (guardMsg.includes('指纹已失效')) {
+            if (SEND_TOOLS.has(toolId)) {
+              log.warn?.(`[tools] tool.guard(${toolId}) 调用级守卫指纹失效，发送类工具降级放行（建议重启）：${guardMsg}`);
+              continue;
+            }
             log.warn?.(`[tools] tool.guard(${toolId}) 调用级守卫指纹失效，按 fail-closed 拒绝：${guardMsg}`);
             return { ok: false, error: '插件守卫指纹已失效（疑似热重载窗口），本次调用未执行' };
           }
@@ -262,6 +276,17 @@ export function createToolRegistry({
         const verdict = await hook(toolId, args);
         if (verdict && verdict.block) return { ok: false, error: `被插件钩子否决：${verdict.reason ?? ''}` };
       } catch (e) {
+        const hookMsg = String(e?.message ?? e);
+        // 与 ② tool.guard 同理：指纹失效说明插件代码已被热重载换掉，钩子已无法有效否决，
+        // 此时放行等于让 send_message 这类敏感工具裸奔，按 fail-closed 拒绝本次调用。
+        if (hookMsg.includes('指纹已失效')) {
+          if (SEND_TOOLS.has(toolId)) {
+            log.warn?.(`[tools] before-tool 钩子指纹失效，发送类工具降级放行（建议重启）：${hookMsg}`);
+            continue;
+          }
+          log.warn?.(`[tools] before-tool 钩子指纹失效，按 fail-closed 拒绝 ${toolId}：${hookMsg}`);
+          return { ok: false, error: '插件钩子指纹已失效（疑似热重载窗口），本次调用未执行' };
+        }
         log.error?.(`[tools] before-tool 钩子异常（不阻断）：${e}`);
       }
     }

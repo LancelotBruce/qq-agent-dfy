@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>进度条</title>
+<link rel="stylesheet" href="../common.css" />
+<link rel="stylesheet" href="style.css" />
+<link rel="stylesheet" href="../visual-refinements.css" />
+</head>
+<body data-panel="progress"><main>
+  <header class="head">
+    <div>
+      <h2>进度条</h2>
+      <p id="meta" class="muted" role="status" aria-live="polite">正在读取…</p>
+    </div>
+    <div class="actions">
+      <span id="badge" class="badge">全部空闲</span>
+      <button type="button" id="reload" class="ghost">刷新</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="col-left">
+      <div class="cap">插件 <span id="src-count" class="cap-n"></span></div>
+      <div id="sources" class="sources"><div class="empty">还没有插件上报进度</div></div>
+    </aside>
+
+    <section class="col-right">
+      <div class="cap">正在运行</div>
+      <div id="running" class="stack"><div class="empty">没有任务在跑</div></div>
+      <div class="cap">最近任务 <span id="hist-count" class="cap-n"></span></div>
+      <div class="card"><div id="history" class="rows"><div class="empty">还没有任务记录</div></div></div>
+    </section>
+  </div>
+
+  <footer class="foot"><span id="note" class="muted">阶段由插件自报，面板只算「第几步 / 共几步」，不拿预估时长猜百分比。</span></footer>
+</main><script type="module" src="panel.js"></script></body>
+</html>

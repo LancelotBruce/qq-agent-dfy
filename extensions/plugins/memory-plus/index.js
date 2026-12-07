@@ -242,6 +242,61 @@ function noteOperation(ok, text) {
   return lastOperation;
 }
 
+// ── 进度条上报（控制台「进度条」面板扫 <数据目录>/plugin-progress/*.json）────────
+// 只写自己的文件：面板挂了、目录没建、磁盘满，都不该影响整理本身，所以全部 try 吞掉。
+const PROGRESS_ID = 'memory-plus';
+const PROGRESS_NAME = '记忆整理';
+const PROGRESS_KEEP = 12;
+let progressRunning = null;
+
+function progressFile() {
+  return path.join(dataDirRoot(), 'plugin-progress', `${PROGRESS_ID}.json`);
+}
+
+function progressFlush(stage, historyItem) {
+  try {
+    const file = progressFile();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    let history = [];
+    try {
+      const old = JSON.parse(fs.readFileSync(file, 'utf8'));
+      history = Array.isArray(old?.history) ? old.history : [];
+    } catch { history = []; }
+    if (historyItem) history = [historyItem, ...history].slice(0, PROGRESS_KEEP);
+    fs.writeFileSync(file, JSON.stringify({
+      id: PROGRESS_ID,
+      name: PROGRESS_NAME,
+      updatedAt: Date.now(),
+      running: progressRunning
+        ? [{ chatKey: progressRunning.chatKey, startedAt: progressRunning.startedAt, stage }]
+        : [],
+      history
+    }), 'utf8');
+  } catch { /* 面板显示失败不影响整理 */ }
+}
+
+function progressBegin(chatKey, stage = '准备中') {
+  progressRunning = { chatKey: String(chatKey || ''), startedAt: Date.now() };
+  progressFlush(stage);
+}
+
+function progressStage(stage) {
+  if (!progressRunning) return;
+  progressFlush(stage);
+}
+
+function progressEnd(chatKey, outcome, ok = true) {
+  const startedAt = progressRunning?.startedAt || Date.now();
+  const chat = String(chatKey || progressRunning?.chatKey || '');
+  progressRunning = null;
+  progressFlush('空闲', {
+    chatKey: chat,
+    startedAt,
+    elapsedMs: Date.now() - startedAt,
+    outcome: String(outcome || (ok ? '完成' : '失败')).slice(0, 160)
+  });
+}
+
 /** 取一条消息的纯文本（content 可能是字符串，也可能是 [{type:'text',text}] 数组）。 */
 function contentText(msg) {
   if (!msg) return '';
@@ -902,14 +957,19 @@ function registerTools(api) {
       }
     },
     async execute(ctx, args) {
+      const chatKey = String(ctx?.chatKey || '');
+      progressBegin(chatKey, '工具触发整理');
       try {
         const r = await consolidateChat(ctx, {
           extract: args?.extract,
           judge: args?.judge !== false,
-          apply: true
+          apply: true,
+          onProgress: (p) => progressStage(p.label)
         });
+        progressEnd(chatKey, r.summary, r.ok !== false);
         return { content: r.summary, isError: r.ok === false };
       } catch (error) {
+        progressEnd(chatKey, `整理失败：${error?.message ?? error}`, false);
         return { content: `整理失败：${error?.message ?? error}`, isError: true };
       }
     }
@@ -1945,7 +2005,8 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
     const pullLimit = rangeDays > 0 ? 1500 : Math.min(2000, scan);
     let list = null;
     if (typeof ctx?.store?.recent === 'function') {
-      list = ctx.store.recent(ctx.chatKey, { limit: pullLimit }) || [];
+      // store.recent 的第二个参数是条数（内部 entries.slice(-n)）——传对象会变成 slice(-NaN) 拿到全史
+      list = ctx.store.recent(ctx.chatKey, pullLimit) || [];
     } else {
       list = readRecentFromDisk(ctx.chatKey, pullLimit);
     }
@@ -2759,7 +2820,7 @@ export const hooks = {
       if (store && typeof store.removeByLocalIds === 'function') {        const pend = takePendingPrune(chatKey);
         for (const p of pend) {
           try {
-            const recent = store.recent(chatKey, { limit: 100000 }) || [];
+            const recent = store.recent(chatKey, 100000) || [];
             const ids = recent.filter((m) => Number(m.ts) >= (p.from || 0) && Number(m.ts) <= (p.to || Number.MAX_SAFE_INTEGER)).map((m) => m.id);
             const removed = ids.length ? store.removeByLocalIds(chatKey, ids) : 0;
             recordPurge({ chatKey, removed, reason: 'manual-range', note: p.note });
@@ -2786,7 +2847,8 @@ export const hooks = {
       try {
         // 和核心对话历史窗口对齐：模型看到几条，相关人就从几条里提取
         const histLimit = Number(c.historyLimit) || 40;
-        const recent = store?.recent ? store.recent(chatKey, { limit: histLimit }) : [];
+        // store.recent 第二参是条数（entries.slice(-n)）；传对象会得 slice(-NaN)=slice(0)，把全史当窗口
+        const recent = store?.recent ? store.recent(chatKey, histLimit) : [];
         for (const m of recent || []) {
           if (m?.senderId && !m.self) relevant.add(String(m.senderId));
         }
@@ -3960,6 +4022,7 @@ function startConsolidateJob(chatKey, opts) {
     result: null
   };
   const mine = job;
+  progressBegin(chatKey, '准备中');
   (async () => {
     try {
       const r = await consolidateChat({ chatKey, memory: null, store: null }, {
@@ -3970,6 +4033,7 @@ function startConsolidateJob(chatKey, opts) {
         userIds: opts.userIds,
         onProgress: (p) => {
           if (job === mine) { job.label = p.label || job.label; job.step = p.step || 0; job.total = p.total || 0; }
+          progressStage(p.label || '整理中');
         }
       });
       mine.result = r;
@@ -3983,6 +4047,7 @@ function startConsolidateJob(chatKey, opts) {
       mine.done = true;
       mine.finishedAt = Date.now();
       chatFlags(chatKey, { pendingConsolidateAt: 0 });
+      progressEnd(chatKey, mine.summary || (mine.ok ? '整理完成' : '整理失败'), mine.ok);
       refreshSnapshotSoon();
     }
   })();
@@ -4427,6 +4492,7 @@ async function maybeAutoExtract({ force = false } = {}) {
       //    ★ 公平性：优先考察"还没有任何记忆"的人，否则模型每次都写那几个活跃的人，
       //      长尾群友永远进不了记忆（实测 23 个发言人里 12 个一条都没有）。
       const focus = membersWithoutMemory(chatKey, 6);
+      progressBegin(chatKey, `自动提取：回看最近记录`);
       const r = await extractFromArchive({ chatKey }, { scan: Number(c.consolidateArchiveScanCount) || 120, settings: c, focus });
       if (r.rateLimited || r.error) {
         const why = String(r.error || '模型限流');
@@ -4436,10 +4502,12 @@ async function maybeAutoExtract({ force = false } = {}) {
         saveState();
         if (added) {
           noteOperation(true, `自动提取（规则）：记下 ${added} 条约定类短期记忆；模型提取失败（${why.slice(0, 60)}），稍后再补`);
+          progressEnd(chatKey, `自动提取：记下 ${added} 条约定（模型提取失败）`, false);
           refreshSnapshotSoon();
           return { chatKey, added, fresh, error: why, partial: true };
         }
         noteOperation(false, `自动提取失败：${why}`);
+        progressEnd(chatKey, `自动提取失败：${why.slice(0, 40)}`, false);
         if (!force) return { chatKey, added: 0, fresh, error: why, rateLimited: !!r.rateLimited };
         continue;   // 手动触发时换下一个会话再试
       }
@@ -4470,6 +4538,9 @@ async function maybeAutoExtract({ force = false } = {}) {
       noteOperation(true, added
         ? `自动提取：从 ${chatKey} 最近的 ${fresh} 条记录里记下 ${added} 条短期记忆${why}`
         : `自动提取：${chatKey} 最近的 ${fresh} 条记录里没有值得记的新内容${why}`);
+      progressEnd(chatKey, added
+        ? `自动提取：从最近 ${fresh} 条里记下 ${added} 条短期记忆`
+        : `自动提取：最近 ${fresh} 条里没值得记的新内容`, true);
       refreshSnapshotSoon();
       return { chatKey, added, fresh, note: r.note || '' };
     }

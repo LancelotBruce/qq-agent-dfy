@@ -819,6 +819,19 @@
       ],
       "kind": "bundled",
       "permissions": []
+    },
+    {
+      "id": "progress",
+      "title": "进度条",
+      "description": "插件此刻走到哪一步",
+      "kind": "bundled",
+      "permissions": [],
+      "api": [
+        {
+          "method": "GET",
+          "path": "/api/progress"
+        }
+      ]
     }
   ],
   "fixtures": [

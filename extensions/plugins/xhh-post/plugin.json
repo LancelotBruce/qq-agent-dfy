@@ -1,10 +1,10 @@
 {
   "id": "xhh-post",
   "name": "小黑盒帖子转发",
-  "version": "1.0.12",
+  "version": "1.1.0",
   "apiVersion": 1,
   "category": "media",
-  "description": "群里有人贴小黑盒帖子链接时，自动打开读正文、抓评论，压成一段总结发进群。纯图/视频帖让视觉模型写画面描述；默认不发图。",
+  "description": "群里有人贴小黑盒帖子链接时，自动打开读正文、抓评论，压成一段总结发进群。先判体裁：资讯/攻略/评测/观点压成摘要，玩梗帖原文照录不改写；评论区按接梗/补设定/吐槽帖本身/疑问分层。纯图/视频帖让视觉模型写画面描述；默认不发图。",
   "author": "本地自建",
   "enabledByDefault": true,
   "permissions": [
@@ -20,6 +20,7 @@
     "commentCount": 8,
     "summaryChars": 220,
     "maxTextChars": 800,
+    "memeChars": 800,
     "sendImages": false,
     "useModel": true,
     "cookie": "",
@@ -38,7 +39,12 @@
     "maxTextChars": {
       "type": "number",
       "label": "长文压缩门槛（字）",
-      "description": "默认 800。正文超过这个字数时按长文压缩，提示模型不要保留原文的分点结构；没超过也照样总结，只是允许保留更多细节。"
+      "description": "默认 800。正文超过这个字数才算“长文压缩”：文案会标“已压缩”，并提示模型只抓关键点；没超过时保留更多细节，不标已压缩。"
+    },
+    "memeChars": {
+      "type": "number",
+      "label": "玩梗帖原文上限（字）",
+      "description": "默认 800。判定为玩梗帖时原文整段照录，最多放这么多字，超出部分截掉并标“后面略了”。梗帖不压缩、不改写、不截句。"
     },
     "summaryChars": {
       "type": "number",
@@ -47,8 +53,8 @@
     },
     "commentCount": {
       "type": "number",
-      "label": "抓取评论条数",
-      "description": "默认 8。用来提炼“评论区在聊什么”，抓得越多话题越准，但请求会更慢。上限 20。"
+      "label": "抓取评论楼层数",
+      "description": "默认 8。按赞挑主楼（楼主置顶优先），每条楼带最多 2 条高赞回复；接口自标“无意义”的水贴会先被筛掉。上限 20。"
     },
     "sendImages": {
       "type": "boolean",

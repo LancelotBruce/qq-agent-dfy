@@ -957,6 +957,57 @@ export const hooks = {
   }
 };
 
+// ───────────────────────────── 只读能力 ─────────────────────────────
+
+/**
+ * 给别的插件用的只读出口。约定：只读、不落盘、不发消息、不发网络请求。
+ * 查不到（没这个会话 / 这个人还没被记过账）就返回 known:false 的占位，不抛错。
+ * @param {string} chatKey 形如 'group:123456'
+ * @param {string[]|string} uids 想查的 QQ 号
+ * @returns {Promise<{chatKey:string, users:Array<{userId:string,name:string,score:number,level:number,title:string,known:boolean}>}>}
+ */
+export const providers = {
+  'affinity.read': async (chatKey, uids) => {
+    try {
+      const key = String(chatKey || '').trim();
+      const list = Array.isArray(uids) ? uids : uids == null ? [] : [uids];
+      if (!key || list.length === 0) return { chatKey: key, users: [] };
+
+      await ensureLoaded();
+      const s = currentSettings();
+      const members = db?.chats?.[key]?.members;
+      const table = members && typeof members === 'object' ? members : null;
+
+      const users = [];
+      const done = new Set();
+      for (const raw of list) {
+        const uid = String(raw ?? '').trim();
+        if (!uid || done.has(uid)) continue;
+        done.add(uid);
+        const rec = table ? table[uid] : null;
+        if (!rec) {
+          users.push({ userId: uid, name: '', score: 0, level: 0, title: '', known: false });
+          continue;
+        }
+        const score = Math.floor(Number(rec.score) || 0);
+        const lv = levelOf(score, s);
+        users.push({
+          userId: uid,
+          name: String(rec.name || ''),
+          score,
+          level: lv.level,
+          title: lv.title,
+          known: true
+        });
+      }
+      return { chatKey: key, users };
+    } catch (error) {
+      warn(`只读能力 affinity.read 查询失败：${error?.message ?? error}`);
+      return { chatKey: String(chatKey || ''), users: [] };
+    }
+  }
+};
+
 // ───────────────────────────── 核心逻辑 ─────────────────────────────
 
 /**
@@ -982,7 +1033,8 @@ async function accumulate(payload = {}) {
   if (store && typeof store.recent === 'function') {
     const limit = clamp(Number(s.scanLimit) || 200, 20, 1000);
     try {
-      const got = await store.recent(chatKey, { limit });
+      // store.recent 第二参是条数（内部 entries.slice(-n)）；传对象会得 slice(-NaN)=slice(0)，扫成全史
+      const got = await store.recent(chatKey, limit);
       raws.push(...unwrapList(got));
     } catch (error) {
       warn(`读取聊天记录失败（不影响本次对话）：${error?.message ?? error}`);

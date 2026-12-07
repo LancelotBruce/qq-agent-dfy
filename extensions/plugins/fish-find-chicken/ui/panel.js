@@ -4,7 +4,7 @@
  *   宿主 → 面板：panel.init{nonce}
  *   面板 → 宿主：ctx.call{tool,args}（只转发到本插件自己的工具）
  * 数据来自 fish-find-chicken__panel_api：它读 data-v05/plugin-progress/*.json，
- * 把某群友找鸡 / B站视频转发 / 小黑盒转发三个插件的进度合在一起。
+ * 把鱼鱼找鸡 / B站视频转发 / 小黑盒转发三个插件的进度合在一起。
  */
 const TOOL = 'fish-find-chicken__panel_api';
 const PANEL_ID = 'fish-find-chicken-panel';
@@ -12,10 +12,12 @@ const EXPECT_MS = 75000; // 单次任务预估时长，仅用于进度条推算
 
 // 已知的进度上报插件；某个插件没写文件就显示「未接入」，而不是凭空少一行
 const KNOWN = [
-  { id: 'fish-find-chicken', name: '某群友找鸡', hint: '引用图 + /某群友找鸡' },
-  { id: 'bili-video', name: 'B站视频转发', hint: '贴 B 站链接' },
-  { id: 'xhh-post', name: '小黑盒转发', hint: '贴小黑盒帖子链接' },
-  { id: 'dfy-state', name: '某机器人状态灯', hint: '/状态 查看' }
+  { id: 'memory-plus', name: '记忆整理', hint: '「记忆」页点整理，或到点自动提取', expectMs: 240000 },
+  { id: 'music-link-voice', name: '音乐转发', hint: '贴音乐链接 / 让机器人点歌', expectMs: 30000 },
+  { id: 'fish-find-chicken', name: '鱼鱼找鸡', hint: '引用图 + /鱼鱼找鸡', expectMs: 75000 },
+  { id: 'bili-video', name: 'B站视频转发', hint: '贴 B 站链接', expectMs: 40000 },
+  { id: 'xhh-post', name: '小黑盒转发', hint: '贴小黑盒帖子链接', expectMs: 40000 },
+  { id: 'dfy-state', name: '某机器人状态灯', hint: '/状态 查看', expectMs: 0 }
 ];
 
 const st = { nonce: '', seq: 0, pending: new Map(), timer: null, snap: null, fast: false };
@@ -106,7 +108,9 @@ function renderRunning(snap) {
   badge.className = 'badge hot';
   el('running').innerHTML = list.map((job) => {
     const sec = (Number(job.elapsedMs) || 0) / 1000;
-    const pct = Math.min(96, (sec * 1000 / EXPECT_MS) * 100);
+    const known = KNOWN.find((k) => k.id === job.plugin);
+    const expectMs = (known && known.expectMs) || EXPECT_MS;
+    const pct = Math.min(96, (sec * 1000 / expectMs) * 100);
     const names = Object.keys(job.engines || {});
     const engineChips = names.length ? names.map((name) => {
       const info = job.engines[name];
@@ -135,12 +139,12 @@ function renderHistory(snap) {
   const list = snap.history || [];
   const box = el('history');
   if (!list.length) {
-    box.innerHTML = '<div class="empty">还没有任务记录。群里发 <code>/某群友找鸡</code>、贴 B 站链接或小黑盒帖子试试。</div>';
+    box.innerHTML = '<div class="empty">还没有任务记录。群里发 <code>/鱼鱼找鸡</code>、贴 B 站链接或小黑盒帖子、贴音乐链接试试。</div>';
     return;
   }
   box.innerHTML = list.map((h) => {
     const out = h.outcome || '—';
-    const cls = /已发|已发送|已转发|成功/.test(out) ? 'ok' : /出错|失败/.test(out) ? 'bad' : 'miss';
+    const cls = /已发|已发送|已转发|成功|《|整理完成|记下/.test(out) ? 'ok' : /出错|失败|没有|超长|没发/.test(out) ? 'miss' : 'ok';
     const sec = ((Number(h.elapsedMs) || 0) / 1000).toFixed(1);
     return `<div class="row">
       <span class="t">${clock(h.startedAt)}</span>

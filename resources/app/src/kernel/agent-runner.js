@@ -7,7 +7,7 @@ import { rescueUnsentReply } from './reply-rescue.js';
 import { parseInlineToolCalls } from './inline-tools.js';
 import { leaseReplyProvider } from './reply-provider.js';
 import { replyBatchPayload } from './reply-batch.js';
-import { planReplyCompletion, hasReplyDecisionProvider } from './reply-completion.js';
+import { planReplyCompletion, hasReplyDecisionProvider, AFFIX_COMPLETION_PROMPT, isDirectTrigger } from './reply-completion.js';
 import { captureModelNames } from './model-names.js';
 export { parseInlineToolCalls } from './inline-tools.js';
 
@@ -72,13 +72,25 @@ export async function runAgent({
   const sent = [];
   const usage = session.usage ?? emptyUsage();
   let finishReason = null;
+  // 未回复的具体成因：silent 真沉默 / affix-only 只剩情绪标记 / deduped 被复读守卫吞 / max-rounds 轮次耗尽。
+  // 与 finishReason 分开存：finishReason 是给人看的文案，面板与统计按字符串匹配，不能塞枚举。
+  let noreplyCause = null;
+  // 第23条补记（2026-12-06）：dedupedSend 是每轮局部变量，模型撞去重后自己调 finish
+  // （A1 send_message 被拦 → A2 finish）时，循环退出那一轮的 dedupedSend 已经是 false，
+  // 兜底只看 affix/silent 会把 deduped 盖成 silent。用跨轮标记记住「本会话曾撞过去重」。
+  let everDeduped = false;
+  // 第4层（2026-12-05）：只补一次「只输出了情绪标记」的该回消息。
+  let affixCompletionUsed = false;
+  let sawAffixOnly = false, sawPlainText = false;
   let rounds = 0;
   let lastError = null;
   let finished = false;
   let searched = Number(session.webSearchCount) > 0;
   let replyCompletion = null, completionAttempts = 0, deliveryAttempted = false;
   // 请求保持标准 messages；详情需要的 raw/toolCall 只加到落盘快照。
-  const metadata = new Map();
+  /** 情绪标记（affinity 插件写入正文末尾的隐藏标记），用于判别「只写了标记没有正文」 */
+const AFFIX_ONLY_RE = /\[aff[:：][^\]\n]*\]/gi;
+const metadata = new Map();
   // Progress belongs to the trace, never to the model's messages. The pending
   // slot has the same message index as the eventual response/result.
   let operation = null;
@@ -156,6 +168,15 @@ export async function runAgent({
   await runHooks(hooksOf('before-llm-messages'), { ...hookContext, messages }, log);
 
   let toolDefs = [...(toolsFor ? toolsFor() : tools)];
+  // 连续两轮撞上同一句去重时才收尾：只撞一轮很常见（A2 被拦、A3 模型自己换说法或 finish），
+  // 提前收尾会掐掉后面本来能发出去的新内容。
+  let prevDedupedFps = null;
+  // 第28条：同一工具 + 同一错误文本连续两次即熔断。指纹失效、参数非法这类错误模型无法自救，
+  // 重试只是把一次故障放大成 12 轮空转（实测 7 个会话烧掉 839,610 token）。
+  let lastToolError = null;   // { name, text, times }
+  // 第29条：这些工具即使插件钩子失效也照常放行——它们的正确性不依赖插件结论。
+  const SEND_TOOLS = new Set(['send_message', 'send_to', 'send_poke', 'finish']);
+  const degradedHooks = [];   // 本次运行里因指纹失效被剥离的钩子（仅记日志，不阻断）
   // One final protocol correction may exceed the normal budget by one request.
   // Its tool set is restricted and it never opens another general agent loop.
   for (let round = 0; round < maxRounds || replyCompletion; round++) {
@@ -253,6 +274,15 @@ export async function runAgent({
       break;
     }
 
+    // 第3层修正（2026-12-05）：llm.js:543-547 的 res.raw 与 res.message 是同一对象引用，
+    // affinity 的 after-response 会就地删掉 [aff:xx]（plugins/affinity/index.js:941），
+    // 删完 raw.choices[0].message.content 也一起变空——事后看 raw 分辨不出「只写了标记」。
+    // 所以在钩子之前先留一份模型原文，供最终的 noreplyCause 判定与第4层补发使用。
+    const preHookReplyBody = typeof res.message?.content === 'string' ? res.message.content : '';
+    if (preHookReplyBody.trim()) {
+      if (preHookReplyBody.replace(AFFIX_ONLY_RE, '').trim()) sawPlainText = true;
+      else sawAffixOnly = true;
+    }
     await runHooks(hooksOf('after-response'), { ...hookContext, response: res }, log);
     if (canceled()) { recordResponse(); break; }
 
@@ -328,8 +358,28 @@ export async function runAgent({
       if (canceled()) { recordResponse(msg); break; }
       if(!toolCalls.length){
         recordResponse({ content: msg.content ?? '' });
+        // 第4层（2026-12-05）：模型把「附在正文末尾的情绪标记」当成整条回复，
+        // affinity 钩子剥掉后正文为空，于是被「空正文=决定沉默」的规则当成主动沉默。
+        // 只在直呼类上下文里补一次；随机插话/未触发一律不补（用户 2026-12-05 指令）。
+        if (!affixCompletionUsed && completionAttempts === 0 && !deliveryAttempted
+          && !allSent().length && !sawPlainText && sawAffixOnly
+          && isDirectTrigger(session.contextReason)) {
+          const affixTools = toolDefs.filter(tool => tool?.type === 'function'
+            && ['send_message', 'finish'].includes(tool.function?.name));
+          if (affixTools.some(t => t.function.name === 'send_message')
+            && affixTools.some(t => t.function.name === 'finish')) {
+            affixCompletionUsed = true;
+            completionAttempts += 1;
+            replyCompletion = { tools: affixTools, prompt: AFFIX_COMPLETION_PROMPT };
+            if (res._usedApi) replyCompletion.api = { ...res._usedApi };
+            messages.push({ role: 'user', content: AFFIX_COMPLETION_PROMPT });
+            log.warn?.(`[runner] 只输出了情绪标记没有正文，进行第 ${completionAttempts} 次发送协议纠正（补该回的回复）`);
+            publish();
+            continue;
+          }
+        }
         replyCompletion = planReplyCompletion({text:originalReplyBody,finishReason:res.finishReason,
-          tools:toolDefs,sent:allSent(),attempted:completionAttempts>=2,deliveryAttempted,capabilities,
+          tools:toolDefs,sent:allSent(),attempted:affixCompletionUsed||completionAttempts>=2,deliveryAttempted,capabilities,
           defaultRescue:rescueReply===rescueUnsentReply&&!externalReplyDecision,signal});
         if (replyCompletion) {
           // Continue with the already successful model/credential binding, not
@@ -352,6 +402,7 @@ export async function runAgent({
     const mediaParts = []; // 媒体 parts 不进 tool 消息（R-19）
     const beforeSent = allSent().length, batchResults = [];
     let completionSendAttempted = false, endAfterBatch = false, batchOk = true, dedupedSend = false;
+    const batchDedupedFps = [];
     for (const tc of toolCalls) {
       if (canceled()) break;
       const name = tc.function?.name;
@@ -390,7 +441,23 @@ export async function runAgent({
           ]));
           if (v && v.block) { blocked = v; break; }
           void ownerId;
-        } catch (err) { log.error?.(`[runner] before-tool hook 异常：${err?.message}`); }
+        } catch (err) {
+          const hookMsg = String(err?.message ?? err);
+          // 与 tools.js 的 tool.guard 一致：指纹失效时钩子已不能有效否决，放行即等于让 send_message 裸奔。
+          if (hookMsg.includes('指纹已失效')) {
+            // 第29条：发送类工具不依赖插件钩子的结论，钩子失效时放行比全拦更安全——
+            // 全拦的后果是机器人一句话都说不出去，且没有任何自愈路径（沿用旧实例永久失效）。
+            if (SEND_TOOLS.has(name)) {
+              degradedHooks.push(String(hookMsg).slice(0, 120));
+              log.warn?.(`[runner] before-tool hook 指纹失效，${name} 剥离该钩子后放行（插件降级，建议重启）：${hookMsg}`);
+              continue;
+            }
+            log.warn?.(`[runner] before-tool hook 指纹失效，按 fail-closed 拒绝 ${name}：${hookMsg}`);
+            blocked = { block: true, reason: '插件钩子指纹已失效（疑似热重载窗口），本次调用未执行' };
+            break;
+          }
+          log.error?.(`[runner] before-tool hook 异常：${err?.message}`);
+        }
         finally { clearTimeout(timer); }
       }
       let resultText;
@@ -415,6 +482,8 @@ export async function runAgent({
             ? {...execContext,signal:AbortSignal.any([signal,execContext?.signal,proposalLease.signal].filter(Boolean))}
             : execContext;
           let r = await invokeTool(name, args, toolContext);
+          // 外层壳上的 dedupedFps 在下面解包时会被丢掉，先留好；它是判断「连续撞同一句」的唯一依据。
+          const rawDedupedFps = Array.isArray(r?.dedupedFps) ? r.dedupedFps : (Array.isArray(r?.result?.dedupedFps) ? r.result.dedupedFps : null);
           // registry 包一层执行结果；捆绑工具自身也有业务 ok/result，兼容直接注入调用。
           if (r?.ok && r.result && typeof r.result === 'object' && typeof r.result.ok === 'boolean') r = r.result;
           const toolSent = r?.sent ?? r?.result?.sent;
@@ -427,7 +496,11 @@ export async function runAgent({
           if (r.ok) {
             toolOk = true;
             // 发送守卫判为重复内容：本轮不会再发出去，继续纠只会反复撞墙。
-            if (name === 'send_message' && (r.deduped === true || r.result?.deduped === true)) dedupedSend = true;
+            if (name === 'send_message' && (r.deduped === true || r.result?.deduped === true)) {
+              dedupedSend = true;
+              everDeduped = true;
+              if (rawDedupedFps?.length) batchDedupedFps.push(...rawDedupedFps);
+            }
             endTurnRequested = name === 'send_message' && (r.result?.endTurn === true || r.endTurn === true);
             // 业务对象也可直接返回 {ok:true,text:...}，不能将其压成空的成功标记。
             // mediaParts 独立补发到 user 消息，不混入 tool 文本。
@@ -487,11 +560,36 @@ export async function runAgent({
     // (including plain-text queries) must still reach the agent. Other tools
     // cannot claim this shortcut, even if the model marked the send as final.
     const needsFinalization = keepFinalizationRound();
-    if (dedupedSend && allSent().length === 0) {
-      // 模型已被纠正到调用 send_message，但内容撞上复读守卫；沉默是正确结果，
-      // 不能继续用“再发一次”的纠正把轮次烧光。
-      finishReason = '内容与近期发言重复，已拦下';
-      break;
+    if (dedupedSend) {
+      // 只撞一次去重很常见：A2 被拦、A3 模型自己换说法或调 finish，实测 17 例里 10 例这样自愈。
+      // 真正坏掉的是连续两轮撞同一句——第二层守卫窗口 15 分钟，同一句话在窗口内再发必然还被拦，
+      // 继续轮只会在原地转圈（实测 3 例跑满 12 轮、白烧 30+ 次调用）。只有「本轮一条新的都没发出去」
+      // 才算卡住：某一轮既发了新内容又顺手撞了去重，说明它还在往前走，不能计数。
+      const sentNothingNew = allSent().length === beforeSent;
+      const sameAsLast = sentNothingNew && prevDedupedFps && batchDedupedFps.length
+        && batchDedupedFps.length === prevDedupedFps.length
+        && batchDedupedFps.every((fp) => prevDedupedFps.includes(fp));
+      if (sameAsLast) {
+        finishReason = allSent().length === 0
+          ? '内容与近期发言重复，已拦下'
+          : '后续内容与刚发过的重复，已停止续写';
+        if (allSent().length === 0) noreplyCause = 'deduped';
+        log.info?.(`[runner] ${session?.id ?? ''} 连续两轮撞同一句去重，停止续写（已发出 ${allSent().length} 条）`);
+        break;
+      }
+      if (sentNothingNew) {
+        if (batchDedupedFps.length) prevDedupedFps = [...batchDedupedFps];
+        else if (allSent().length === 0) {
+          // 拿不到指纹（老 SDK 直接调 sendTextBatch）时退回原判断：一条都没发出去，沉默是正确结果。
+          finishReason = '内容与近期发言重复，已拦下';
+          noreplyCause = 'deduped';
+          break;
+        } else prevDedupedFps = null;
+      } else {
+        prevDedupedFps = null;
+      }
+    } else {
+      prevDedupedFps = null;
     }
     if (endAfterBatch && batchOk && batchResults.every(row => row.name === 'send_message')
       && mediaParts.length === 0 && !canceled() && !needsFinalization) {
@@ -505,7 +603,23 @@ export async function runAgent({
       finishReason = allSent().length ? '已纠正发送工具调用' : '回复纠正后仍未发送';
       break;
     }
-    if (round === maxRounds - 1) { finishReason = 'max_rounds'; }
+    // 第28条 工具错误熔断：同一工具同一错误连续两次，模型无法自救，继续轮只会空转。
+    // 放在各条正常收尾之后、max_rounds 打标之前，保证已发出去的、已正常结束的都不会被它截胡。
+    const errRow = batchResults.find((row) => row.isError && row.content) ?? null;
+    if (errRow) {
+      const same = lastToolError && lastToolError.name === errRow.name && lastToolError.text === errRow.content;
+      lastToolError = { name: errRow.name, text: errRow.content, times: same ? lastToolError.times + 1 : 1 };
+      if (lastToolError.times >= 2) {
+        finishReason = '工具错误连续重复，已停止重试';
+        if (!allSent().length) noreplyCause = 'tool-error-loop';
+        log.warn?.(`[runner] ${session?.id ?? ''} 工具 ${errRow.name} 连续 ${lastToolError.times} 轮返回同一错误，熔断收尾（已发出 ${allSent().length} 条）：${String(errRow.content).slice(0, 80)}`);
+        break;
+      }
+    } else if (batchOk) {
+      lastToolError = null;
+    }
+    // 只有「一句都没发出去」才算未回复成因；发了话只是轮次用尽，不属于 noreply。
+    if (round === maxRounds - 1) { finishReason = 'max_rounds'; if (!allSent().length) noreplyCause = noreplyCause ?? 'max-rounds'; }
     } finally {
       try {inlineLease?.dispose?.();} catch(error) {log.warn?.(`[runner] inline lease 清理失败：${error?.message??error}`);}
       try {rescueLease?.dispose?.();} catch(error) {log.warn?.(`[runner] reply lease 清理失败：${error?.message??error}`);}
@@ -517,5 +631,16 @@ export async function runAgent({
   const finalSent = allSent();
   canceled();
   publish();
-  return { sent: finalSent, rounds, usage, finishReason, messages: messages.map((m) => ({ ...m, ...metadata.get(m) })), activeStep: operation?.sample() ?? null, error: lastError };
+  // 未回复成因兜底：deduped / max-rounds 已在具体分支标过；这里只补"真沉默"与"仅情绪标记"。
+  // 判据取模型原始响应 res.raw（llm.js:549 存的就是上游 data），而不是钩子处理后的正文——
+  // affinity 的 after-response 会把 [aff:xx] 就地删掉（plugins/affinity/index.js:941），
+  // 处理后再看只会是空串，分不出"本来就没写"和"写了标记被吃掉"。
+  if (!finalSent.length && !noreplyCause) {
+    // 判据来自钩子之前的原文快照（sawAffixOnly/sawPlainText），不看 res.raw：
+    // raw 与 message 同引用，钩子删标记后两边都是空串，事后读只会一律判成 silent。
+    // deduped 优先：模型撞去重后自己调 finish 时本轮 dedupedSend 已复位，靠 everDeduped 记住。
+    if (everDeduped) noreplyCause = 'deduped';
+    else noreplyCause = sawAffixOnly && !sawPlainText ? 'affix-only' : 'silent';
+  }
+  return { sent: finalSent, rounds, usage, finishReason, noreplyCause, degradedHooks: degradedHooks.length ? degradedHooks : undefined, messages: messages.map((m) => ({ ...m, ...metadata.get(m) })), activeStep: operation?.sample() ?? null, error: lastError };
 }

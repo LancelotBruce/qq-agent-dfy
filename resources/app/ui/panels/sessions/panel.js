@@ -18,6 +18,17 @@ const {renderSessionTrace}=sessionTrace;
 const renderStreamingStep=typeof sessionTrace.renderStreamingStep==='function'?sessionTrace.renderStreamingStep:renderSessionTrace;
 const list=$('#list'),detail=$('#detail'),labels={waiting:'等待中',running:'运行中',done:'已回复',noreply:'未回复',error:'失败',aborted:'已中止'};
 let selected=null,rendered=null,listVersion=0,detailVersion=0,items=[],shown=100,initialized=false,activity=null,leaving=false;
+// 第 20 条 L5：stall/hard-limit 的会话级标记。按 sessionId（同一个 chatKey 可能有多个会话），
+// 持久化真值取 finishReason；SSE 到达时先打标，随后 load() 用落盘值对齐。
+const STALL_FINISH={session_stall:'stall',session_hard_limit:'hard-limit'},STALL_SSE={'session-stall':'stall','session-hard-limit':'hard-limit'};
+const stalled=new Map();
+function markStalled(entry,info){
+  const on=!!info;
+  if(on){if(entry.item.dataset.stalled!=='true')entry.item.dataset.stalled='true';}
+  else if(entry.item.dataset.stalled!==undefined)delete entry.item.dataset.stalled;
+  entry.stall.hidden=!on;
+  if(on){const label=info.kind==='hard-limit'?'硬上限':'停滞';if(entry.stall.textContent!==label)entry.stall.textContent=label;const title=info.reason||label;if(entry.stall.title!==title)entry.stall.title=title;}
+}
 const detailReads=new Map();
 let currentDetail=null;const pendingDeltas=[];let pendingBytes=0;
 function streamEvent(payload){
@@ -58,12 +69,12 @@ function updateRowProgress(entry,session){
 function selectRows(){for(const [id,entry]of sessionRows){if(entry.item.classList.contains('selected')!==(id===selected))entry.item.classList.toggle('selected',id===selected);entry.open.setAttribute('aria-current',String(id===selected));}}
 function sessionRow(id){
   const item=row('',''),actions=document.createElement('div');actions.className='actions session-row-actions';actions.hidden=true;item.dataset.session=id;
-  const title=item.querySelector('strong'),summary=item.querySelector('.muted'),heading=document.createElement('div'),titleText=document.createElement('span'),status=document.createElement('span'),chatName=document.createElement('span'),info=document.createElement('span'),cache=document.createElement('span'),metrics=document.createElement('span');
-  heading.className='session-row-title';titleText.className='session-title-text';status.className='session-state-label';chatName.className='session-chat-name';cache.className='session-cache cache-rate';
-  metrics.className='session-row-metrics';cache.title='缓存命中率';metrics.append(status,cache);
+  const title=item.querySelector('strong'),summary=item.querySelector('.muted'),heading=document.createElement('div'),titleText=document.createElement('span'),status=document.createElement('span'),chatName=document.createElement('span'),info=document.createElement('span'),cache=document.createElement('span'),metrics=document.createElement('span'),stall=document.createElement('span');
+  heading.className='session-row-title';titleText.className='session-title-text';status.className='session-state-label';chatName.className='session-chat-name';cache.className='session-cache cache-rate';stall.className='session-stall-badge';stall.hidden=true;
+  metrics.className='session-row-metrics';cache.title='缓存命中率';metrics.append(stall,status,cache);
   title.replaceWith(heading);heading.append(actions,titleText);titleText.append(title,chatName);summary.replaceChildren(info,document.createTextNode(' · '),metrics);
   const open=selectableRow(item,()=>{$('#follow').checked=false;void show(id);selectRows();});
-  const entry={item,title,titleText,summary,status,chatName,info,cache,actions,open,retry:null,abort:null,wait:null,phase:null};
+  const entry={item,title,titleText,summary,status,chatName,info,cache,stall,actions,open,retry:null,abort:null,wait:null,phase:null};
   item.addEventListener('click',event=>{if(!event.target.closest('button')){$('#follow').checked=false;void show(id);selectRows();}});
   sessionRows.set(id,entry);return entry;
 }
@@ -75,8 +86,13 @@ function renderList(){
   const context=$('#list-context');setHidden(context,!chat);setText(context,chat?formatSessionChat(items.find(s=>s.chatKey===chat&&s.chatName)||{chatKey:chat}):'');
   const next=[],live=new Set(filtered.slice(0,shown).map(session=>session.id));
   for(const [id,entry]of sessionRows)if(!live.has(id)){entry.item.remove();sessionRows.delete(id);}
+  // 落盘值是真值：SSE 先打标、load 后对齐；重试清掉 finishReason 后自动撤标。
+  const byId=new Map(items.map(session=>[session.id,session]));
+  for(const [id,info]of stalled){const kind=STALL_FINISH[byId.get(id)?.finishReason];if(kind===info.kind)stalled.set(id,{kind,reason:info.reason});else if(kind)stalled.set(id,{kind});else stalled.delete(id);}
+  for(const session of items){const kind=STALL_FINISH[session.finishReason];if(kind&&!stalled.has(session.id))stalled.set(session.id,{kind});}
   for(const session of filtered.slice(0,shown)){
     const entry=sessionRows.get(session.id)||sessionRow(session.id),item=entry.item;
+    markStalled(entry,stalled.get(session.id));
     const retryable=session.kind!=='outbound'&&['error','aborted','noreply'].includes(session.status)&&!session.sent?.length;
     for(const [key,label,suffix,visible]of [['retry',['aborted','noreply'].includes(session.status)?'继续':'重试','retry',retryable],['abort','中止','abort',session.kind!=='outbound'&&['waiting','running'].includes(session.status)]]){
       if(visible){entry[key]??=button(label,async()=>{await request('POST',`/api/sessions/${encodeURIComponent(session.id)}/${suffix}`);await load();if(suffix==='abort'&&items.some(s=>s.id===session.id)){$('#follow').checked=false;await show(session.id,{refresh:selected===session.id});}});if(entry[key].parentNode!==entry.actions)entry.actions.append(entry[key]);}
@@ -152,5 +168,9 @@ const eventReads=createSessionEvents({run:async({ids,follow,followId})=>{
   if(follow&&$('#follow').checked){const pending=items.find(s=>s.id===followId&&['waiting','running'].includes(s.status))||items.find(s=>['waiting','running'].includes(s.status));if(pending&&pending.id!==selected){void show(pending.id);return;}}
   if(id&&selected===id&&version===detailVersion&&(ids.has('*')||ids.has(id)))void show(id,{refresh:true});
 }});
-onShellEvent((name,payload)=>{if(name==='session-delta'){streamEvent(payload);return;}if(name==='status'&&payload?.modelCatalogUpdated){eventReads.push('*');return;}if(name==='hello'){activity?.heartbeat?.(true);return;}if(!name.startsWith('session-'))return;const id=payload?.sessionId??payload?.id;if(['done','noreply','error','aborted','deleted','discarded'].includes(payload?.status)){++listVersion;if(!id||id===selected)++detailVersion;}if(id===selected&&['deleted','discarded'].includes(payload?.status)){navigation.touch();selected=rendered=null;++detailVersion;text(detail,'会话已移除');}eventReads.push(id,{follow:!!id&&['waiting','running'].includes(payload?.status)});});onLeave(()=>eventReads.dispose());void load();
+onShellEvent((name,payload)=>{if(name==='session-delta'){streamEvent(payload);return;}if(name==='status'&&payload?.modelCatalogUpdated){eventReads.push('*');return;}if(name==='hello'){activity?.heartbeat?.(true);return;}if(!name.startsWith('session-'))return;const id=payload?.sessionId??payload?.id;
+  // stall/hard-limit 的 emit 紧跟 session.end（finish 先落盘），不能靠 session-end 清标；
+  // 此处先打标，load() 回来后按 finishReason 对齐，重试清空 finishReason 时自动撤标。
+  if(STALL_SSE[name]&&typeof id==='string'){stalled.set(id,{kind:STALL_SSE[name],reason:payload?.reason||''});const entry=sessionRows.get(id);if(entry)markStalled(entry,stalled.get(id));}
+  if(['done','noreply','error','aborted','deleted','discarded'].includes(payload?.status)){++listVersion;if(!id||id===selected)++detailVersion;}if(id===selected&&['deleted','discarded'].includes(payload?.status)){navigation.touch();selected=rendered=null;++detailVersion;text(detail,'会话已移除');}eventReads.push(id,{follow:!!id&&['waiting','running'].includes(payload?.status)});});onLeave(()=>eventReads.dispose());void load();
 activity=installSessionActivity({list,detail,getSessions:()=>items,refresh:reconcile});onLeave(()=>{leaving=true;activity.dispose();});

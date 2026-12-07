@@ -10,6 +10,7 @@ import {confirmAction} from '../ui.js';
 import {installDisposableDialog} from '../dialog-lifecycle.js';
 import {saveFeedback} from '../settings/auto-save.js';
 import {onShellEvent,exportRule,setRulesFocus} from '../panel-client.js';
+import {getRefreshInterval,onRefreshInterval} from '../refresh-policy.js';
 import {outgoing,canConnect,setConnection,insertNode,removeNode,explicitConnections,linkTargets,addConnection,disconnect} from './management-graph.js';
 import {mountManagementCanvas} from './management-canvas.js';
 import {createNodeLibrary} from './management-library.js';
@@ -192,8 +193,14 @@ export function mountManagement({host,read,write,request,flush=async()=>{},initi
   async function loadGroups(){if(groupsLoading||disposed)return;groupsLoading=true;try{const data=await request('GET','/api/management/groups');if(disposed)return;groups=data.groups;groupsLoaded=true;if(root.querySelector('input:focus,textarea:focus,select:focus'))pendingGroups=true;else render();}catch(error){if(!disposed)saveFeedback('error',error.message);}finally{groupsLoading=false;}}
   root.addEventListener('focusout',()=>queueMicrotask(()=>{if(!disposed&&pendingGroups&&!root.querySelector('input:focus,textarea:focus,select:focus')){pendingGroups=false;render();}}));
   void (initialData?Promise.resolve(initialData):request('GET','/api/management')).then(data=>{if(disposed)return;catalog=data.catalog;botId=data.selfId??'10000';loaded=true;render();void refreshLogs();}).catch(error=>{if(!disposed){notice.hidden=false;notice.textContent=error.message;}});
-  let logFlight=null;const liveLogs=()=>{if(!logs.open||logFlight)return;logFlight=refreshLogs().finally(()=>{logFlight=null;});};const offEvents=onShellEvent(name=>{if(['management-update','hello'].includes(name))liveLogs();});const timer=setInterval(liveLogs,15000);logs.addEventListener('toggle',()=>{if(logs.open)void refreshLogs();});
-  return {snapshot:()=>({selected,nodeId,views:[...views]}),dispose(){disposed=true;scopeChoice?.dispose();canvas?.dispose();clearInterval(timer);offEvents();dialogLife?.close();if(root.matches(':popover-open'))root.hidePopover();root.removeAttribute('popover');if(root.classList.contains('management-focus'))void setRulesFocus(false).catch(()=>{});root.classList.remove('management-focus');}};
+  let logFlight=null;const liveLogs=()=>{if(!logs.open||logFlight)return;logFlight=refreshLogs().finally(()=>{logFlight=null;});};const offEvents=onShellEvent(name=>{if(['management-update','hello'].includes(name))liveLogs();});
+  // 原来写死 15s：config.json 里的 ui.refreshMs 对面板没有任何效果。改成读统一策略，
+  // 并在宿主推送 refresh-policy 时重建定时器（这是 onRefreshInterval 的第一个消费者）。
+  const armLogTimer=interval=>setInterval(liveLogs,interval);
+  let timer=armLogTimer(getRefreshInterval());
+  const offInterval=onRefreshInterval(interval=>{clearInterval(timer);timer=armLogTimer(interval);});
+  logs.addEventListener('toggle',()=>{if(logs.open)void refreshLogs();});
+  return {snapshot:()=>({selected,nodeId,views:[...views]}),dispose(){disposed=true;scopeChoice?.dispose();canvas?.dispose();clearInterval(timer);offInterval();offEvents();dialogLife?.close();if(root.matches(':popover-open'))root.hidePopover();root.removeAttribute('popover');if(root.classList.contains('management-focus'))void setRulesFocus(false).catch(()=>{});root.classList.remove('management-focus');}};
 }
 
 

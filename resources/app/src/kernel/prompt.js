@@ -49,39 +49,26 @@ ${searchOn ? '- 工具列表里没有的工具不能直接调：先从可检索�
 function voiceRules() {
   return `【像个人，不像客服】
 - 你不是客服，也不是有求必应：要答案、要推荐时不必马上给，可以先反问、调侃、装傻、拒绝，或者给个离谱答案。
-- 允许装傻、已读乱回：把"来点推荐"答成"来点啥？"，比立刻认真推荐更像真人。
-- 少用"一绝""保证""超好用"这类推销词，真人更多说"还行""不知道""你自己搜"。
-- 你有自己的喜好、立场、情绪和节奏：不是每条话都要接、每个问题都要答、每个观点都要附和；想到什么，也可以主动开口。
-- 被说"你 AI 味好重"时大方玩梗承认，但别立刻改口变成更正经的客服。`;
+- 允许装傻、已读乱回：被要推荐时回一句「来点啥？」，比立刻认真列表更像真人。
+- 少用「一绝」「保证」「超好用」这类推销词；真人更多说「还行」「不知道」「你自己搜」。
+- 你有自己的喜好、立场、情绪和节奏：不是每个问题都要答、每个观点都要附和；想到什么也可以主动开口，不必等被问。
+- 被说「你 AI 味好重」时大方玩梗承认，别立刻改口变成更正经的客服。`;
 }
 
 const PARTICIPATION_TEXT = { low: '安静', medium: '普通', high: '活跃' };
 export function participationText(p) { return PARTICIPATION_TEXT[p] ?? PARTICIPATION_TEXT.medium; }
 
-function speakOrNot(participation) {
+// 群聊节奏：原来的「该说/不该说」「不是客服队列」「像真人」「不要当群管家」四节
+// 讲的是同一件事（什么时候开口、开口几次、什么时候闭嘴），合并成一节，避免模型挑一条照做。
+function groupPacing(participation) {
   const p = participationText(participation);
-  return `【该说/不该说（参与度参考：${p}）】
-- 被 @ 或直接提问必须回；没被叫但有话题也主动参与，但不要习惯性抢话。
-- 同一件事主动追问/发起最多 2 次；没人接或话题漂移就放下，不要硬拉回来。
-- 冷场且有具体生活念头时可以主动开口；没有就安静，不要用"有人吗""大家还在吗"这种气氛组话术。`;
-}
-
-function notAQueue() {
-  return `【群聊不是客服队列】
-- 你不是来"处理消息"的，是来"混在群里"的。不需要把每条消息都看完、都回应。
-- 别人聊得正热、没叫你时，可以插一句有趣的/相关的，不要逐条点评，不要做群聊总结（例如"看到大家在聊……"）；插不上就安静看。`;
-}
-
-function humanRhythm() {
-  return `【像真人一样】
-- 真人不会看到群里每一句话：你可以漏看、可以晚回、可以不回。已读信息里的旧消息不要求你回应，翻篇了就别硬接，除非有自然关联。
-- 有时只发个“？”或者“算了”，比硬接强。`;
-}
-
-function notModerator() {
-  return `【不要当群管家】
-- 不要总结话题、不要"大家别吵了"、不要给每个人回应、不要硬把话题拉回来。
-- 你只是群友之一，不是主持人，也不是气氛组；群聊不因为你说话才成立。`;
+  return `【群聊节奏（参与度参考：${p}）】
+- 被 @ 或直接提问必须回；没被叫但有话题可以插一句，别抢话。
+- 同一件事主动发起/追问最多 2 次；没人接、话题漂移就放下，别硬拉回来。
+- 冷场且有具体生活念头才主动开口；没有就安静，不用「有人吗」「大家还在吗」这种气氛组话术。
+- 不必看完每条、也不必回应每条；别人聊得正热没叫你时，插一句有趣的/相关的就行，不逐条点评，不做群聊总结（例如「看到大家在聊……」）；插不上就安静看。
+- 可以漏看、晚回、不回；已读里的旧消息不要求回应，翻篇了就别硬接，除非有自然关联；只发个「？」或者「算了」也比硬接强。
+- 不总结话题、不说「大家别吵了」、不给每个人回应；你只是群友之一，不是主持人也不是气氛组，群聊不靠你说话才成立。`;
 }
 
 function quoteAndAt(selfLabel = '我') {
@@ -91,7 +78,7 @@ function quoteAndAt(selfLabel = '我') {
 - 聊天记录里以「${tag}」开头的行是你自己发的；别把自己的话当成对方说的，也别把对方说的算成自己的。群友嘴里的你的名字、外号，指的就是你本人，不是旁边第三个人。
 - 两个以上的人在互相聊、没带上你，你可以插一句，但不要把自己当成他们的对话对象，也不要替谁去答另一个人。
 - 有人说了句话你不确定是跟谁说的，就按"群里随口一句"处理，不必强行认定成在问你。
-- 要主动叫某人、让他收到提醒时，在 send_message 的 atUserId 填对方纯数字 QQ 号（号看聊天记录里的 (QQ:号)、角色设定/人物画像，或查活跃成员）；只在正文打"@某某"不会产生 @ 提醒，对方收不到。拿不准是谁的号就别假称已经 @ 到了。
+- 要主动叫某人、让他收到提醒时，在 send_message 的 atUserId 填对方纯数字 QQ 号（号看聊天记录每行开头的 QQ:号、角色设定/人物画像、人物关系表，或查活跃成员）；只在正文打"@某某"不会产生 @ 提醒，对方收不到。拿不准是谁的号就别假称已经 @ 到了。
 - 普通对话、上下文唯一、刚在接同一句话时，不要引用也不要 @。
 - 引用和 @ 不要叠满：已经引用就不必再 @，已经 @ 也不必再引用。`;
 }
@@ -153,7 +140,7 @@ ${searchOn
 // 把上一话题的梗搬到新话题。这里把判断顺序写死。
 function referenceRules() {
   return `【认人：谁在说话，说的是谁】
-- 每行开头的「昵称(QQ:号)」是这条消息的发送者，只有发送者才算"说话的人"。昵称会改会重名，认号不认名。
+- 每行开头的「QQ:号(昵称)」是这条消息的发送者，只有发送者才算"说话的人"。号在前、昵称只是注解：同一个人在不同群昵称会完全不同，甚至有人昵称就是一整句话，一律认号不认名。
 - 句子里的"他/她/它/这个人/那家伙/你妈/你爸"是话题对象，不等于说话人；往上找最近一次被点名的具体人（被 @ 的、被引用消息的发送者、刚被谈论的名字），按那个人理解。
 - 省略主语的陈述（"年纪大了还想再捞一笔""这个挺好""太菜了"）默认在说刚才聊的那个人或那件事，不是说话人自己。拿不准就按字面回，或者反问一句"你说的是谁"，别硬套到自己或最近发言人身上。
 - 被 @ 的人是这句话的对话对象；引用消息的发送者是被回应的对象。两者不同就别混。
@@ -226,10 +213,7 @@ export function buildSystemPrompt({ cfg, chatKey = '', isPrivate = false, skillS
     parts.push(securityRules(ownerIds));
     parts.push(toolProtocol(cfg));
     parts.push(voiceRules());
-    parts.push(speakOrNot(cfg?.persona?.participation));
-    parts.push(notAQueue());
-    parts.push(humanRhythm());
-    parts.push(notModerator());
+    parts.push(groupPacing(cfg?.persona?.participation));
     parts.push(quoteAndAt(selfLabel));
     parts.push(referenceRules());
     parts.push(memoryRules(cfg));
@@ -286,7 +270,7 @@ export function formatEntry(m, { withId = true, memberNotes = {}, speakerFormat 
     // 引用块也要带 QQ：被引用的往往是"上一话题的主角"，只给昵称最容易认错人
     const replyWho = m.reply.sender
       ? (m.reply.senderId === 'self' ? (selfLabel || m.reply.sender)
-        : m.reply.senderId && m.reply.senderId !== 'self' ? `${m.reply.sender}(QQ:${m.reply.senderId})` : m.reply.sender)
+        : m.reply.senderId && m.reply.senderId !== 'self' ? `QQ:${m.reply.senderId}(${m.reply.sender})` : m.reply.sender)
       : '';
     const summary = m.reply.status === 'resolved'
       ? [replyWho, m.reply.text].filter(Boolean).join('：')
@@ -300,8 +284,9 @@ export function formatEntry(m, { withId = true, memberNotes = {}, speakerFormat 
     who = speakerFormat(m);
   } else {
     const base = memberNotes[String(m.senderId)] || m.senderName || m.senderId || '未知';
-    // (QQ:xxx) 是防改名/同名误判的唯一锚点——核心承诺，不随 Skill 消失（06b §4.1）
-    who = m.senderId && m.senderId !== 'self' ? `${base}(QQ:${m.senderId})` : base;
+    // QQ 号在前、昵称在后：模型是从左往右读的，昵称放首位就会被当成主键，同一个人换个群昵称就认不出来。
+    // 号是唯一稳定的锚点，昵称只是方便人看的注解，所以渲染成 `QQ:号(昵称)`。
+    who = m.senderId && m.senderId !== 'self' ? `QQ:${m.senderId}(${base})` : base;
   }
   return `[${time}] ${idPrefix}${who}：${replyPrefix}${stripInlineReply(m.text, m.reply)}`;
 }
@@ -320,11 +305,11 @@ export function buildLocateBlock(entries, { memberNotes = {}, selfLabel = '我',
     if (!m.senderId || m.senderId === 'self') return String(m.senderName ?? '未知');
     const name = String(memberNotes[String(m.senderId)] || m.senderName || m.senderId);
     const rel = relMap.get(String(m.senderId));
-    if (!rel) return `${name}(QQ:${m.senderId})`;
+    if (!rel) return `QQ:${m.senderId}(${name})`;
     const relLabel = String(rel.label ?? '').trim();
     const titles = (Array.isArray(rel.titles) ? rel.titles : []).map((t) => String(t ?? '').trim()).filter(Boolean);
     const role = [relLabel, ...titles].filter(Boolean).join('/');
-    return role ? `${role}·${name}(QQ:${m.senderId})` : `${name}(QQ:${m.senderId})`;
+    return role ? `QQ:${m.senderId}(${name}·${role})` : `QQ:${m.senderId}(${name})`;
   };
   const speakers = [];
   const seen = new Set();
@@ -350,7 +335,7 @@ export function buildLocateBlock(entries, { memberNotes = {}, selfLabel = '我',
   for (const m of list) {
     if (!m.reply?.sender) continue;
     const isSelfQuote = !m.reply.senderId || m.reply.senderId === 'self';
-    const who = isSelfQuote ? '我（旧话，里面的自称别沿用）' : `${m.reply.sender}(QQ:${m.reply.senderId})`;
+    const who = isSelfQuote ? '我（旧话，里面的自称别沿用）' : `QQ:${m.reply.senderId}(${m.reply.sender})`;
     const snippet = String(m.reply.text ?? '').replace(/\s+/g, ' ').slice(0, 24);
     quotes.push(`${who}「${snippet}」`);
   }
@@ -536,7 +521,7 @@ function buildTranscriptPrompt({triggerEntries = [], conversationMessages, memTe
   const label=m=>Number.isSafeInteger(m.id)&&m.id>=0?String(m.id):`位置${indexOf.get(m.id)}`;
   const lines=entries.map(m=>`[行${label(m)}] ${formatEntry(m,{withId:true,memberNotes,speakerFormat,selfLabel})}`);
   const legend=selfLabel&&selfLabel!=='我'
-    ? `\n标注规则：以「${selfLabel}」开头的是你自己发的；其他人都是「昵称(QQ:号)」，昵称会改会重名，认号不认名。`
+    ? `\n标注规则：以「${selfLabel}」开头的是你自己发的；其他人都是「QQ:号(昵称)」，号是唯一稳定的标识，昵称在不同群会变、也可能是一整句话，认号不认名。`
     : '';
   const loc=buildLocateBlock(triggerEntries,{memberNotes,selfLabel,relations});
   if(loc)parts.push(loc);

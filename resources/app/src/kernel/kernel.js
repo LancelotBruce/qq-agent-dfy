@@ -9,6 +9,8 @@ import { createMemberCommandAccess } from './plugin-command-members.js';
 import { resolveRequestApiKey } from './llm.js';
 import { createCompositionLifecycle } from './composition-lifecycle.js';
 import { createResetGuards } from './reset-guards.js';
+import { createReplyStats } from './reply-stats.js';
+import { createProgressStore } from './progress.js';
 import { defaultComponents } from '../../bundled/runtime-defaults/components.js';
 import { applicationVersion } from '../update/layout.js';
 import { serviceNetworkPolicy } from './service-network.js';
@@ -104,6 +106,10 @@ export function createKernel({
   }
   const bus = construct('runtime.bus', { log });
   log.setBus?.(bus);
+  // 第18条/未完成清单第4项：消费 send.js 的 reply.dropped / reply.corrected 内部事件，
+  // 累计计数挂到 /api/status；此前零订阅导致 emit 空转、「引用错对象」无法按天验收。
+  const replyStats = createReplyStats({ bus, log });
+  lifecycle.onStop(() => replyStats.dispose());
   // A launch override belongs to this process, never to the persisted defaults.
   // Match HTTP's port contract: 0 requests a system-assigned port.
   const portOverride = String(env.QQ_AGENT_PORT ?? '').trim();
@@ -265,8 +271,10 @@ export function createKernel({
     return response;
   }
   const sdk = construct('runtime.sdk', { config, permissions, facets, bus, loaderOf: () => loader, resolveProvider: (name) => services?.get(name) });
+  // 插件工作进度：宿主独占写入口，插件经 ctx.progress 报节点，面板经 /api/progress 读。
+  const progressStore = createProgressStore({ dataDir, log });
   const loader = construct('runtime.plugins', {
-    log, bus, appRoot, extensionRoot, runtimeCacheRoot:runtimeCacheRoot??path.join(dataDir,'extension-cache'), sharedExtensions:()=>sharedExtensions, registry, capabilityRegistry: capability, permissions, scheduler, storage, config, secretProtector,
+    log, bus, appRoot, extensionRoot, runtimeCacheRoot:runtimeCacheRoot??path.join(dataDir,'extension-cache'), sharedExtensions:()=>sharedExtensions, registry, capabilityRegistry: capability, permissions, scheduler, storage, config, secretProtector, progress: progressStore,
     sdkHost: { ...sdk, send: (chatKey, segments, options) => send.sendSegments(chatKey, segments, options), fetch: publicFetch,
       emit(name, payload, { entry, bundled }) {
         if (!bundled || entry.suspended || entry.controller.signal.aborted || name !== 'blocklist-sync') throw new Error('事件发布超出公共接口范围');
@@ -485,7 +493,7 @@ export function createKernel({
   // removed rather than left behind as unreachable first-match shadows: maintaining both
   // tables lets registration order silently change public DTOs and bypass new side effects.
   const consoleRouteContext = {
-    config, sessions, store, memory, loader, orchestrator, log, bus, capability, registry, permissions, priceUpdates,syncAppearance,appUpdate,desktopBrowser,
+    config, sessions, store, memory, loader, orchestrator, log, bus, replyStats, capability, registry, permissions, priceUpdates,syncAppearance,appUpdate,desktopBrowser,
     serviceLeaseOf, globalBlocklistOf,
     settingsSaveIdentity: () => {
       const settings = panelAdapters.listPanels().find(panel => panel.id === 'settings');

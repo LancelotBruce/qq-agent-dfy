@@ -21,7 +21,7 @@ export default {
           texts: { type: ['string', 'array'], description: '旧调用兼容参数；新调用请传 messages' },
           endTurn: { type: 'boolean', description: '全部发送成功后结束本轮；默认 false' },
           atUserId: { type: 'string', description: '要 @ 的对方纯数字 QQ 号；填了才会真的 @ 到，留空不 @；只在正文写 @ 不算（可省）' },
-          replyToMessageId: { type: 'string', description: '要引用的消息 id（可省）' },
+          replyToMessageId: { type: 'string', description: '要引用的消息 id：只能填本轮【未读信息】里那条消息的 #id；历史记录里的旧 #id 禁止拿来引用（可省）' },
         },
         required: [], // messages/texts 二选一，在执行时校验（兼容旧调用）
       },
@@ -33,7 +33,7 @@ export default {
           messages: { type: 'array', items: {type:'string',minLength:1}, minItems:1, description:'每项是一条完整消息；单条也用数组，例如 ["在的"]。不要 JSON.stringify 或把数组包成字符串。要展示 JSON 原文，将原文放在数组的一项中' },
           endTurn: { type:'boolean',description:'无待办时填 true 申请直接结束；还有记忆/提醒/后续操作则省略；需正常收尾时系统会提示' },
           atUserId: {type:'string',description:'要 @ 的对方纯数字 QQ 号；填了才会真的 @ 到，留空不 @；只在正文写 @ 不算，可省略'},
-          replyToMessageId: {type:'string',description:'要引用的消息 ID，可省略'},
+          replyToMessageId: {type:'string',description:'要引用的消息 ID：只能填本轮【未读信息】那条消息的 #id，禁止引用历史旧消息（可省略）'},
         },
         required: ['messages'], additionalProperties: false,
       },
@@ -48,9 +48,10 @@ export default {
         });
         c.session.sent = c.session.sent ?? [];
         c.session.sent.push(...(res.sent ?? []));
-        if (res.deduped) return { ok: true, result: { sent: [], failed: [], deduped: true, note: res.note ?? '内容重复，已跳过' } };
+        // dedupedFps 只用于上层判断「连续两轮撞同一句」，不进给模型看的 result，避免污染提示词。
+        if (res.deduped) return { ok: true, dedupedFps: res.dedupedFps, result: { sent: [], failed: [], deduped: true, note: res.note ?? '内容重复，已跳过' } };
         const endTurn = args.endTurn === true && res.ok !== false && res.sent?.length > 0 && !(res.failed?.length);
-        return { ok: res.ok !== false, error: res.failed?.[0]?.error, result: { sent: res.sent ?? [], failed: res.failed ?? [], deduped: false, note: res.note ?? null,
+        return { ok: res.ok !== false, error: res.failed?.[0]?.error, ...(res.dedupedFps?.length ? { dedupedFps: res.dedupedFps } : {}), result: { sent: res.sent ?? [], failed: res.failed ?? [], deduped: false, note: res.note ?? null,
           ...(endTurn ? {endTurn:true} : {}) } };
       },
     });

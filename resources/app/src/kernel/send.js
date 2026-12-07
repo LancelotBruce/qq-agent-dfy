@@ -166,8 +166,11 @@ export function createSendQueue({
   function resolveReplyTarget(chatKey, value) {
     if (value == null || value === '') return { ok: true, id: null };
     let entry = null;
-    try { entry = store?.findByMid?.(chatKey, value) ?? null; } catch { /* 存档异常按未命中处理 */ }
+    try { entry = store?.findByMid?.(chatKey, value, { replyTarget: true }) ?? null; } catch { /* 存档异常按未命中处理 */ }
     if (!entry || entry.recalled) return { ok: false, id: null, reason: 'target-not-in-session' };
+    // 第18条E：机器人自己的消息不是合法引用对象（人设契约：引用是回应对方）。
+    // 同轮内接自己上一句的场景由 store 的 30 分钟锚点窗放行，不在此列。
+    if (entry.self === true || entry.senderId === 'self') return { ok: false, id: null, reason: 'target-is-self' };
     // 命中但该条没有协议 mid（如 [拍一拍] 之类本地条目）：退回模型给的本地 id 会被
     // provider 当合法 QQ mid 原样发出，等于放行错引，故与未命中同待遇。
     if (entry.mid == null) return { ok: false, id: null, reason: 'target-has-no-protocol-mid' };
@@ -187,6 +190,7 @@ export function createSendQueue({
     const replyId = reply.ok ? reply.id : null;
     const sentResults = [];
     let skipped = 0;
+    const skippedFps = [], skippedTexts = [];
     for (let i = 0; i < segmentsList.length; i++) {
       let segs = segmentsList[i];
       const isLast = i === segmentsList.length - 1;
@@ -194,7 +198,14 @@ export function createSendQueue({
       try {
         checkAbort(signal);
         const fp = fingerprints[i];
-        if (fp && isDup(chatKey, fp)) { skipped += 1; continue; }
+        if (fp && isDup(chatKey, fp)) {
+          skipped += 1;
+          skippedFps.push(fp);
+          skippedTexts.push(segs.map((s) => s.text ?? `[${s.type}]`).join(''));
+          // 与第二层复读守卫（dropEchoes）保持一致：命中必须留痕，否则排查时看不见这一层在工作。
+          log.info?.(`[send] ${chatKey} 精确去重拦下 ${skippedFps.length} 条：${skippedTexts.slice(0, 2).join('｜')}`);
+          continue;
+        }
         rateCheck(chatKey);
         // 点名仅附在本批第一条实际发出的消息上，前面的重复条目可以被跳过。
         if (atUserId && sentResults.length === 0 && !segs.some((s) => s.type === 'at')) segs = [...segs, { type: 'at', id: String(atUserId) }];
@@ -222,7 +233,7 @@ export function createSendQueue({
         catch (err) { return { ok: false, sent: sentResults, failed: [{ index: i + 1, text: segmentsList[i + 1].map((s) => s.text ?? `[${s.type}]`).join(''), error: err.message }], aborted: true }; }
       }
     }
-    return { ok: true, sent: sentResults, failed: [], ...(skipped && !sentResults.length ? { deduped: true, note: '内容刚刚发送过，已静默跳过（防刷屏）' } : {}) };
+    return { ok: true, sent: sentResults, failed: [], ...(skipped && !sentResults.length ? { deduped: true, note: '内容刚刚发送过，已静默跳过（防刷屏）' } : {}), ...(skippedFps.length ? { dedupedFps: skippedFps } : {}) };
   }
 
   /** 归一化：去掉空白、标点、符号、表情，只留文字与数字，用来比较“是不是同一句”。 */

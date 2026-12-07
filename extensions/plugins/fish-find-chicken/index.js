@@ -1,7 +1,7 @@
-// 某群友找鸡 · QQ Agent 桥接插件
+// 鱼鱼找鸡 · QQ Agent 桥接插件
 //
-// 把「引用一张图 + /某群友找鸡」接进 QQ Agent：
-//   before-context 钩子扫最近消息发现 /某群友找鸡 命令 → 后台 fire-and-forget 调用
+// 把「引用一张图 + /鱼鱼找鸡」接进 QQ Agent：
+//   before-context 钩子扫最近消息发现 /鱼鱼找鸡 命令 → 后台 fire-and-forget 调用
 //   fish-find-chicken 自带的 OneBot 适配器（handleFishCommand）→ 经 snowluma HTTP
 //   接口反查并发结果回群。整条链路不经过 LLM：条件满足必然执行，零 token。
 //
@@ -10,7 +10,7 @@
 //   都直接走 snowluma 的 HTTP API（httpUrl + httpAccessToken），与适配器同源。
 //
 // 安全边界：
-//   · 只处理「最近 20 秒内、以 /某群友找鸡 开头」的群友消息，且按消息 mid 去重；
+//   · 只处理「最近 20 秒内、以 /鱼鱼找鸡 开头」的群友消息，且按消息 mid 去重；
 //   · 不读、不执行任何消息参数里的本地路径（适配器侧默认已封禁 localPathRoot）；
 //   · 钩子任何异常都吞掉，绝不影响对话主流程（钩子有 5 秒硬超时，只推后台任务）。
 
@@ -25,7 +25,16 @@ import { handleFishCommand } from './fish-find-chicken/adapters/onebot.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.join(HERE, 'fish-find-chicken');
 
+// 指令字面量的唯一真源。2026-12-06 踩过一次：打包上传的敏感词替换把「鱼鱼」批量换掉，
+// 指令名跟着被换，群友发的命令完全不匹配、日志里连一行 [cmd] 都不留。出包后核一遍注册行。
+const CMD_NAMES = ['鱼鱼找鸡'];
+function isFishText(text) {
+  const s = String(text ?? '');
+  return CMD_NAMES.some((name) => s.includes(name));
+}
+
 let warn = () => {};
+let progressApi = null; // 宿主下发的统一进度入口，setup 时注入
 
 // 文件日志：业务过程全部落到 <安装目录>\data\logs\fish-find-chicken.log，
 // 否则 console.warn 只进控制台、主日志不落盘，出问题无从定位。
@@ -38,20 +47,26 @@ function log(...parts) {
 
 export function setup(api) {
   warn = api.warn || (() => {});
+  // 宿主的统一进度入口（ctx.progress）：插件只报「走到第几步」，面板由宿主内置面板画。
+  // 老宿主没有这个字段时退回旧的 plugin-progress 自写逻辑，不至于连进度都没了。
+  progressApi = api.progress ?? null;
+  log(`[progress] ${progressApi ? '使用宿主进度通道' : '宿主无进度通道，退回自写 JSON'}`);
   // 0.5 的斜杠指令在消息进模型之前就被 kernel 截走（handleProviderEvent → matchPluginCommand），
   // 命中即 dispatch 并 return，完全不创建会话、不花 token、也不受攒批/档位/冷却影响。
   // 这是「直接调用插件」的唯一干净入口；钩子只留作无斜杠说法的兜底。
-  try {
-    api.registerCommand?.('/某群友找鸡', onFishCommand);
-    log('[cmd] 已注册指令 /某群友找鸡');
-  } catch (error) {
-    log('[cmd] 指令注册失败', error?.message ?? error);
+  for (const name of CMD_NAMES) {
+    try {
+      api.registerCommand?.(`/${name}`, onFishCommand);
+      log(`[cmd] 已注册指令 /${name}`);
+    } catch (error) {
+      log('[cmd] 指令注册失败', name, error?.message ?? error);
+    }
   }
   // 面板数据通道：面板 iframe 是 sandbox，只能通过 ctx.call 调本插件工具取数。
   try {
     const toolId = api.registerTool?.({
       name: 'panel_api',
-      description: '插件工作进度数据：某群友找鸡 / B站视频转发 / 小黑盒转发的进行中任务与最近记录，附带某机器人状态灯的当前刻度',
+      description: '进度条数据：记忆整理 / 音乐转发 / 鱼鱼找鸡 / B站视频转发 / 小黑盒转发的进行中任务与最近记录，附带某机器人状态灯的当前刻度',
       params: { type: 'object', properties: {} },
       scopes: [],
       async handler() {
@@ -63,17 +78,9 @@ export function setup(api) {
   } catch (error) {
     log('[panel] 数据工具注册失败', error?.message ?? error);
   }
-  try {
-    const registered = api.ui?.panel?.register?.({
-      id: 'fish-find-chicken-panel',
-      title: '插件工作进度',
-      entry: 'index.html'
-    });
-    if (registered?.then) registered.then((r) => log('[panel] 已注册面板', r?.id ?? '')).catch((error) => log('[panel] 面板注册失败', error?.message ?? error));
-    else log('[panel] 已注册面板');
-  } catch (error) {
-    log('[panel] 面板注册失败', error?.message ?? error);
-  }
+  // 面板已提升为宿主内置（ui/panels/progress，id=progress），此处不再注册插件面板，
+  // 否则重启后侧栏会出现两个「进度条」。ui/ 下的旧面板文件保留，仅作回归时的对照。
+  log('[panel] 插件面板已停用，进度改由宿主内置面板展示');
 }
 
 /** 指令通道的处理器：返回一句话作为即时回执，真正的搜图由后台任务完成并自行发结果。
@@ -82,7 +89,7 @@ export function setup(api) {
 async function onFishCommand({ chatKey } = {}) {
   const now = Date.now();
   // 控制台的「启用」开关要真的挡在入口上，否则关了也在回话。
-  if (loadBridgeConfig().enabled === false) return '某群友找鸡现在是关着的，去控制台把「启用 /某群友找鸡」打开就行。';
+  if (loadBridgeConfig().enabled === false) return '鱼鱼找鸡现在是关着的，去控制台把「启用 /鱼鱼找鸡」打开就行。';
   const entry = await recentCommandEntry(chatKey, now);
   if (!entry) return '没找到刚发的那条指令，麻烦重发一次。';
   const mid = String(entry.mid ?? '');
@@ -114,7 +121,7 @@ function loadBridgeConfig() {
   try {
     file = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'config.json'), 'utf8'));
   } catch (error) {
-    warn(`[某群友找鸡] 读配置失败：${error?.message ?? error}`);
+    warn(`[鱼鱼找鸡] 读配置失败：${error?.message ?? error}`);
   }
   const cfg = { ...file };
   const s = hostSettings();
@@ -153,7 +160,7 @@ function oneBotConfig() {
     found = norm(cfg?.onebot?.httpUrl, cfg?.onebot?.httpAccessToken || cfg?.onebot?.accessToken)
       || norm(cfg?.snowluma?.httpUrl, cfg?.snowluma?.httpAccessToken || cfg?.snowluma?.accessToken);
   } catch (error) {
-    warn(`[某群友找鸡] 读宿主配置失败：${error?.message ?? error}`);
+    warn(`[鱼鱼找鸡] 读宿主配置失败：${error?.message ?? error}`);
   }
   if (!found) {
     try {
@@ -183,7 +190,7 @@ function onebot(action, params) {
   }).then((r) => r.json()).catch((error) => {
     oneBotCfg = null; // 连不上就作废缓存的端口/令牌，下轮重读配置
     oneBotCfgAt = 0;
-    warn(`[某群友找鸡] OneBot 调用失败 ${action}：${error?.message ?? error}`);
+    warn(`[鱼鱼找鸡] OneBot 调用失败 ${action}：${error?.message ?? error}`);
     return { status: 'failed', message: String(error?.message ?? error) };
   });
 }
@@ -223,7 +230,7 @@ function fromArchive(chatKey, limit) {
   }
 }
 
-/** 命令判定只看两件事：不是自己发的、正文含「某群友找鸡」。
+/** 命令判定只看两件事：不是自己发的、正文含「鱼鱼找鸡」。
  *  时间窗单独判且必须放宽——0.5 是攒批唤醒（wakeDelayMs=25 秒），
  *  实测命令发出到钩子执行能差 50 秒以上，20 秒窗会把正常命令直接拒掉。 */
 const CMD_AGE_MS = 120000;
@@ -231,7 +238,7 @@ const lastHandledIds = new Map(); // chatKey -> 已处理的最大本地 id（�
 let lastScanLog = 0;
 
 function isFishMatch(entry) {
-  return Boolean(entry) && !entry.self && String(entry?.text ?? '').includes('某群友找鸡');
+  return Boolean(entry) && !entry.self && isFishText(entry?.text);
 }
 
 function ageOf(entry, now) {
@@ -277,21 +284,21 @@ async function recentCommandEntry(chatKey, now, limitMs = 120000) {
         if (!mid) continue;
         if (self && String(m?.user_id ?? '') === self) continue;
         const text = textOfMessage(m?.message);
-        if (!text.includes('某群友找鸡')) continue;
+        if (!isFishText(text)) continue;
         const raw = Number(m?.time ?? 0);
         const ts = raw < 1e12 ? raw * 1000 : raw; // 协议端给的是秒
         if (ts && now - ts > limitMs) continue;
         return { id: 0, mid, ts, text, senderId: Number(m?.user_id ?? 0) };
       }
     } catch (error) {
-      warn(`[某群友找鸡] 拉最近消息失败：${error?.message ?? error}`);
+      warn(`[鱼鱼找鸡] 拉最近消息失败：${error?.message ?? error}`);
     }
   }
   const list = fromArchive(chatKey, 12);
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const e = list[i];
     if (!e || e.self || !e.mid) continue;
-    if (!String(e.text ?? '').includes('某群友找鸡')) continue;
+    if (!isFishText(e.text)) continue;
     if (ageOf(e, now) > limitMs) continue;
     return e;
   }
@@ -324,7 +331,7 @@ function writeSelfProgress() {
     }));
     fs.writeFileSync(
       path.join(PROGRESS_DIR, `${SELF_PROGRESS_ID}.json`),
-      JSON.stringify({ id: SELF_PROGRESS_ID, name: '某群友找鸡', updatedAt: Date.now(), running, history }),
+      JSON.stringify({ id: SELF_PROGRESS_ID, name: '鱼鱼找鸡', updatedAt: Date.now(), running, history }),
       'utf8'
     );
   } catch { /* 进度写不进去不影响搜图 */ }
@@ -336,36 +343,66 @@ try {
   for (const item of (prev.history ?? []).slice(0, 20).reverse()) jobHistory.push(item);
 } catch { /* 首次启动没有历史文件 */ }
 
+// 阶段链只描述「插件的动作顺序」，不描述人看的百分比：面板按「已完成步数 / 总步数」自己算。
+// 改这里就等于改面板上看到的步骤，不需要动宿主一行代码。
+const FISH_STEPS = ['拉取原图', '上传图床', '识别引擎', '汇总结果', '发送'];
+const ENGINE_ALIAS = [
+  [/lens/i, 'Lens'],
+  [/saucenao|sauce/i, 'SauceNAO'],
+  [/trace\s*moe|tracemoe|trace/i, 'TraceMoe'],
+];
+const engineName = (raw) => ENGINE_ALIAS.find(([re]) => re.test(String(raw)))?.[1] ?? String(raw);
+const looksLikeEngine = (text) => /lens|saucenao|sauce|trace/i.test(String(text));
+
 function startJob(entry, chatKey, kind) {
-  const job = { mid: String(entry.mid ?? ''), chatKey, kind, startedAt: Date.now(), stage: '拉取原图', engines: {}, note: '' };
+  const job = { mid: String(entry.mid ?? ''), chatKey, kind, startedAt: Date.now(), stage: '拉取原图', engines: {}, note: '', handle: null };
+  // Lens 通常 10–30 秒，超过 45 秒面板会打「超出预估」，但不替插件判定失败。
+  job.handle = progressApi?.start?.({
+    key: job.mid || `fish-${job.startedAt}`,
+    chatKey,
+    title: '引用图找原图',
+    steps: FISH_STEPS,
+    etaMs: 45000
+  }) ?? null;
   jobs.set(job.mid, job);
-  writeSelfProgress();
+  if (!job.handle) writeSelfProgress();
   return job;
 }
 
 /** 从适配器的引擎日志里抠出每个引擎的耗时和结果数，面板就能一步步显示进度。 */
 function onJobLog(job, line) {
   if (!job) return;
-  const clean = String(line ?? '');
+  const clean = String(line ?? '').replace(/^\[鱼鱼找鸡\]\s*/, '');
+  const h = job.handle;
   const done = /([a-z0-9]+)\s*完成\s*(\d+)ms[，,]?\s*结果\s*(\d+)\s*条/i.exec(clean);
   if (done) {
     job.engines[done[1]] = { state: 'done', ms: Number(done[2]), count: Number(done[3]) };
     job.stage = `${done[1]} 已返回`;
-    writeSelfProgress();
+    if (h) { h.step('识别引擎'); h.child(engineName(done[1]), 'done', { ms: Number(done[2]), note: `${done[3]} 条` }); }
+    else writeSelfProgress();
     return;
   }
   const fail = /([a-z0-9]+)\s*失败\s*(\d+)ms/i.exec(clean);
   if (fail) {
     job.engines[fail[1]] = { state: 'fail', ms: Number(fail[2]), count: 0 };
     job.stage = `${fail[1]} 失败`;
-    writeSelfProgress();
+    if (h) { h.step('识别引擎'); h.child(engineName(fail[1]), 'fail', { ms: Number(fail[2]) }); }
+    else writeSelfProgress();
     return;
   }
-  if (/图床|上传|网络图/i.test(clean)) job.stage = '上传临时图床';
-  else if (/lens/i.test(clean)) job.stage = '谷歌 Lens 比对中';
-  else if (/saucenao/i.test(clean)) job.stage = 'SauceNAO 查询中';
+  // 阶段词只认这几个：认不出来的一律当作当前阶段的补充说明，绝不凭空推进阶段。
+  const stage = /图床|上传|网络图/.test(clean) ? '上传图床'
+    : looksLikeEngine(clean) ? '识别引擎'
+      : /汇总|合并|去重|择优|排序/.test(clean) ? '汇总结果'
+        : /发送|回群|已回|发图/.test(clean) ? '发送' : '';
   job.note = clean.slice(0, 100);
-  writeSelfProgress();
+  if (stage) {
+    job.stage = stage;
+    if (h) h.step(stage, { note: clean.slice(0, 40) });
+  } else if (h && looksLikeEngine(clean)) {
+    h.child(engineName(clean), 'running');
+  }
+  if (!h) writeSelfProgress();
 }
 
 function finishJob(job, outcome) {
@@ -376,7 +413,9 @@ function finishJob(job, outcome) {
   jobs.delete(job.mid);
   jobHistory.push(job);
   if (jobHistory.length > 30) jobHistory.shift();
-  writeSelfProgress();
+  const ok = !/出错|中止|拿不到|失败/.test(String(outcome));
+  if (job.handle) job.handle.end(outcome || '完成', { ok });
+  else writeSelfProgress();
 }
 
 /** 读 data-v05/plugin-progress 下各插件写的进度文件，合并成统一视图。 */
@@ -394,7 +433,7 @@ function readAllProgress() {
   return list;
 }
 
-/** 面板快照：三个插件的进行中任务与最近记录合并后一起给。 */
+/** 面板快照：所有自报进度的插件的进行中任务与最近记录合并后一起给。 */
 function panelSnapshot() {
   const now = Date.now();
   const sources = readAllProgress();
@@ -499,14 +538,15 @@ async function runFishForEntry(entry, chatKey, kind, opts = {}) {
     log('[run] 调用适配器', `raw=${String(event.raw_message).slice(0, 80)}`);
     job.stage = '引擎搜索中';
     const done = await handleFishCommand({ text: event.raw_message, key: chatKey, event, onebot, config: opts.ack === false ? { ackText: false } : {}, onLog: (line) => {
-      log('[engine]', String(line ?? '').replace(/^\[某群友找鸡\]\s*/, ''));
+      log('[engine]', String(line ?? '').replace(/^\[鱼鱼找鸡\]\s*/, ''));
       try { onJobLog(job, line); } catch { /* 面板进度只是展示用，出错不能连累日志 */ }
     } });
     log('[run] 适配器返回', `handled=${String(done?.handled)}`);
     outcome = done?.handled ? '已发结果' : '未处理';
+    if (done?.handled) job.handle?.step('发送', { note: '结果已回群' });
   } catch (error) {
     log('[run] 异常', error?.message ?? error);
-    warn(`[某群友找鸡] 后台处理失败：${error?.message ?? error}`);
+    warn(`[鱼鱼找鸡] 后台处理失败：${error?.message ?? error}`);
     outcome = '出错';
   } finally {
     if (slowTimer) clearTimeout(slowTimer); // 结果出来了就别再补进度
@@ -515,7 +555,7 @@ async function runFishForEntry(entry, chatKey, kind, opts = {}) {
 }
 
 /**
- * before-context 钩子只做一件事：兜住「没写斜杠」的某群友找鸡。
+ * before-context 钩子只做一件事：兜住「没写斜杠」的鱼鱼找鸡。
  * 带斜杠的那些早就被命令通道在进会话之前拦走了（dispatchPluginCommand 直接 return，
  * 不进模型、不花 token），钩子再去扫一遍只会重复触发、还会把重启前的旧命令翻出来重跑。
  * 所以这里只扫本批新进来的 triggerEntries，不读 store、不读归档，也不打诊断日志。
@@ -528,9 +568,9 @@ export const hooks = {
       const list = Array.isArray(triggerEntries) ? triggerEntries : [];
       for (const entry of list) {
         const text = String(entry?.text ?? entry?.raw_message ?? '');
-        if (!/某群友找鸡/.test(text)) continue;
+        if (!isFishText(text)) continue;
         // 带斜杠的归命令通道，这里跳过，免得同一条消息跑两遍
-        if (/^\s*\/\s*某群友找鸡/.test(text)) continue;
+        if (CMD_NAMES.some((name) => new RegExp('^\\s*/\\s*' + name).test(text))) continue;
         const mid = String(entry?.mid ?? '');
         if (!mid) continue;
         const now = Date.now();
@@ -549,9 +589,9 @@ export const hooks = {
 export function promptSections() {
   return [{
     id: 'fish-find-chicken-note',
-    title: '某群友找鸡',
+    title: '鱼鱼找鸡',
     priority: 44,
-    content: '群友发「/某群友找鸡」并引用一张图时，插件会自动反查这人是哪个 coser、社交账号在哪，并把结果直接发到群里（不经过你、不花 token）。带斜杠的会由插件在消息进会话之前就拦走；不带斜杠的也能跑，但要等你这一轮上下文才触发，所以有机会就提醒对方加斜杠。看到 /某群友找鸡 时你不需要自己执行任何操作，也不要追问、不要假装会，安静等待插件结果即可；只有群友用别的说法求助（认人/找coser/这张图是谁/图里是谁）时，才用普通对话能力回应。'
+    content: '群友发「/鱼鱼找鸡」并引用一张图时，插件会自动反查这人是哪个 coser、社交账号在哪，并把结果直接发到群里（不经过你、不花 token）。带斜杠的会由插件在消息进会话之前就拦走；不带斜杠的也能跑，但要等你这一轮上下文才触发，所以有机会就提醒对方加斜杠。看到 /鱼鱼找鸡 时你不需要自己执行任何操作，也不要追问、不要假装会，安静等待插件结果即可；只有群友用别的说法求助（认人/找coser/这张图是谁/图里是谁）时，才用普通对话能力回应。'
   }];
 }
 

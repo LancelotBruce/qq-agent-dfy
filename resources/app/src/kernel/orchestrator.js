@@ -393,6 +393,25 @@ export function createOrchestrator({
       bus?.emit('chat.update', chatKey);
       return;
     }
+    // 随机插话自重复闸门（第 1 层）：同群刚说过话就不该再被骰子叫起来。
+    // 只拦 reason 以「随机(」开头的自动插话；@我、拍我、关键词、命令、私聊一律放行——
+    // 有人点名时哪怕十秒前刚说过话，那也不叫重复。
+    // 判据直接查 store 里 self=true 且 ts 在窗口内的条目：跨会话有效，重启后也还在，
+    // 比内存 Map 可靠（内存 Map 一重启就忘了谁刚说过话）。
+    // 窗口必须大于发送去重窗口（send.dedupeWindowMs=30000），否则会先被叫起来、
+    // 写出一模一样的话、再被复读守卫吞掉——那正是本闸门要避免的空转。
+    if (!isPrivate && /^随机\(/.test(String(effective.reason ?? ''))) {
+      // 窗口是全局策略参数，不在每群档位配置（c 来自 storeConfigForChat）里，故读顶层 cfg。
+      const windowMs = Math.max(31_000, Number(cfg().selfRepeatWindowMs) || 90_000);
+      const cutoff = now() - windowMs;
+      const spokeRecently = store.recent(chatKey, 20).some(m => m.self === true && Number(m.ts) >= cutoff);
+      if (spokeRecently) {
+        store.markEntryRead(chatKey, entry.id);
+        bus?.emit('chat.update', chatKey);
+        log.info?.(`[orch] ${chatKey} 随机插话跳过：${Math.round(windowMs / 1000)}s 内刚说过话（${effective.reason}）`);
+        return;
+      }
+    }
     if (!isPrivate && isSummon(entry, effective.reason)) extendWakeHold(chatKey);
     markEntryVerdict(entry, effective.tier, effective.reason);
     // 硬口令快速唤醒（2026-11-21）：@ 我并且说的是余额/用量，不等 wakeDelayMs 攒消息，
@@ -726,8 +745,13 @@ export function createOrchestrator({
         // 收尾：sent>0 → done；否则 noreply（正常选项不是错误）
         sessions.finish(session.id, result.sent.length > 0 ? 'done' : 'noreply', {
           sent: result.sent, usage: result.usage, rounds: result.rounds,
-          finishReason: result.finishReason, promptChars: result.promptChars, model: result.model, vendor: result.vendor,
+          finishReason: result.finishReason, noreplyCause: result.noreplyCause, promptChars: result.promptChars, model: result.model, vendor: result.vendor,
         });
+        // 未回复必须在日志里留下单一可统计的成因，否则「安静」既可能是模型决定，
+        // 也可能是被复读守卫吞掉或被剥离成只剩标记——两者都表现为同一条 noreply。
+        if (!result.sent.length) {
+          log.info?.(`[orch] ${chatKey} 未回复 cause=${result.noreplyCause ?? 'unknown'} tier=${session.contextTier ?? '-'} reason=${result.finishReason ?? '-'}`);
+        }
         discoverAfterConversation(chatKey);
         break;
       } catch (err) {
@@ -954,7 +978,7 @@ export function createOrchestrator({
     applyChatActive({ session, result, cfgChat, chatKey });
     return {
       sent: result.sent, rounds: previousRounds + result.rounds, usage: result.usage,
-      finishReason: result.finishReason, promptChars: session.promptChars,
+      finishReason: result.finishReason, noreplyCause: result.noreplyCause, promptChars: session.promptChars,
       model: session.model, vendor: session.vendor,
     };
   }

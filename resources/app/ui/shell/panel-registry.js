@@ -184,7 +184,18 @@ export class PanelRegistry {
   async unmount({revoke=false}={}) {
     if(!this.current)return;
     const current=this.current;
-    try{await current.bridge.flush();}catch(error){if(!revoke)throw error;this.onNotify?.(`面板来源已撤销：${error.message}`);}
+    // flush 的硬上限是 RpcBridge.timeout（15s），销毁/换面板时等同冻结。
+    // 正常的 panel.leave 往返在 100ms 量级，1.2s 已是极宽裕的上限；
+    // 卡死的面板不能靠轮询配置去救 —— 切换手感只跟这个常量有关。
+    // 真失败（非超时）仍按原语义抛给调用方；超时只记一笔，不阻断切换。
+    const flushGuardMs=1200;
+    if(current.bridge.ready&&!current.bridge.closed){
+      let timedOut=false;
+      const guard=new Promise(resolve=>setTimeout(()=>{timedOut=true;resolve();},flushGuardMs));
+      try{await Promise.race([current.bridge.flush(),guard]);}
+      catch(error){if(!revoke)throw error;this.onNotify?.(`面板来源已撤销：${error.message}`);}
+      if(timedOut)this.onNotify?.(`面板保存未在 ${flushGuardMs/1000} 秒内完成，已强制切换（编辑内容仍保留在面板侧）`);
+    }
     if(this.current===current)this.current=null;current.bridge.close();current.frame.remove();
     this.dropCache(current.id);
   }

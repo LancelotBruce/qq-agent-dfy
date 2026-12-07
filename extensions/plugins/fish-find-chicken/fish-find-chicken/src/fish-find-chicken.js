@@ -1,4 +1,4 @@
-// 某群友找鸡：被引图片 → 反查来源 → 抽 coser 社媒账号 → 回一句话（有账号时顺带「已找到鸡」图）。
+// 鱼鱼找鸡：被引图片 → 反查来源 → 抽 coser 社媒账号 → 回一句话（有账号时顺带「已找到鸡」图）。
 //
 // 设计要点（都是踩过才知道的）：
 //   · 引擎能力差别极大：SauceNAO 是唯一「无 key、纯 HTTP、直连可达」的，其余三家
@@ -153,18 +153,18 @@ export function createSearchFn(root = MODULE_ROOT, { withVpn = null, onLog = nul
     try {
       rows = await bingWebSearch(text);
     } catch (error) {
-      if (onLog) onLog(`[某群友找鸡] 必应搜索失败：${error?.message ?? error}`);
+      if (onLog) onLog(`[鱼鱼找鸡] 必应搜索失败：${error?.message ?? error}`);
     }
     // 必应在中国区不返回推特链接 —— 一个平台链接都没有时，套上魔法再问谷歌
     if (!hasPlatformResult(rows) && typeof withVpn === 'function') {
       try {
         const viaGoogle = await withVpn(() => googleWebSearch(text));
         if (Array.isArray(viaGoogle) && viaGoogle.length) {
-          if (onLog) onLog(`[某群友找鸡] 谷歌搜索给了 ${viaGoogle.length} 条（走魔法）`);
+          if (onLog) onLog(`[鱼鱼找鸡] 谷歌搜索给了 ${viaGoogle.length} 条（走魔法）`);
           return viaGoogle;
         }
       } catch (error) {
-        if (onLog) onLog(`[某群友找鸡] 谷歌搜索失败：${error?.message ?? error}`);
+        if (onLog) onLog(`[鱼鱼找鸡] 谷歌搜索失败：${error?.message ?? error}`);
       }
     }
     return rows;
@@ -366,7 +366,7 @@ export function currentBrowserProxy() { return browserProxyUrl; }
 
 // 复用一个已经变哑的浏览器实例，是这只插件最坑的一种故障：进程还活着、ws 也连着，
 // 但所有 CDP 请求都不回，于是每个浏览器引擎都要干等满 45 秒硬超时 —— 表面现象就是
-// 「某群友找鸡什么都找不到」。所以复用前必须真的问它一句，1.5 秒没回应就当它死了。
+// 「鱼鱼找鸡什么都找不到」。所以复用前必须真的问它一句，1.5 秒没回应就当它死了。
 async function browserAlive(state, timeoutMs = 1500) {
   if (!state?.ws || state.ws.readyState !== 1) return false;
   try {
@@ -1363,17 +1363,17 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
       } else {
         failures.push({ engine, reason: '空结果' });
       }
-      if (onLog) onLog(`[某群友找鸡] ${engine} 完成 ${Date.now() - started}ms，结果 ${Array.isArray(found) ? found.length : 0} 条`);
+      if (onLog) onLog(`[鱼鱼找鸡] ${engine} 完成 ${Date.now() - started}ms，结果 ${Array.isArray(found) ? found.length : 0} 条`);
     } catch (error) {
       const reason = String(error?.message ?? error);
       failures.push({ engine, reason });
-      if (onLog) onLog(`[某群友找鸡] ${engine} 失败 ${Date.now() - started}ms：${reason}`);
+      if (onLog) onLog(`[鱼鱼找鸡] ${engine} 失败 ${Date.now() - started}ms：${reason}`);
       // 谷歌按 IP 判「异常流量」时会稳定跳 /sorry，换 profile 也没用 —— 失败一次就先歇一会儿。
       // 但「硬超时」不算风控：现在这台机器网络慢，Lens 光是等页面就要三四十秒，
       // 超时一次就拉黑十分钟，等于把主力引擎直接关掉。只有真验证页/真拒连才熔断。
       if (engine === 'lens' && /GOOGLE_CAPTCHA|sorry|GOOGLE_UNREACHABLE/i.test(reason)) {
         lensBlockedUntil = Date.now() + LENS_COOLDOWN_MS;
-        if (onLog) onLog(`[某群友找鸡] lens 撞谷歌风控，${Math.round(LENS_COOLDOWN_MS / 60000)} 分钟内不再试`);
+        if (onLog) onLog(`[鱼鱼找鸡] lens 撞谷歌风控，${Math.round(LENS_COOLDOWN_MS / 60000)} 分钟内不再试`);
       }
       // 只有「CDP 本身不回话」才算浏览器脏了，该关掉重开；
       // 单纯的硬超时（比如 Lens 卡在谷歌风控页）浏览器还是健康的，
@@ -1402,13 +1402,13 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
     // 谷歌风控熔断期直接跳过，别让后面的引擎陪着一起等三十秒
     if (engine === 'lens' && Date.now() < lensBlockedUntil) {
       failures.push({ engine, reason: '谷歌风控熔断中，暂时不试' });
-      if (onLog) onLog('[某群友找鸡] lens 跳过（风控熔断中）');
+      if (onLog) onLog('[鱼鱼找鸡] lens 跳过（风控熔断中）');
       continue;
     }
     // 百度是「备选」：Lens 已经认出账号，就不必再花二十秒去问「这图是什么」——
     // 它更擅长回答「图里是什么、还在哪些站出现」，不擅长认人。
     if (engine === 'baidu' && candidates.some((item) => item.engine === 'lens' && (!item.kind || item.kind === 'account'))) {
-      if (onLog) onLog('[某群友找鸡] lens 已经认出账号，百度识图这次不用跑');
+      if (onLog) onLog('[鱼鱼找鸡] lens 已经认出账号，百度识图这次不用跑');
       continue;
     }
     await record(engine, () => runEngine(engine));
@@ -1902,7 +1902,7 @@ export async function inferAccounts({ accounts = [], candidates = [], search, ma
       try {
         results = await search(`${name} ${INFER_QUERY_HINT[platform] ?? platform} 账号`);
       } catch (error) {
-        if (onLog) onLog(`[某群友找鸡] 推断搜索失败（${name} / ${platform}）：${error?.message ?? error}`);
+        if (onLog) onLog(`[鱼鱼找鸡] 推断搜索失败（${name} / ${platform}）：${error?.message ?? error}`);
         continue;
       }
       for (const result of Array.isArray(results) ? results : []) {
@@ -1959,7 +1959,7 @@ function displayHandle(account) {
 
 /**
  * 拼回话。账号回复按用户指定的固定版式：
- *   🎯 **某群友找鸡结果**
+ *   🎯 **鱼鱼找鸡结果**
  *   🌐 平台：…
  *   👤 名字：…
  *   🆔 账号：…（主页链接跟在账号后面，方便点开核对）
@@ -2025,7 +2025,7 @@ export function formatReply({ accounts = [], candidates = [], enginesUsed = [], 
         `🏷 可信度：${level}${via}${sourceLine}`
       ].join('\n');
     });
-    const head = `🎯 **某群友找鸡结果**${cached ? '（缓存）' : ''}`;
+    const head = `🎯 **鱼鱼找鸡结果**${cached ? '（缓存）' : ''}`;
     let text = [head, '', blocks.join('\n\n')].join('\n');
     // 只有画作平台的结果时，得说清楚这不是 coser 本人的号
     if (list.every((account) => ARTWORK_PLATFORMS.has(account?.platform))) {
@@ -2051,7 +2051,7 @@ export function formatReply({ accounts = [], candidates = [], enginesUsed = [], 
     : String(candidates?.length ?? 0) > 0
       ? `❌ 没查到账号。${tried}${cacheTag}翻到 ${candidates.length} 条相似图，但没有能确认的账号${why ? ' ' + why : ''}`
       : `❌ 没查到账号。${tried}${cacheTag}，都空——这种一般是私图、新图，或者裁过${why ? ' ' + why : ''}`;
-  const lines = [`🎯 **某群友找鸡结果**`, '', head];
+  const lines = [`🎯 **鱼鱼找鸡结果**`, '', head];
   if (Number(artworkDropped) > 0) {
     lines.push(`只翻到 ${Number(artworkDropped)} 张相似画作（相似度不够，没当成图源）；真人 coser 的号一般在推特或 Instagram`);
   }
@@ -2064,7 +2064,14 @@ export function formatReply({ accounts = [], candidates = [], enginesUsed = [], 
     const shown = handles.length ? `（${handles.join('、')}）` : '';
     lines.push(`翻到 ${Number(nameDropped)} 个别人的号${shown}，名字对不上${consensusName ? `「${trimText(consensusName, 24)}」` : '主轴'}，没当成这个人报`);
   }
-  if (top) lines.push(`最接近的图源：${trimText(top.sourceUrl, 120)}`);
+  if (top) {
+    // 弱命中也要把「像多少、是谁的」写出来：43% 这种平铺命中很容易被当成结论，
+    // 补上百分比和作者，群友点一下就知道该不该信（比只甩一条链接诚实）。
+    const sim = Number(top.similarity);
+    const pct = Number.isFinite(sim) && sim > 0 ? `相似度 ${Math.round(sim * 100)}%，未必是同一张` : '';
+    const tail = [pct, top.authorName ? `作者 ${top.authorName}` : ''].filter(Boolean).join('，');
+    lines.push(`最接近的图源：${trimText(top.sourceUrl, 120)}${tail ? `（${tail}）` : ''}`);
+  }
   // 查不到人时，百度这边至少能说明「这图是什么、还在哪些站出现过」
   if (labelCand) lines.push(`🔍 百度识图：图中可能是${labelCand.title}`);
   if (sourceCands.length) {
@@ -2451,7 +2458,7 @@ async function waitForOtherHold(c, tag, onLog) {
     const file = readVpnStateFile();
     if (!file || String(file.holder ?? '') === String(tag)) return null;
     if (!holdFresh(file, c)) return null; // 过期的 hold 交给 vpnRepair / 下面的流程处理
-    if (onLog) onLog('[某群友找鸡] 别的任务正在用魔法，排队等它收工');
+    if (onLog) onLog('[鱼鱼找鸡] 别的任务正在用魔法，排队等它收工');
     await sleep(700);
   }
   return null;
@@ -2486,9 +2493,9 @@ async function autoSelectNode(c, onLog) {
       body: JSON.stringify({ name: best.member }),
       signal: AbortSignal.timeout(6000)
     });
-    if (onLog) onLog('[某群友找鸡] 已切到延迟最低的节点：' + best.member + '（' + best.delay + 'ms）');
+    if (onLog) onLog('[鱼鱼找鸡] 已切到延迟最低的节点：' + best.member + '（' + best.delay + 'ms）');
   } catch (error) {
-    if (onLog) onLog('[某群友找鸡] 切节点失败（不影响使用）：' + (error?.message ?? error));
+    if (onLog) onLog('[鱼鱼找鸡] 切节点失败（不影响使用）：' + (error?.message ?? error));
   }
 }
 
@@ -2502,7 +2509,7 @@ export async function vpnEnsure(cfg = {}, tag = '', { onLog } = {}) {
   const c = vpnConfig(cfg);
   const before = { core: await vpnCoreUp(c), proxy: vpnSystemProxyOn(cfg) };
   if (before.core && (await vpnEgressOk(cfg))) {
-    if (onLog) onLog('[某群友找鸡] 魔法本来就在线，直接用（这条不会被我们关掉）');
+    if (onLog) onLog('[鱼鱼找鸡] 魔法本来就在线，直接用（这条不会被我们关掉）');
     return { acquired: true, changed: false, pid: 0, before };
   }
   await waitForOtherHold(c, tag, onLog);
@@ -2520,7 +2527,7 @@ export async function vpnEnsure(cfg = {}, tag = '', { onLog } = {}) {
   if (!again) {
     const bin = pickCoreBin(c);
     if (!bin) {
-      if (onLog) onLog('[某群友找鸡] 找不到 core（coreBins 都不在），这次只能直连');
+      if (onLog) onLog('[鱼鱼找鸡] 找不到 core（coreBins 都不在），这次只能直连');
       return { ...handle, acquired: false, changed: false, pid: 0, reason: 'no-core' };
     }
     let spawnError = null;
@@ -2542,7 +2549,7 @@ export async function vpnEnsure(cfg = {}, tag = '', { onLog } = {}) {
     await sleep(1200);
     if (spawnError) {
       const code = String(spawnError?.code ?? '');
-      if (onLog) onLog('[某群友找鸡] core 起不来（' + (code || spawnError?.message || '未知') + '）');
+      if (onLog) onLog('[鱼鱼找鸡] core 起不来（' + (code || spawnError?.message || '未知') + '）');
       if (handle.pid) killPidTree(handle.pid);
       return { ...handle, acquired: false, changed: false, pid: 0, reason: 'spawn' };
     }
@@ -2553,7 +2560,7 @@ export async function vpnEnsure(cfg = {}, tag = '', { onLog } = {}) {
       await sleep(300);
     }
     if (!up) {
-      if (onLog) onLog('[某群友找鸡] core 没能在 ' + Math.round(c.startTimeoutMs / 1000) + ' 秒内监听 ' + c.mixedPort + '，回收');
+      if (onLog) onLog('[鱼鱼找鸡] core 没能在 ' + Math.round(c.startTimeoutMs / 1000) + ' 秒内监听 ' + c.mixedPort + '，回收');
       if (handle.pid) killPidTree(handle.pid);
       return { ...handle, acquired: false, changed: false, pid: 0, reason: 'no-listen' };
     }
@@ -2561,7 +2568,7 @@ export async function vpnEnsure(cfg = {}, tag = '', { onLog } = {}) {
     // 只有「监听端口的 pid 就是刚 spawn 的 pid」才算我们起的，否则一律按复用处理（不收走）。
     const listening = listeningPid(c.mixedPort);
     if (listening && handle.pid && listening !== handle.pid) {
-      if (onLog) onLog('[某群友找鸡] 端口 ' + c.mixedPort + ' 被猫猫云自己的 core 占了（pid ' + listening + '），复用、不关');
+      if (onLog) onLog('[鱼鱼找鸡] 端口 ' + c.mixedPort + ' 被猫猫云自己的 core 占了（pid ' + listening + '），复用、不关');
       if (handle.pid) killPidTree(handle.pid);
       handle.pid = 0;
       handle.spawnedCore = false;
@@ -2572,7 +2579,7 @@ export async function vpnEnsure(cfg = {}, tag = '', { onLog } = {}) {
   try {
     writeVpnStateFile(handle);
   } catch (error) {
-    if (onLog) onLog('[某群友找鸡] 写魔法状态文件失败（不影响本次）：' + (error?.message ?? error));
+    if (onLog) onLog('[鱼鱼找鸡] 写魔法状态文件失败（不影响本次）：' + (error?.message ?? error));
   }
   if (c.manageSystemProxy && !vpnSystemProxyOn(cfg) && c.sysproxy) {
     try {
@@ -2580,11 +2587,11 @@ export async function vpnEnsure(cfg = {}, tag = '', { onLog } = {}) {
       handle.proxyTouched = true;
       try { writeVpnStateFile(handle); } catch {}
     } catch (error) {
-      if (onLog) onLog('[某群友找鸡] 设系统代理失败：' + (error?.message ?? error));
+      if (onLog) onLog('[鱼鱼找鸡] 设系统代理失败：' + (error?.message ?? error));
     }
   }
   if (!(await vpnEgressOk(cfg))) {
-    if (onLog) onLog('[某群友找鸡] core 在跑但出口不通（节点挂了？）');
+    if (onLog) onLog('[鱼鱼找鸡] core 在跑但出口不通（节点挂了？）');
     await vpnRelease(cfg, handle, { onLog });
     return { ...handle, acquired: false, changed: false, pid: 0, reason: 'no-egress' };
   }
@@ -2607,13 +2614,13 @@ export async function vpnRelease(cfg = {}, handle, { onLog } = {}) {
       // flags=1 是 PROXY_TYPE_DIRECT：直连模式，等于把系统代理关掉
       execFileSync(c.sysproxy, ['set', '1', '-', '-', '-'], { windowsHide: true, stdio: 'ignore', timeout: 15000 });
     } catch (error) {
-      if (onLog) onLog('[某群友找鸡] 还原系统代理失败，请手动关一下：' + (error?.message ?? error));
+      if (onLog) onLog('[鱼鱼找鸡] 还原系统代理失败，请手动关一下：' + (error?.message ?? error));
     }
   }
   const pid = Number(handle.pid) || 0;
   if (handle.spawnedCore && pid) {
     killPidTree(pid);
-    if (onLog) onLog('[某群友找鸡] 已收起自己起的 core（pid ' + pid + '）');
+    if (onLog) onLog('[鱼鱼找鸡] 已收起自己起的 core（pid ' + pid + '）');
   }
   // 复用的别人的核（changed/spawnedCore/proxyTouched 全为假）时，进程与代理一根手指都不碰，
   // 但自己写下的状态文件必须收掉，否则会被当成「有人在用」卡住后续任务。
@@ -2630,18 +2637,18 @@ export async function vpnRepair(cfg = {}, { onLog } = {}) {
   const c = vpnConfig(cfg);
   const stale = file.state === 'dirty' || !holdFresh(file, c);
   if (!stale) {
-    if (onLog) onLog('[某群友找鸡] 上次魔法还留着（' + String(file.holder ?? '?') + '），先不管');
+    if (onLog) onLog('[鱼鱼找鸡] 上次魔法还留着（' + String(file.holder ?? '?') + '），先不管');
     return;
   }
   const pid = Number(file.pid) || 0;
   if (file.spawnedCore && pid) {
     killPidTree(pid);
-    if (onLog) onLog('[某群友找鸡] 清掉上次残留的 core（pid ' + pid + '）');
+    if (onLog) onLog('[鱼鱼找鸡] 清掉上次残留的 core（pid ' + pid + '）');
   }
   if (file.proxyTouched && !file.before?.proxy && c.sysproxy) {
     try {
       execFileSync(c.sysproxy, ['set', '1', '-', '-', '-'], { windowsHide: true, stdio: 'ignore', timeout: 15000 });
-      if (onLog) onLog('[某群友找鸡] 顺手把上次留下的系统代理关回去');
+      if (onLog) onLog('[鱼鱼找鸡] 顺手把上次留下的系统代理关回去');
     } catch {}
   }
   clearVpnStateFile();

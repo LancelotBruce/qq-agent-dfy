@@ -15,9 +15,17 @@ export function createProtocolLogin({request,subscribe,openNative,copyInitialPas
   const node=(tag,cls,text)=>{const el=doc.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el;};
   const button=(text,run,cls='')=>{const el=node('button',cls,text);el.type='button';el.addEventListener('click',()=>{void run();});return el;};
   const field=(title,type,autocomplete,tag='label')=>{const label=node(tag,'protocol-login-field'),caption=node(tag==='label'?'span':'label','',title),input=node('input');input.type=type;input.autocomplete=autocomplete;label.append(caption,input);return{label,input,caption};};
-  let dialog=null,life=null,instance=null,snapshot=null,disposed=false,revision=0,timer=null,eventTimer=null,reading=false,again=false,busy=false,copyingInitial=false,requestError='',connectedKey='',views=null,off=null,accountState=null,targetAccount='',pendingPid='',autoConnect=false,pendingActivation=null,operationPhase='',queuedIntent=null;
-  const closedSessions=new Set(),clear=()=>{if(timer!==null)clearTimeout(timer);if(eventTimer!==null)clearTimeout(eventTimer);timer=eventTimer=null;};
+  let dialog=null,life=null,instance=null,snapshot=null,disposed=false,revision=0,timer=null,eventTimer=null,reading=false,again=false,busy=false,copyingInitial=false,requestError='',connectedKey='',views=null,off=null,accountState=null,targetAccount='',pendingPid='',autoConnect=false,pendingActivation=null,operationPhase='',queuedIntent=null,snowTimer=null,snowTries=0;
+  const closedSessions=new Set(),clear=()=>{if(timer!==null)clearTimeout(timer);if(eventTimer!==null)clearTimeout(eventTimer);timer=eventTimer=null;if(snowTimer!==null)clearTimeout(snowTimer);snowTimer=null;};
   const visible=()=>!disposed&&!!dialog?.open&&!doc.hidden;
+  // SnowLuma 分支没有轮询（schedule() 只服务 NapCat）。inject 之后 stage 常停在
+  // initializing，而 continueConnect() 要求 stage==='connected' 才会去 /api/accounts/start，
+  // 于是「点了卡片 → 协议端确实连上 → 窗口毫无变化」成了常态。
+  // 这里在有待登记的账号时主动补读，直到 stage 落地或次数用完（手动刷新始终可用）。
+  function snowFollow(){
+    if(snowTimer!==null||!visible()||!pendingActivation||busy||reading||snowTries>=40)return;
+    snowTimer=setTimeout(()=>{snowTimer=null;snowTries+=1;if(visible()&&pendingActivation&&!busy&&!reading)void read();},1500);
+  }
   function release(sessionId){if(!sessionId||closedSessions.has(sessionId))return;closedSessions.add(sessionId);void request('POST','/api/local-protocols/login/close',{sessionId}).catch(()=>{});}
   function close(){life?.close();}
   function cleanup(){clear();++revision;release(snapshot?.sessionId);off?.();off=null;doc.removeEventListener('visibilitychange',visibility);dialog=null;life=null;instance=null;snapshot=null;views=null;requestError='';connectedKey='';accountState=null;targetAccount='';pendingPid='';autoConnect=false;pendingActivation=null;operationPhase='';queuedIntent=null;reading=false;again=false;busy=false;copyingInitial=false;}
@@ -55,7 +63,7 @@ export function createProtocolLogin({request,subscribe,openNative,copyInitialPas
     let processIndex=0;for(const item of processes){const id=String(item.pid);if(!/^\d+$/.test(id))continue;let card=previous.get(id);if(!card){card=node('button','protocol-login-process');card.type='button';card.dataset.processId=id;card.setAttribute('role','switch');const avatar=node('span','protocol-login-avatar'),text=node('span','protocol-login-process-text'),name=node('strong'),detail=node('small','muted'),stateLabel=node('small','protocol-login-process-state'),mark=node('span','protocol-login-process-mark settings-toggle-indicator');avatar.setAttribute('aria-hidden','true');mark.append(createIcon('check',{size:17}));mark.setAttribute('aria-hidden','true');text.append(name,detail);card.append(avatar,text,stateLabel,mark);card.addEventListener('click',()=>{if(busy||card.disabled)return;void toggleProcess(id);});}
       previous.delete(id);const account=/^\d{5,10}$/.test(String(item.accountId))?accountState?.accounts.find(account=>String(account.accountId)===String(item.accountId)):null,enabled=!!account&&(account.wanted===true||account.wanted!==false&&account.status==='running');
       const working=busy&&pendingPid===id||queuedIntent?.pid===id,state=working?progress:requestError?'状态待确认':account?account.error?'连接失败':enabled?account.connected?'已连接':'等待连接':'未连接':item.selectable===false?PROCESS_STATUS[item.status]||'暂不可连接':'未连接';
-      const name=item.nickname||account?.nickname||(item.accountId?`QQ ${item.accountId}`:'桌面 QQ');card.querySelector('strong').textContent=name;card.querySelector('.protocol-login-process-text>small').textContent=item.accountId||'';card.querySelector('.protocol-login-avatar').textContent=accountInitial(name,item.accountId);const stateLabel=card.querySelector('.protocol-login-process-state');stateLabel.textContent=state;stateLabel.hidden=!(working||account?.error||item.selectable===false||enabled&&!account?.connected);stateLabel.dataset.state=account?.error?'error':working?'working':'waiting';card.setAttribute('aria-label',name+(item.accountId?' · '+item.accountId:''));card.title=[`PID ${item.pid}`,account?.error||item.reason||state].filter(Boolean).join(' · ');card.dataset.target=String(String(item.accountId)===targetAccount);card.dataset.connected=String(enabled&&account?.connected===true);card.dataset.unavailable=String(!account&&item.selectable===false);card.setAttribute('aria-checked',String(enabled));card.setAttribute('aria-busy',String(working));card.disabled=!accountState||!account&&item.selectable===false;card.setAttribute('aria-disabled',String(card.disabled||busy||!!queuedIntent));card.tabIndex=0;const position=views.processes.children[processIndex++];if(position!==card)views.processes.insertBefore(card,position||null);}
+      const name=item.nickname||account?.nickname||(item.accountId?`QQ ${item.accountId}`:'桌面 QQ');card.querySelector('strong').textContent=name;card.querySelector('.protocol-login-process-text>small').textContent=item.accountId||'';card.querySelector('.protocol-login-avatar').textContent=accountInitial(name,item.accountId);const stateLabel=card.querySelector('.protocol-login-process-state');stateLabel.textContent=state;stateLabel.hidden=!(working||account?.error||item.selectable===false||enabled&&!account?.connected);stateLabel.dataset.state=account?.error?'error':working?'working':'waiting';card.setAttribute('aria-label',name+(item.accountId?' · '+item.accountId:''));card.title=[`PID ${item.pid}`,account?.error||item.reason||state].filter(Boolean).join(' · ');card.dataset.target=String(String(item.accountId)===targetAccount);card.dataset.connected=String(enabled&&account?.connected===true);card.dataset.unavailable=String(!account&&item.selectable===false);card.setAttribute('aria-checked',String(enabled));card.setAttribute('aria-busy',String(working));card.disabled=!account&&item.selectable===false;card.setAttribute('aria-disabled',String(card.disabled||busy||!!queuedIntent||!accountState));card.tabIndex=0;const position=views.processes.children[processIndex++];if(position!==card)views.processes.insertBefore(card,position||null);}
     if(requestError)for(const card of views.processes.children){card.dataset.connected='false';const label=card.querySelector('.protocol-login-process-state');label.textContent='状态待确认';label.hidden=false;const item=processes.find(item=>String(item.pid)===card.dataset.processId),account=accountState?.accounts.find(account=>String(account.accountId)===String(item?.accountId));if(!account||account.wanted===false){card.disabled=true;card.setAttribute('aria-disabled','true');}}
     for(const card of previous.values())card.remove();views.empty.hidden=processes.length>0;
     views.native.hidden=value.needsNative!==true&&!requestError&&!value.error&&!initialSetup;views.native.textContent='打开 '+service;views.native.classList.toggle('primary',initialSetup);views.nativeNote.hidden=value.needsNative!==true||initialSetup;views.nativeNote.textContent=`先在 ${service} 完成首次确认和密码设置，再回到此处点“已完成，继续”。`;
@@ -72,13 +80,13 @@ export function createProtocolLogin({request,subscribe,openNative,copyInitialPas
     if(!visible())return;if(reading||busy){again=true;return;}clear();reading=true;const ticket=revision;render();views.refresh.disabled=true;views.connect.disabled=true;
     try{const query=snapshot?.sessionId?{sessionId:snapshot.sessionId}:instance.id!=='external'?{id:instance.id}:undefined;const result=await request('GET','/api/local-protocols/login',undefined,query);if(ticket!==revision||!dialog){release(result?.sessionId);return;}snapshot=result;if(result.provider==='snowluma')await loadAccounts(ticket);if(ticket!==revision||!dialog){release(result?.sessionId);return;}accept(result);}
     catch(reason){if(ticket===revision&&dialog){if(snapshot?.provider==='snowluma')try{await loadAccounts(ticket);}catch{accountState=null;}if(ticket===revision&&dialog)fail(reason);}}
-    finally{if(ticket===revision&&dialog){reading=false;render();if(queuedIntent)void drainIntent();else if(again){again=false;void read();}else{schedule();void continueConnect();}}}
+    finally{if(ticket===revision&&dialog){reading=false;render();if(queuedIntent)void drainIntent();else if(again){again=false;void read();}else{schedule();void continueConnect();snowFollow();}}}
   }
   async function operate(operation,body={}){
     if(!visible()||busy||reading||!snapshot?.sessionId)return;clear();busy=true;requestError='';operationPhase=operation==='connect'?'验证管理密码…':operation==='inject'?'正在连接…':operation==='refresh'?'获取二维码…':'核对账号…';++revision;again=false;views.error.hidden=true;render();const ticket=revision;
     try{const result=await request('POST','/api/local-protocols/login/'+operation,{sessionId:snapshot.sessionId,...body});if(ticket!==revision||!dialog){release(result?.sessionId);return;}snapshot=result;if(result.provider==='snowluma')await loadAccounts(ticket);if(ticket!==revision||!dialog){release(result?.sessionId);return;}accept(result);if(operation==='connect'&&!result.needsCredentials&&!result.needsTotp&&result.stage!=='credentials'){views.password.input.value='';views.totp.input.value='';views.recovery.input.value='';}}
     catch(reason){if(operation==='inject')pendingActivation=null;if(ticket===revision&&dialog)fail(reason);}
-    finally{if(ticket===revision&&dialog){busy=false;operationPhase='';render();if(again){again=false;void read();}else{schedule();void continueConnect();}}}
+    finally{if(ticket===revision&&dialog){busy=false;operationPhase='';render();if(again){again=false;void read();}else{schedule();void continueConnect();snowFollow();}}}
   }
   async function continueConnect(){
     if(!visible()||busy||reading||requestError||!snapshot||snapshot.needsCredentials||snapshot.needsNative)return;
@@ -87,14 +95,19 @@ export function createProtocolLogin({request,subscribe,openNative,copyInitialPas
       if(!snapshot.workspaceId){fail(Error('此账号尚未完成 QQA 连接核验，请刷新状态后重试。'));return;}
       autoConnect=false;pendingActivation={accountId:targetAccount,pid:''};
     }
-    if(pendingActivation&&snapshot.stage==='connected'&&snapshot.workspaceId&&String(snapshot.account?.id)===pendingActivation.accountId){
+    // 门槛只认“工作区已登记（workspaceId 存在）+ 账号匹配”，不再要求 stage 已经 connected：
+    // stage=connected 又依赖账号已连接，而账号要等这里发起 /accounts/start 才会连接，原先形成死锁。
+    // workspaceId 仅在 settlePending 完成 WS 核验后才写入，此时连接已验证，可安全发起启动。
+    if(pendingActivation&&snapshot.workspaceId&&String(snapshot.account?.id||pendingActivation.accountId)===pendingActivation.accountId){
       const target=pendingActivation;pendingActivation=null;clear();busy=true;operationPhase='核对账号…';++revision;again=false;pendingPid=target.pid;render();const ticket=revision;
       try{const value=snapshot,result=await request('POST','/api/accounts/start',{id:value.workspaceId});if(ticket!==revision||!dialog)return;if(!Array.isArray(result?.accounts))throw Error('无法读取账号连接状态');accountState=result;onAccounts(result);const account=result.accounts.find(row=>row.id===value.workspaceId&&String(row.accountId)===target.accountId);if(!account?.connected||account.wanted===false)throw Error('此 QQ 尚未完成连接核验，请刷新后重试。');finishConnected(value);}
       catch(reason){if(ticket===revision&&dialog)fail(reason);}
       finally{if(ticket===revision&&dialog){busy=false;operationPhase='';pendingPid='';render();if(again){again=false;void read();}}}
       return;
     }
-    if(snapshot.provider!=='snowluma'||!autoConnect||!targetAccount||!Array.isArray(snapshot.processes))return;
+    // 已有待核验的接入在途时不再重复点卡片：重复 inject 会被后端以“正在接入”拒绝，
+    // 并把本地 pendingActivation 清掉，导致后续再也发起不了 /accounts/start。
+    if(snapshot.provider!=='snowluma'||!autoConnect||!targetAccount||!Array.isArray(snapshot.processes)||pendingActivation)return;
     const process=snapshot.processes.find(item=>String(item.accountId)===targetAccount);
     if(!process){fail(Error(`未检测到 QQ ${targetAccount}，请确认该账号已在桌面 QQ 登录`));return;}
     if(process.selectable===false){fail(Error(process.reason||'该 QQ 暂时无法连接，请检查桌面 QQ 后刷新'));return;}
@@ -103,14 +116,16 @@ export function createProtocolLogin({request,subscribe,openNative,copyInitialPas
     await toggleProcess(String(process.pid),{connectOnly:true});
   }
   async function toggleProcess(pid,{connectOnly=false}={}){
-    const item=snapshot?.processes?.find(item=>String(item.pid)===pid);if(!visible()||!item||!accountState||busy||queuedIntent)return;
+    const item=snapshot?.processes?.find(item=>String(item.pid)===pid);if(!visible()||!item||busy||queuedIntent)return;
+    // 账号状态没读回来时不能再静默 return：卡片看起来正常、点了毫无反应，正是最难排查的那种。
+    if(!accountState){fail(Error('账号状态还没读回来，请先点「刷新状态」再选这张卡片'));return;}
     const account=/^\d{5,10}$/.test(String(item.accountId))?accountState.accounts.find(account=>String(account.accountId)===String(item.accountId)):null,enabled=!!account&&(account.wanted===true||account.wanted!==false&&account.status==='running');
     queuedIntent={pid,accountId:String(item.accountId),enabled:connectOnly||!enabled};requestError='';render();if(!reading)await drainIntent();
   }
   async function drainIntent(){
     const intent=queuedIntent;queuedIntent=null;if(!intent||!visible()||busy||reading)return;
     try{await applyIntent(intent);}catch(reason){if(visible())fail(reason);}
-    finally{if(visible()&&!busy&&!reading){render();if(again){again=false;void read();}else{schedule();void continueConnect();}}}
+    finally{if(visible()&&!busy&&!reading){render();if(again){again=false;void read();}else{schedule();void continueConnect();snowFollow();}}}
   }
   async function applyIntent({pid,accountId,enabled:desired}){
     const item=snapshot?.processes?.find(item=>String(item.pid)===pid);if(!visible()||!accountState||busy||reading)return;
@@ -120,7 +135,7 @@ export function createProtocolLogin({request,subscribe,openNative,copyInitialPas
     if(desired&&requestError)throw Error('账号状态尚未确认，请先刷新后连接。');
     if(desired===enabled&&(!desired||account.connected))return;
     pendingPid=pid;
-    if(desired&&(!account||!account.connected)){pendingActivation={accountId,pid};try{await operate('inject',{pid:Number(pid)});}finally{if(dialog&&!busy){pendingPid='';render();}}return;}
+    if(desired&&(!account||!account.connected)){snowTries=0;pendingActivation={accountId,pid};try{await operate('inject',{pid:Number(pid)});}finally{if(dialog&&!busy){pendingPid='';render();}}return;}
     clear();busy=true;operationPhase=desired?'正在连接…':'保存设置…';++revision;again=false;requestError='';render();const ticket=revision;let changed=false;
     try{if(!desired)await beforeDisconnect(account.id);if(ticket!==revision||!dialog)return;if(!desired){operationPhase='正在断开…';render();}const result=await request('POST','/api/accounts/'+(desired?'start':'stop'),{id:account.id});if(ticket!==revision||!dialog)return;if(!Array.isArray(result?.accounts))throw Error('无法读取账号连接状态');accountState=result;changed=true;onAccounts(result);render();if(!desired)await onDisconnected(account.id);}
     catch(reason){if(ticket===revision&&dialog)fail(reason);}

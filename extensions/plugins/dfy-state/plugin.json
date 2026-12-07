@@ -1,10 +1,10 @@
 {
   "id": "dfy-state",
   "name": "某机器人状态灯",
-  "version": "0.1.0",
+  "version": "0.5.0",
   "apiVersion": 1,
   "category": "persona",
-  "description": "功能：给某机器人加一层很轻的“此刻状态”——精力、心情、不适、困意。只影响语气、句长和主动性，不影响判断、权限、拒绝和安全；不做疾病、药物、激素或生理周期模拟，不写医学建议。\n怎么用：装好即生效，默认只在后台记账、不往提示词里注入。主人发「/状态」看当前四项；「/状态 累」精力 -10、「/状态 困」困意 +20、「/状态 难受」不适 +1、「/状态 好了」不适清零、心情回中。非主人调状态一律拒绝。状态全局一份，不按群/私聊分裂；重启后保留。设置页可以打开「注入提示词」（默认关）、改主人 QQ、睡眠窗口和衰减速度。\n更新记录：0.1.0（2026-11-29）首版：精力/心情/不适/困意四项状态，惰性结算、JSON 持久化、/状态 指令、state_get / state_set 两个工具；默认不注入提示词，先观察。",
+  "description": "功能：给某机器人加一层很轻的“此刻状态”——精力、心情、不适、困意。只影响语气、句长和主动性，不影响判断、权限、拒绝和安全；不做疾病、药物、激素或生理周期模拟，不写医学建议。\n怎么用：装好即生效。打开「注入提示词」后，每轮把状态作为系统提示词的一段交给模型（不再塞进 user 消息），只写档位标签、不写数值（数值每小时都变，会打空提示词缓存）；档位不变时文本不变。心情多一路日历基线：工作日 0、周五晚上到周末偏正、假首日最高、收假日与补班偏沉，内置 2027 年国务院办公厅放假安排，过期需在设置里更新。主人发「/状态」看当前四项；「/状态 累」精力 -10、「/状态 困」困意 +20、「/状态 难受」不适 +1、「/状态 好了」复位（只清手动残差）、「/状态 假」「/状态 班」把今天手动标成休息日/上班日（只当天有效）、「/状态 假期表」看内置表。非主人调状态一律拒绝。状态全局一份，不按群/私聊分裂；重启后保留。\n更新记录：0.5.0（2026-12-07）按人取用：效仿记忆块的口径，只把本轮真正开口的人（触发批里的发送者）拿去问「群友好感度」插件的只读能力 affinity.read，最熟的那位按等级轻微带动心情（默认 ±0.6 封顶），并在状态段多一行「这轮开口的人里跟你最熟的是谁」；没装或没启用对方插件时自动当无影响，不报错。窗口里插话但没触发这轮的人不进提示词。0.4.0（2026-12-07）每天随机：按日期做种子的确定性伪随机，每天零点重掷精力上限（46–100）、心情偏移（±1.5）、困意偏移（略偏困），同一天内恒定不变，不破坏缓存；精力回血不越过当天上限。0.3.0（2026-12-07）心情加日历基线（工作日/周末/节假日/补班，纯函数实时推导不落盘），注入多一行「今天是周末/假期第几天」，新增 /状态 假、/状态 班 当天手动覆盖与 /状态 假期表，state_set 加 day 参数。0.2.0（2026-12-06）注入从「追加到最后一条 user 消息、最多 40 字」改为「系统提示词动态段」，补全精力/心情档位与行为指令，修掉精力高但很困时提示自相矛盾，主人号改为真实 QQ。0.1.0（2026-11-29）首版：四项状态，惰性结算、JSON 持久化、/状态 指令、state_get / state_set 两个工具。",
   "author": "本机定制",
   "enabledByDefault": true,
   "requires": [],
@@ -14,7 +14,7 @@
   "capabilities": [],
   "settings": {
     "enabled": true,
-    "inject": false,
+    "inject": true,
     "ownerQq": "1000000000",
     "energyDecayPerHour": 1,
     "sleepStart": "00:30",
@@ -23,7 +23,22 @@
     "moodReturnPerHour": 0.2,
     "discomfortDecayHours": 6,
     "maxAdjust": 10,
-    "injectMaxChars": 40
+    "calendarLine": true,
+    "holidays": [],
+    "makeupWorkdays": [],
+    "moodWorkday": 0,
+    "moodFridayEvening": 0.8,
+    "moodSaturday": 1.2,
+    "moodSaturdayEvening": 0.9,
+    "moodSunday": 0.7,
+    "moodSundayEvening": -0.5,
+    "moodHolidayFirst": 1.5,
+    "moodHolidayMiddle": 1,
+    "moodHolidayLastEvening": -1,
+    "moodMakeupDay": -0.5,
+    "moodPostHoliday": -0.8,
+    "dailyRandom": true,
+    "dailyRandomSeed": ""
   },
   "configSchema": {
     "enabled": {
@@ -34,7 +49,7 @@
     "inject": {
       "type": "boolean",
       "label": "注入提示词",
-      "description": "默认关闭。打开后每轮只在最后一条 user 消息末尾追加最多 40 字的状态提示，不改 system、不改工具列表。"
+      "description": "打开后每轮把状态作为系统提示词的一段注入，按档位给语气、句长、主动性指令；不改判断、权限和工具。档位不变时文本不变。"
     },
     "ownerQq": {
       "type": "string",
@@ -91,13 +106,136 @@
       "max": 50,
       "step": 1
     },
-    "injectMaxChars": {
+    "calendarLine": {
+      "type": "boolean",
+      "label": "注入「今天是什么日子」",
+      "description": "默认开。打开后系统提示词里多一行（周末 / 假期第几天 / 补班）。关掉只影响这一行，心情的日历基线照常计算。"
+    },
+    "holidays": {
+      "type": "array",
+      "label": "节假日表",
+      "description": "留空用内置表（2027 年国务院办公厅通知）。填了就完全以这里为准，格式 [{\"name\":\"春节\",\"from\":\"2027-02-05\",\"to\":\"2027-02-13\"}]。换年时必须更新，否则会当成普通工作日。"
+    },
+    "makeupWorkdays": {
+      "type": "array",
+      "label": "调休补班的日期",
+      "description": "留空用内置表。格式 [\"2027-02-14\"]。前天是假期或补班会让人今天略沉，所以这张表要和假期表一起维护。"
+    },
+    "moodWorkday": {
       "type": "number",
-      "label": "注入字数上限",
-      "description": "默认 40。超过直接截断，避免每轮把提示词撑大。",
-      "min": 20,
-      "max": 100,
-      "step": 1
+      "label": "普通工作日心情基线",
+      "description": "默认 0。这是日历基线的零点，一般不用改。",
+      "min": -3,
+      "max": 3,
+      "step": 0.1
+    },
+    "moodFridayEvening": {
+      "type": "number",
+      "label": "周五 18:00 后",
+      "description": "默认 0.8。",
+      "min": -3,
+      "max": 3,
+      "step": 0.1
+    },
+    "moodSaturday": {
+      "type": "number",
+      "label": "周六白天",
+      "description": "默认 1.2。",
+      "min": -3,
+      "max": 3,
+      "step": 0.1
+    },
+    "moodSaturdayEvening": {
+      "type": "number",
+      "label": "周六 18:00 后",
+      "description": "默认 0.9，比白天略降。",
+      "min": -3,
+      "max": 3,
+      "step": 0.1
+    },
+    "moodSunday": {
+      "type": "number",
+      "label": "周日白天",
+      "description": "默认 0.7。",
+      "min": -3,
+      "max": 3,
+      "step": 0.1
+    },
+    "moodSundayEvening": {
+      "type": "number",
+      "label": "周日 20:00 后",
+      "description": "默认 -0.5，周末要结束了。",
+      "min": -3,
+      "max": 3,
+      "step": 0.1
+    },
+    "moodHolidayFirst": {
+      "type": "number",
+      "label": "假期首日白天",
+      "description": "默认 1.5。",
+      "min": -3,
+      "max": 3,
+      "step": 0.1
+    },
+    "moodHolidayMiddle": {
+      "type": "number",
+      "label": "假期中段",
+      "description": "默认 1。首日 18:00 后也按这一档。",
+      "min": -3,
+      "max": 3,
+      "step": 0.1
+    },
+    "moodHolidayLastEvening": {
+      "type": "number",
+      "label": "假期最后一天 18:00 后",
+      "description": "默认 -1，收假前的那点沉。",
+      "min": -3,
+      "max": 3,
+      "step": 0.1
+    },
+    "moodMakeupDay": {
+      "type": "number",
+      "label": "补班日 / 手动标成上班日",
+      "description": "默认 -0.5。",
+      "min": -3,
+      "max": 3,
+      "step": 0.1
+    },
+    "moodPostHoliday": {
+      "type": "number",
+      "label": "假期后第一个工作日",
+      "description": "默认 -0.8。只在前一天是休息日（周末/假期/手动假日）时生效。",
+      "min": -3,
+      "max": 3,
+      "step": 0.1
+    },
+    "dailyRandom": {
+      "type": "boolean",
+      "label": "每天随机状态",
+      "description": "默认开。每天零点按日期重掷一套：精力上限、心情偏移、困意偏移。同一天内恒定不变（重启、热重载也不变），只有跨零点才换。关掉后精力上限回到 100、两个偏移归零。"
+    },
+    "dailyRandomSeed": {
+      "type": "string",
+      "label": "随机种子",
+      "description": "留空即可。改了等于把往后所有的日子重新洗一遍——同一天的结果会变，一般不用动。"
+    },
+    "peopleMood": {
+      "type": "boolean",
+      "label": "按对面的人微调心情",
+      "description": "默认开。本轮开口的人里最熟的那个，会按好感度等级轻微带动心情（最多 ±0.6）。只影响语气，不影响任何判断。依赖「群友好感度」插件暴露的只读能力；对方没装或没启用就自动当没影响，不报错。"
+    },
+    "peopleMoodMax": {
+      "type": "number",
+      "label": "熟人最多带多少心情",
+      "description": "默认 0.6（五级好感满级时的心偏移）。调小就削弱影响，调大则更明显，上限 1.5。",
+      "min": 0,
+      "max": 1.5,
+      "step": 0.1
+    },
+    "peopleLine": {
+      "type": "boolean",
+      "label": "提示词里点出本轮谁最熟",
+      "description": "默认开。会在状态段里多一行「这轮开口的人里，跟你最熟的是某某（老友）」，只列本轮真正开口的人，其余人的好感度不进提示词。关掉只影响这一行，心情偏移照算。"
     }
   }
 }

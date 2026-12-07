@@ -102,6 +102,7 @@ function settings() {
     commentCount: num(c.commentCount, 8, 1, 20),
     summaryChars: num(c.summaryChars, 220, 60, 600),
     maxTextChars: num(c.maxTextChars, 800, 100, 3000),
+    memeChars: num(c.memeChars, 800, 200, 2000),
     sendImages: c.sendImages === true,
     useModel: c.useModel !== false,
     cookie: String(c.cookie ?? '').trim(),
@@ -399,25 +400,59 @@ async function fetchPostHtml(id, { signal } = {}) {
   };
 }
 
+// 评论树是"主评论 + 它的回复"混在一个 comment 数组里（回复带 replyid）。
+// 旧版把它们拍平后按楼层顺序取前 N 条，等于随机丢掉高赞楼；这里按"赞"挑楼，
+// 每条楼带 2 条高赞回复，并且用接口自带的 is_meaningless 先把水贴筛掉。
 async function fetchComments(id, { limit = 8, signal } = {}) {
   const r = await xhhGet('/bbs/app/link/tree', {
-    link_id: id, page: 1, is_first: 1, index: 1, owner_only: 0, offset: 0, limit, sort_filter: 'oldest'
+    link_id: id, page: 1, is_first: 1, index: 1, owner_only: 0, offset: 0,
+    // 多拉一些回来自己排，不依赖接口排序语义
+    limit: Math.min(50, Math.max(limit * 3, 20)),
+    sort_filter: 'oldest'
   }, { signal });
   const groups = r.json?.result?.comments || [];
+  const tops = [];
+  const byId = new Map();
+  const toItem = (c) => {
+    const u = c.user || {};
+    return {
+      id: String(c.commentid ?? ''),
+      user: u.username || u.nickname || `用户${c.userid}`,
+      text: stripHtml(c.text || ''),
+      up: Number(c.up) || 0,
+      isOwner: Boolean(c.is_link_owner),
+      isAward: Boolean(c.is_author_award),
+      isMeaningless: Boolean(c.is_meaningless),
+      isTop: Boolean(c.is_top),
+      childNum: Number(c.child_num) || 0,
+      replies: []
+    };
+  };
+  // 先把主评论收齐建索引，再把回复挂回去（回复可能排在主评论前面）
+  for (const g of groups) for (const c of g.comment || []) {
+    if (c.replyid) continue;
+    const item = toItem(c);
+    if (!item.text) continue;
+    tops.push(item);
+    if (item.id) byId.set(item.id, item);
+  }
+  for (const g of groups) for (const c of g.comment || []) {
+    if (!c.replyid) continue;
+    const item = toItem(c);
+    if (!item.text) continue;
+    const parent = byId.get(String(c.replyid));
+    if (parent) parent.replies.push(item);
+  }
+  // 楼主置顶 → 赞数，水贴（接口标了 meaningless 又没人赞）直接丢
+  const rank = (a) => (a.isTop ? 1e9 : 0) + a.up;
   const out = [];
-  for (const g of groups) {
-    for (const c of g.comment || []) {
-      const u = c.user || {};
-      const text = stripHtml(c.text || '');
-      if (!text) continue;
-      out.push({
-        user: u.username || u.nickname || `用户${c.userid}`,
-        text,
-        isOwner: Boolean(c.is_link_owner)
-      });
-      if (out.length >= limit) break;
-    }
+  for (const t of tops.filter((x) => !(x.isMeaningless && x.up === 0)).sort((a, b) => rank(b) - rank(a))) {
     if (out.length >= limit) break;
+    t.replies = t.replies
+      .filter((x) => !(x.isMeaningless && x.up === 0))
+      .sort((a, b) => b.up - a.up)
+      .slice(0, 2);
+    out.push(t);
   }
   return out;
 }
@@ -549,42 +584,87 @@ function clampText(text, limit) {
 function commentTopics(comments, n = 2) {
   return (comments || [])
     .map((c) => String((c && c.text) || '').replace(/\s+/g, ' ').trim())
-    .filter((t) => t.length >= 6)
+    .filter((t) => t.length >= 8 && !/^[a-z0-9]+$/i.test(t))
     .slice(0, n)
     .map((t) => t.slice(0, 30));
+}
+
+// 帖子体裁：资讯 / 攻略 / 评测 / 观点 / 玩梗。梗帖不能走"压缩总结"，
+// 原文就是作品本身，压一句就毁一句。
+const POST_KINDS = new Set(['news', 'guide', 'review', 'opinion', 'meme']);
+
+// 喂给模型的评论素材：主评论带赞数、楼主/作者赞过标记，下面挂 2 条高赞回复。
+// 拍平成一句话喂进去，模型分不清谁在接谁，也就分不清"接梗"和"自己另起话题"。
+function commentDigest(comments) {
+  return (comments || []).map((c, i) => {
+    const flags = [];
+    if (c.isOwner) flags.push('楼主');
+    if (c.isAward) flags.push('作者赞过');
+    const mark = [];
+    if (c.up) mark.push(`${c.up} 赞`);
+    if (flags.length) mark.push(flags.join('、'));
+    const head = `${i + 1}. ${c.user}${mark.length ? `（${mark.join('，')}）` : ''}：${String(c.text || '').replace(/\s+/g, ' ').trim()}`;
+    const reps = (c.replies || [])
+      .map((r) => `    └ ${r.user}${r.up ? `（${r.up} 赞）` : ''}：${String(r.text || '').replace(/\s+/g, ' ').trim()}`);
+    return [head, ...reps].join('\n');
+  }).join('\n');
+}
+
+// 模型偶尔会把"用户名：评论原文"整段塞进话题，或者只剩一个"标签 · "空壳。
+// 这里只做格式清洗，不改内容；水贴不给位置。
+function tidyTopics(list) {
+  return (Array.isArray(list) ? list : [])
+    .map((t) => String(t || '').trim().replace(/\s+/g, ' '))
+    .filter((t) => t && t.length <= 20 && !/^水\s*·/.test(t) && !/^[^·]{1,3}·$/.test(t))
+    .slice(0, 4);
 }
 
 async function buildSummary(post, comments, { signal } = {}) {
   const s = settings();
   const limit = s.summaryChars;
-  const bodyLen = bodyOf(post).length;
-  const tooLong = bodyLen > limit;
+  const bodyText = bodyOf(post);
+  const bodyLen = bodyText.length;
+  // 真正的"长文压缩"门槛是 maxTextChars；220 字以内本来就是正常篇幅，不该标"已压缩"
+  const tooLong = bodyLen > s.maxTextChars;
 
   if (!s.useModel) {
     return {
       mode: 'summary',
+      kind: 'news',
       summary: ruleSummary(post, { maxChars: limit }),
+      aside: '',
       topics: commentTopics(comments, 2),
       byModel: false,
       compressed: tooLong
     };
   }
 
-  const cmtText = comments.slice(0, s.commentCount).map((c, i) => `${i + 1}. ${c.user}：${c.text}`).join('\n');
-  const bodyText = bodyOf(post) || '（这条没有文字正文，是视频/动态帖）';
+  const cmtText = commentDigest(comments.slice(0, s.commentCount));
 
-  const system = '你在帮群友读一条小黑盒帖子，只做归纳，不发表立场，不编造。'
-    + '输出严格 JSON：{"summary":"...","topics":["...","..."]}'
-    + `\nsummary 要求：不超过 ${limit} 字，必须压缩${tooLong ? '，不要保留原文的分点结构' : ''}，`
-    + '但要保留原文里的关键信息（数字、做法、结论、装备/价格等），不要把内容抽象成一句口水话；'
-    + '说清这条帖子讲了什么、结论或观点是什么；不要以"这篇帖子""作者表示"开头；不要复述标题；不要加 emoji。'
-    + '\ntopics 要求：把评论按"实际在聊什么"归类，不要一条评论凑一条话题。'
-    + '每条格式固定为「标签 · 内容」，标签从争议 / 质疑 / 玩梗 / 经验 / 提问 / 对比 / 吐槽 里挑最贴切的两个字，'
-    + '内容不超过 16 字，要能看出声量（多数 / 不少人 / 少数 在聊什么）。'
-    + '评论集中在一个方向就只给 1 条；方向多再给 2~4 条，最多 4 条；没有评论就给空数组；不要编造评论里没有的方向。';
+  const system = '你在帮群友读一条小黑盒帖子。只描述帖子本身，不发表立场，不编造，不补充帖子里没有的信息。'
+    + '\n\n第一步判断体裁 postKind，只能取这五个值之一：'
+    + '\n- news 资讯/新闻/爆料/公告；guide 攻略/教程/配置/做法；review 评测/体验/使用感受；opinion 观点/讨论；'
+    + '\nmeme 玩梗/整活/段子/仿写/接龙/错位调侃——只有帖子本身就是一段玩笑文字或梗图时才选这个。'
+    + '\n\n输出严格 JSON：{"postKind":"...","summary":"...","aside":"...","topics":["...","..."]}'
+    + `\n\nsummary 规则：`
+    + `\n- 非 meme：不超过 ${limit} 字${tooLong ? '。帖子很长，只抓最关键的几点，不要保留原文的分点结构' : '，保留原文的关键细节（数字、做法、结论、装备/价格）'}；`
+    + '说清讲了什么、结论或观点是什么；不要以"这篇帖子""作者表示"开头；不要复述标题；不要加 emoji。'
+    + '\n- meme：summary 必须给空字符串。梗帖正文由程序原样照抄，你改写一个字都会把笑点改没。'
+    + '绝不要给梗帖加"网传/据悉/官方/爆料/流出"这类信源词——帖子里没写的性质不能写。'
+    + '\n\naside 规则：一句话点出梗在哪，不超过 60 字，例如"把赐神之心的排比套在璃月角色上，包袱在最后"。'
+    + '非 meme 帖给空字符串；梗一看就懂也给空字符串，别硬解释，解释多了反而扫兴。'
+    + '\n\ntopics 规则：把评论按"实际在干什么"归类，标签只能取 接梗 / 补设定 / 吐槽帖本身 / 疑问 / 观点 / 水。'
+    + '\n- 接梗 = 顺着帖子的梗往下续、改词、谐音、接下一句；梗帖优先给这个，直接引用赞最高的那条原话'
+    + '\n- 补设定 = 解释原作背景、补设定的"懂哥"；吐槽帖本身 = 评论在讨论这条帖子自身（抄格式、出处、发帖人）；'
+    + '\n- 疑问 = 真在提问；观点 = 正经表态；水 = 无意义短回复，能不给就不给。'
+    + '\n每条格式「标签 · 内容」，内容不超过 16 字，要能看出声量（多数 / 不少人 / 少数）。'
+    + '\n注意：整活圈里"参考文献/出处/抄格式"是玩梗术语，说的是段子的模板来源，不是学术引用，'
+    + '不要读成"质疑来源可信度"。梗帖不要给"争议/质疑"这种标签，除非评论区真的在对骂。'
+    + '\n评论集中在一个方向就只给 1 条；方向多再给 2~4 条，最多 4 条；没有评论给空数组；不要编造评论里没有的方向。'
+    + '\n如果挑出来的楼全是 0 赞的水回复、没有一句像样的话，topics 直接给空数组，别为凑数硬编方向。';
 
   const user = `标题：${post.title}\n\n正文：\n${bodyText.slice(0, 4000)}`
-    + (cmtText ? `\n\n评论区（共 ${post.commentNum} 条，这是前几条）：\n${cmtText}` : '\n\n评论区：暂无评论');
+    + (cmtText ? `\n\n评论区（帖子共 ${post.commentNum} 条，下面是按赞挑出来的主楼，缩进是它的回复）：\n${cmtText}` : '\n\n评论区：暂无评论');
 
   const ask = (extra = '') => chatJson(
     [{ role: 'system', content: system + extra }, { role: 'user', content: user }],
@@ -599,18 +679,22 @@ async function buildSummary(post, comments, { signal } = {}) {
   // 模型不一定听话给 JSON：先按 JSON 取，取不到就从纯文本里捞，别把好总结浪费掉
   const takeFrom = (out) => {
     const parsed = cleanJson(out);
-    if (parsed && typeof parsed.summary === 'string' && parsed.summary.trim()) {
+    if (parsed && typeof parsed === 'object') {
+      const kind = POST_KINDS.has(String(parsed.postKind || '')) ? String(parsed.postKind) : 'news';
+      const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
+      const aside = typeof parsed.aside === 'string' ? parsed.aside.trim().slice(0, 80) : '';
+      if (kind !== 'meme' && !summary) return null;
       return {
-        summary: parsed.summary.trim(),
-        topics: Array.isArray(parsed.topics)
-          ? parsed.topics.map((t) => String(t).trim().slice(0, 20)).filter(Boolean).slice(0, 4)
-          : []
+        kind,
+        summary,
+        aside,
+        topics: tidyTopics(parsed.topics)
       };
     }
     const plain = String(out || '').replace(/```(?:json)?/gi, '').trim();
     const m = plain.match(/"summary"\s*:\s*"([\s\S]*?)"\s*(?:,\s*"topics"|\})/);
-    if (m) return { summary: m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').trim(), topics: [] };
-    if (!plain.includes('"summary"') && plain.length >= 20) return { summary: plain, topics: [] };
+    if (m && m[1].trim()) return { kind: 'news', summary: m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').trim(), aside: '', topics: [] };
+    if (!plain.includes('"summary"') && plain.length >= 20) return { kind: 'news', summary: plain, aside: '', topics: [] };
     return null;
   };
 
@@ -620,13 +704,47 @@ async function buildSummary(post, comments, { signal } = {}) {
       warn('模型没按 JSON 返回，重试一次');
       got = takeFrom(await ask('\n注意：上一次输出格式不合要求。这次只输出 JSON 对象本身，不要解释、不要代码块。'));
     }
-    if (!got || !got.summary) throw new Error('模型两次都没给出可用总结');
-    let summary = got.summary.replace(/^["“]|["”]$/g, '');
-    summary = clampText(summary, limit);
-    return { mode: 'summary', summary, topics: got.topics, byModel: true, compressed: tooLong };
+    if (!got) throw new Error('模型两次都没给出可用结果');
+
+    // 梗帖：正文由本地原样填，模型只负责"梗在哪"和评论归类，一个字都不让它改
+    if (got.kind === 'meme' && bodyLen >= 8 && bodyLen <= s.memeChars * 1.5) {
+      return {
+        mode: 'summary',
+        kind: 'meme',
+        // 抓来的正文段间常带空行，梗帖靠节奏吃饭，折成单换行更接近原帖
+        summary: bodyText.slice(0, s.memeChars).replace(/\n{2,}/g, '\n'),
+        aside: got.aside,
+        topics: got.topics,
+        byModel: true,
+        compressed: bodyLen > s.memeChars
+      };
+    }
+
+    if (!got.summary) throw new Error('非梗帖但模型没给总结');
+    const summary = clampText(got.summary.replace(/^["“]|["”]$/g, ''), limit);
+    return {
+      mode: 'summary',
+      kind: got.kind === 'meme' ? 'news' : got.kind,
+      summary,
+      aside: '',
+      topics: got.topics,
+      byModel: true,
+      compressed: tooLong
+    };
   } catch (e) {
     warn(`总结失败，改用规则摘要：${e?.message ?? e}`);
-    return { mode: 'summary', summary: ruleSummary(post, { maxChars: limit }), topics: commentTopics(comments, 2), byModel: false, compressed: tooLong };
+    // 模型挂了也别糟蹋短帖：有真正文、160 字以内直接照录，大概率是段子或短讯，硬压反而失真。
+    // 只有 desc 摘要、没有正文的帖子不在此列——那段是接口给的营销摘要，不是作者原文。
+    const brief = String(post.text || '').trim().length > 0 && bodyLen <= 160;
+    return {
+      mode: 'summary',
+      kind: brief ? 'meme' : 'news',
+      summary: brief ? bodyText.replace(/\n{2,}/g, '\n') : ruleSummary(post, { maxChars: limit }),
+      aside: '',
+      topics: commentTopics(comments, 2),
+      byModel: false,
+      compressed: brief ? false : tooLong
+    };
   }
 }
 
@@ -757,13 +875,22 @@ function buildCaption(post, sum, comments) {
   if (post.favourCount) meta.push(`${post.favourCount} 赞`);
   if (meta.length) lines.push(meta.join(' · '));
 
-  if (sum.summary) {
+  if (sum.kind === 'meme' && sum.summary) {
+    // 梗帖：原文照录，不改一个字；梗看不懂时补一句短的，看得懂就什么也不加
     lines.push('');
     lines.push(sum.summary);
-  }
-  // 只有真压缩过才标注；原文本来就短、只是照常总结的不加这句，免得文案说谎
-  if (sum.mode === 'summary' && sum.compressed) {
-    lines.push(`（原文 ${post.textLen} 字，已压缩）`);
+    if (sum.compressed) lines.push('（原文太长，后面略了）');
+    else if (sum.aside) {
+      lines.push('');
+      lines.push(`（梗：${sum.aside}）`);
+    }
+  } else if (sum.summary) {
+    lines.push('');
+    lines.push(sum.summary);
+    // 只有真压缩过才标注；原文本来就短、只是照常总结的不加这句，免得文案说谎
+    if (sum.mode === 'summary' && sum.compressed) {
+      lines.push(post.textLen ? `（原文 ${post.textLen} 字，已压缩）` : '（原文较长，已压缩）');
+    }
   }
   if (sum.mode === 'vision') {
     lines.push(`（图帖 ${post.imageCount || 0} 张${sum.byModel ? '，按画面整理' : '，画面没解析出来'}）`);
@@ -774,8 +901,8 @@ function buildCaption(post, sum, comments) {
     lines.push('');
     lines.push('评论区在聊：');
     for (const t of sum.topics) lines.push(`· ${t}`);
-  } else if (sum.mode !== 'raw' && comments.length) {
-    // 没有模型时，退化成直接贴两条高赞/早期评论
+  } else if (sum.mode !== 'raw' && !sum.byModel && comments.length) {
+    // 模型没跑起来时，退化成直接贴两条高赞评论；模型判"评论区没东西"就尊重它，不硬凑
     lines.push('');
     lines.push('评论区在聊：');
     for (const c of comments.slice(0, 2)) lines.push(`· ${c.text.slice(0, 40)}`);
@@ -902,9 +1029,9 @@ async function handlePost({ chatKey, id, url, signal }) {
     log('按配置不转发图片（sendImages=false），只发文字');
   }
 
-  log(`已转发「${post.title}」：正文 ${post.textLen} 字、图 ${post.imageCount || 0} 张、评论 ${comments.length} 条、`
-    + `${sum.mode === 'vision' ? (sum.byModel ? '看图整理' : '看图失败兜底') : (sum.byModel ? '模型总结' : '规则摘要')}`
-    + `${sum.compressed ? '（已压缩）' : ''}`);
+  log(`已转发「${post.title}」：正文 ${post.textLen} 字、图 ${post.imageCount || 0} 张、评论 ${comments.length} 楼、`
+    + `${sum.mode === 'vision' ? (sum.byModel ? '看图整理' : '看图失败兜底') : (sum.kind === 'meme' ? '梗帖照录' : (sum.byModel ? `模型总结(${sum.kind})` : '规则摘要'))}`
+    + `${sum.compressed ? (sum.kind === 'meme' ? '（原文截断）' : '（已压缩）') : ''}`);
   return { segments: [{ type: 'text', text: caption }] };
 }
 

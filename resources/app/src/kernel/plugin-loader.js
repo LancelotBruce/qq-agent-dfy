@@ -244,7 +244,10 @@ export function resolveEntrySafe(dir, entry) {
 // 代码指纹校验会照盘重算整目录 sha256（扩展目录带素材，单个 2~3 秒）。
 // 权限/能力访问路径按"工具 × 提供者"逐次校验，一次 /api/tools/availability
 // 会被放大成 8~15 秒，控制台（设置页）整队列堵死（2026-11-14 定性）。
-// 同一指纹 1.5s 内复用结果：内容真变了 fs-watch 会重载实例，晚一个窗口无害。
+// 同一指纹 30s 内复用结果：内容真变了 fs-watch 会重载实例并换 fingerprint，
+// 晚一个窗口无害。注意阈值只能往大不能往小 —— 每次未命中都要照盘重算整目录
+// sha256（实测 190~254ms/次，panel-adapters.js:60 每个活跃插件调一次），
+// 调小等于让尖峰来得更密。
 const freshFingerprintMemo = new Map();
 function freshFingerprint(dir, fingerprint) {
   const key = `${dir}\u0000${fingerprint ?? ''}`;
@@ -272,6 +275,7 @@ export function createPluginLoader({
   watch = fs.watch, // Host-only native watcher injection; never exposed in plugin SDK.
   kernelDeps = null, // 保留旧构造参数；不交给任何插件。
   sdkHost = {},    // 窄的宿主操作，不暴露内核对象。
+  progress = null, // 宿主拥有的进度写入口；插件只写不读，见 kernel/progress.js
 } = {}) {
   // entries: Map<id, { manifest, dir, status, loadError, instance, ctx, tools:[] }>
   const entries = new Map();
@@ -487,6 +491,9 @@ export function createPluginLoader({
         protectionSupported: protectedStorage.supported,
         get dir() { guard(); return ns.dir; },
       },
+      // 工作进度：插件只写自己的任务节点，读与渲染全归宿主面板。
+      // 没有注入时保持 undefined，老插件照旧自己写 plugin-progress。
+      ...(progress ? { progress: progress.for(manifest.id, { name: manifest.name }) } : {}),
       registerCommand: (name, handler, { privateFromAllowedGroups = [] } = {}) => {
         guard();
         if (typeof name !== 'string' || !/^\/[\p{L}\p{N}_-]{1,48}$/u.test(name) || typeof handler !== 'function') throw new Error('聊天指令需要 /名称 和处理函数');

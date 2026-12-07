@@ -45,7 +45,7 @@ export default {
         if (args.beforeId != null) list = list.filter((m) => m.id < Number(args.beforeId));
         const end = Math.max(0, list.length - offset);
         list = list.slice(Math.max(0, end - n), end);
-        return { ok: true, result: { count: list.length, messages: list.map((m) => ({ messageId: m.mid ?? m.id, time: m.ts ?? m.time ?? null, sender: `${m.senderName ?? ''}(QQ:${m.senderId ?? ''})`, senderId: String(m.senderId ?? ''), text: String(m.text ?? '') })) } };
+        return { ok: true, result: { count: list.length, messages: list.map((m) => ({ messageId: m.mid ?? m.id, time: m.ts ?? m.time ?? null, sender: `QQ:${m.senderId ?? ''}(${m.senderName ?? ''})`, senderId: String(m.senderId ?? ''), text: String(m.text ?? '') })) } };
       },
     });
 

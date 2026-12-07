@@ -13,7 +13,10 @@ const PERSIST_THROTTLE_MS = 2000;     // 12-data §3.5：每会话 2 秒最多�
 const INDEX_DEBOUNCE_MS = 5000;       // 12-data §3.6：索引缓存防抖
 const SUMMARY_FIELDS = ['id', 'chatKey', 'startedAt', 'endedAt', 'status', 'waitUntil', 'activity', 'progress',
   'webSearchCount', 'outcome', 'usage', 'vendor', 'model', 'trigger', 'promptChars', 'rounds',
-  'sent', 'error', 'finishReason', 'excludedTools', 'contextReason', 'contextTier', 'verified', 'proactive', 'providerId', 'provider', 'providerName', 'modelName', 'background', 'kind', 'source'];
+  'sent', 'error', 'finishReason', 'noreplyCause', 'excludedTools', 'contextReason', 'contextTier', 'verified', 'proactive', 'providerId', 'provider', 'providerName', 'modelName', 'background', 'kind', 'source',
+  // 第 14 条 B：终态会话降级为摘要桩后，retrySession 仍需 triggerEntryIds 精确定位触发消息；
+  // abortedOnBoot 保留在摘要里，UI 的「启动回收」标记不因桩化丢失。
+  'triggerEntryIds', 'abortedOnBoot'];
 
 function newSessionId() {
   return `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
@@ -52,6 +55,13 @@ export function createSessionRegistry({ dataDir, log = console, keepSessionFiles
   let totalsFloor = null; // 同进程内保留下限，留档清理后缓存损坏也不能抹掉已累计值。
 
   function fileOf(id) { return path.join(dir, `${id}.json`); }
+
+  /** 第 14 条 B：终态会话降级为摘要桩（非枚举 __stub 标记，不进 JSON/SSE/structuredClone）。 */
+  function stubify(id, s) {
+    const stub = summary(s);
+    Object.defineProperty(stub, '__stub', { value: true, enumerable: false, configurable: true });
+    byId.set(id, stub);
+  }
 
   function summary(s) {
     const out = {};
@@ -196,6 +206,13 @@ export function createSessionRegistry({ dataDir, log = console, keepSessionFiles
   /** 运行中节流写（2s）；其它状态立即写。 */
   function update(s, patch) {
     flushStream(s.id);
+    // 第 14 条 B：终态会话以摘要桩驻留（reconcile 后内存只留摘要投影）；写路径按需读盘
+    // 复活活对象——重试（update 把桩会话改回 waiting）拿到的是全对象，语义与未驱逐前一致。
+    const resident0 = byId.get(s.id);
+    if (resident0?.__stub) {
+      const full = readJsonSafe(fileOf(s.id), null);
+      if (full?.id === s.id) { byId.set(s.id, full); s = full; }
+    }
     // 旧终态文件已经计过账；重试沿用同一 ID 时，仅累加新尝试的差值。
     if (!['running', 'waiting'].includes(s.status)) {
       s.accountedUsage ??= { ...s.usage, webSearchCount: Number(s.webSearchCount) || 0, counted: Boolean(s.usage?.calls || s.usage?.totalTokens) };
@@ -244,6 +261,7 @@ export function createSessionRegistry({ dataDir, log = console, keepSessionFiles
     persistNow(s);        // finish 立即写，包含已累计快照与失败日档基线供重试/重启使用
     writeIndexCacheSoon();
     bus?.emit('session.end', summary(s));
+    if (!['running', 'waiting'].includes(s.status)) stubify(s.id, s); // 第 14 条 B：终态降级摘要桩
     trimCompleted();
     return s;
   }
@@ -296,11 +314,20 @@ export function createSessionRegistry({ dataDir, log = console, keepSessionFiles
   }
 
   /** peek 不克隆：SSE 富载荷必须随推（sent/finishReason/error/endedAt）——否则"已发送"徽标要等轮询。 */
-  function peek(id) { return byId.get(id) ?? null; }
+  // 第 14 条 B：byId 只驻留运行中/等待中的活对象；终态会话按需读盘克隆（终态内容不再变化，
+  // 读盘克隆与活对象等价，abortSession/retrySession 等控制路径不会拿到 null）。
+  function peek(id) {
+    const live = byId.get(id);
+    if (live) return live;
+    if (!/^[A-Za-z0-9_-]+$/.test(String(id))) return null;
+    const disk = readJsonSafe(fileOf(id), null);
+    return disk?.id === id ? disk : null;
+  }
   /** get 克隆：调用方改副本不丢活对象更新（§6.4 实现细节事故注）。 */
   function get(id) {
     const s = byId.get(id);
-    if (s) return structuredClone(s);
+    if (s && !s.__stub) return structuredClone(s);
+    // 第 14 条 B：终态会话以摘要桩驻留——详情面板要全对象（messages/调用详情），按需读盘。
     if (!/^[A-Za-z0-9_-]+$/.test(String(id))) return null;
     const disk = readJsonSafe(fileOf(id), null);
     return disk?.id === id ? structuredClone(disk) : null;
@@ -381,7 +408,16 @@ export function createSessionRegistry({ dataDir, log = console, keepSessionFiles
         }
       } catch { /* 空目录 */ }
       if (files && cursor < files.length) reconcileTimer = setImmediate(batch);
-      else reconcileComplete = true;
+      else {
+        reconcileComplete = true;
+        // 第 14 条 B：reconcile 完成后不再让 byId 常驻全部会话全对象——终态会话降级为
+        // 摘要桩（__stub 非枚举标记），get 按需读盘取全对象、update 写时复活活对象；
+        // 运行中/等待中的会话保留活对象（update/finish/abort 依赖其身份与状态）。
+        // listSummaries/todayUsage/trimCompleted/遥测恢复均只读 summary 或扫盘，不依赖全对象驻留。
+        for (const [id, s] of byId) {
+          if (s && !['running', 'waiting'].includes(s.status)) stubify(id, s);
+        }
+      }
     };
     reconcileTimer = setImmediate(batch);
   }

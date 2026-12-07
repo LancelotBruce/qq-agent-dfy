@@ -3,44 +3,16 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>插件工作进度</title>
+<title>进度条</title>
 <link rel="stylesheet" href="panel.css" />
-<script>
-/* 握手兜底：宿主只在 iframe load 时单发一次 panel.init，
- * 模块脚本晚一步执行就永远收不到，所以最早在这里挂监听并回 ready。 */
-(function () {
-  var hs = window.__ffcHandshake = { nonce: '', panel: 'fish-find-chicken-panel', sent: false };
-  window.__ffcWaiters = [];
-  function reply(force) {
-    if (!hs.nonce || (hs.sent && !force)) return false;
-    try {
-      parent.postMessage({ jsonrpc: '2.0', method: 'panel.ready', meta: { nonce: hs.nonce, panel: hs.panel } }, '*');
-      hs.sent = true;
-      return true;
-    } catch (e) { return false; }
-  }
-  window.__ffcReplyReady = reply;
-  window.addEventListener('message', function (event) {
-    var m = event && event.data;
-    if (!m || m.jsonrpc !== '2.0' || m.method !== 'panel.init') return;
-    var p = m.params || {};
-    if (p.nonce) hs.nonce = String(p.nonce);
-    if (p.panel) hs.panel = String(p.panel);
-    reply(false);
-    var list = window.__ffcWaiters || [];
-    window.__ffcWaiters = [];
-    for (var i = 0; i < list.length; i++) { try { list[i] && list[i](); } catch (e) {} }
-  });
-  setTimeout(function () { reply(true); }, 300);
-})();
-</script>
+<script src="handshake.js"></script>
 </head>
 <body data-panel="fish-find-chicken">
 <main>
   <header class="head">
     <div>
-      <div class="eyebrow">PLUGIN WORK PROGRESS</div>
-      <h2>插件工作进度</h2>
+      <div class="eyebrow">WORK PROGRESS</div>
+      <h2>进度条</h2>
       <div id="meta" class="muted">正在连接宿主…</div>
     </div>
     <div class="head-actions">
@@ -59,7 +31,7 @@
         <h3>最近任务</h3>
         <button id="refresh" class="btn ghost" type="button">刷新</button>
       </div>
-      <div id="history" class="history"><div class="empty">还没有任务记录。群里发 <code>/某群友找鸡</code>、贴 B 站链接或小黑盒帖子试试。</div></div>
+      <div id="history" class="history"><div class="empty">还没有任务记录。群里发 <code>/鱼鱼找鸡</code>、贴 B 站链接或小黑盒帖子、贴音乐链接试试。</div></div>
     </section>
   </div>
 
