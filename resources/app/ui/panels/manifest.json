@@ -565,6 +565,14 @@
           "path": "/api/config"
         },
         {
+          "method": "GET",
+          "path": "/api/qq-autostart"
+        },
+        {
+          "method": "POST",
+          "path": "/api/qq-autostart"
+        },
+        {
           "method": "POST",
           "path": "/api/prompt-preview"
         },
