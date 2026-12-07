@@ -18,7 +18,7 @@ QQ Agent 是一套「薄内核 + 全插件」架构的 QQ 机器人桌面端：E
 
 ## 运行方式
 
-**整包改成三包分发。** 11-26 那个单文件便携包随旧 Release `v0.5.1-dfy.1` 下线（附件已归档，不再对外）。现行稳定版 `v0.5.4` 把整包拆成三个附件：核心运行时（155 MB）、核心应用（3 MB 上下）、插件合集（3.9 MB），按「发布包」一节的顺序解压到同一目录即可运行。启动器也能一条命令拉齐再装：
+**整包改成三包分发。** 11-26 那个单文件便携包随旧 Release `v0.5.1-dfy.1` 下线（附件已归档，不再对外）。现行稳定版 `v0.5.4` 把整包拆成三个附件：核心运行时（155 MB）、核心应用（2.8 MB）、插件合集（3.3 MB），按「发布包」一节的顺序解压到同一目录即可运行。启动器也能一条命令拉齐再装：
 
 ```powershell
 pwsh tools/install/setup.ps1 -Action download -Tag v0.5.4 -Source .\release-split
@@ -47,14 +47,14 @@ pwsh tools/install/setup.ps1 -Action install  -Source .\release-split -Target D:
 
 ## 目录结构
 
-文件总数看着多，是因为内核快照本身就有 520 多个文件，不是散落的杂物。仓库只有四块：
+文件总数看着多，是因为内核源码本身就有 514 个文件，不是散落的杂物。仓库只有四块：
 
 | 目录 | 文件数 | 是什么 | 什么时候动 |
 |---|---|---|---|
-| `resources/app/` | 约 520 | 上游内核源码快照（对应安装根的 `resources\app`） | 只有改内核才动 |
-| `extensions/` | 127 | 15 个插件 + 3 个技能（实际启用位置） | 日常改插件就在这里 |
+| `resources/app/` | 514 | 上游内核源码快照（对应安装根的 `resources\app`） | 只有改内核才动 |
+| `extensions/` | 133 | 16 个插件 + 3 个技能（实际启用位置） | 日常改插件就在这里 |
 | `tools/` | 7 | `pack-split.ps1` 打包（含 `__manifest__.json` 清单）、`apply-package.ps1` 单包安全安装、`install/` 整套安装启动器、`mp-diag.ps1` 记忆晋升诊断、`gen-docs.ps1` 重生成两份目录文档 | 改打包或安装规则才动 |
-| `docs/` | 2 | 自动生成的目录树与可视化页 | 每次提交后重生成，不用手改 |
+| `docs/` | 3 | 自动生成的目录树与可视化页，外加一份同类开源项目参考清单 | 每次提交后重生成，不用手改 |
 
 根目录只放 `README.md`、`LICENSE`、`NOTICE`、`.gitignore`、`setup.cmd` 五份文件，不放别的东西；插件自带的 `README.md` / `CHANGELOG.md` 留在各自插件目录里，跟插件一起走。内核内部结构：
 
@@ -74,28 +74,29 @@ resources/app/
 
 | 插件 | 版本 | 作用 |
 |---|---|---|
-| affinity | 1.7.3 | 记录群友对机器人的好感度、群友之间的关系网，支持主人记账打赏 |
+| affinity | 1.7.5 | 记录群友对机器人的好感度与群友之间的关系网：按回复里的隐藏情绪标记涨跌、常发言缓慢加分，等级越高越不容易掉分；主人可口头调分或按打赏记账，面板能看名单、手改、导出 Excel。对外提供只读能力 `affinity.read(chatKey, uids)`，供别的插件按人取用（不写库、不落盘、查不到返回 `known:false`） |
 | ai-flavor | 1.0.4 | 治 AI 八股腔：13 类禁句清单（承诺腔 / 自证腔 / 算账腔 / 称重腔 / 托词腔…），每轮只展示最常用的四类、随机抽样后挂在本轮 user 末尾；草稿里出现的八股句只换独立成句的短语（按位切片，句中夹带只告警不改） |
 | bili-video | 1.0.5 | 识别 B 站链接与分享卡片（含 b23.tv 短链），下载视频发群并附标题 / UP 主 / 时长；不走模型 |
 | cache-stability | 1.0.1 | 把易变内容（记忆、表情）移到历史之后，提高输入前缀复用率 |
 | chatter-guard | 1.0.1 | 连续发表情或灌水时主动收口 |
 | conversation-memory | 1.1.2 | 把聊天压缩成日块索引，按需检索长期记忆，平时不进提示词 |
 | dfy-chronicle | 1.0.10 | 调试编年史：把 2026-10-27 → 12-04 这 39 天做成结构化档案（16 段主线、90 条要点、10 起事故、8 组数字、7 条口径、6 个未决项），聊天发「/编年史」查总览、按关键词查条目、看详情或发长图；仓库侧按公开口径脱敏（正文无具体 QQ 号与群号），纯本地只读，不改人设、不动记忆 |
-| dfy-state | 0.1.0 | 状态灯：精力 / 心情 / 不适 / 困意四项，惰性结算、重启保留；`/状态 累/困/难受/好了` 手动调，工具 `state_get` / `state_set`；默认只记账、不注入提示词（设置页可开，最多 40 字追加在末条 user 消息后） |
-| fish-find-chicken | 1.3.1 | 群友引用一张图后发「/鱼鱼找鸡」，用 SauceNAO 与谷歌 Lens 反查图的出处与可能对应的账号，结果直接回群；不走模型、不花 token，常与「这图是谁」的追问配套 |
+| dfy-state | 0.5.0 | 状态灯：精力 / 心情 / 不适 / 困意四项，惰性结算、重启保留；`/状态 累/困/难受/好了` 手动调，工具 `state_get` / `state_set`。第五版起心情多一路来源——**本轮开口的人是谁**：只取触发批里的发送者，走 affinity 的只读能力拿好感度档位（只认档位不认分数），不直读别人的数据文件；默认仍只记账，注入提示词要在设置页打开 |
+| fish-find-chicken | 1.4.2 | 群友引用一张图后发「/鱼鱼找鸡」，用 SauceNAO / 谷歌 Lens / Yandex 等反查图的出处与可能对应的账号，结果直接回群；查不到账号时给「最接近的图源 + 相似度 + 作者」，不拿近似结果凑结论。不走模型、不花 token，并把自己挂进控制台的「插件工作进度」面板 |
 | group-pacing | 1.0.2 | 群聊动态节奏：按最近 60 秒的发言人数与密度自动缩短等待（3 人 12 秒、4 人 8 秒、5 人以上 5 秒），忙时档位保持 120 秒后按 30 秒一档回落，避免把四五个人同时说的话压进同一批 |
-| memory-plus | 2.14.4 | 长期 / 短期两层记忆，接管控制台「记忆」页，含整理、检索、回档、省 token 护栏；对象污染护栏覆盖五条写入路径（别人的名字开头、群事件流水式记录不写进该号档案）；档案默认目录按数据目录解析，不再硬编码旧机路径 |
-| music-link-voice | 1.1.0 | 群里出现酷狗 / QQ音乐 / 网易云 / 酷我的歌曲链接就转成一条 QQ 语音条，另有「/点歌 歌名」与模型工具 music_voice；走 Q音音频取链，不经过模型、零 token，付费歌需自备会员 uin 与 key |
+| memory-plus | 2.15.0 | 长期 / 短期两层记忆，接管控制台「记忆」页，含整理、检索、回档、省 token 护栏；对象污染护栏覆盖五条写入路径（别人的名字开头、群事件流水式记录不写进该号档案）。2.15.0 起整理过程写进「插件工作进度」面板（阶段文字实时落盘、留 12 条历史，写盘失败不影响整理），并修掉 `store.recent` 传对象当条数的老错——那会把整个会话史当成窗口 |
+| music-link-voice | 2.7.0 | 两条路径：① 群里出现酷狗 / QQ音乐 / 网易云 / 酷我的歌曲链接，钩子直接转成 QQ 语音条（不花 token）；② 是否在点歌交给模型判断，模型调 `music_voice`，插件负责认歌 → 认版本 → 没版权直说 → 取音频，语音条前先报歌名 / 歌手 / 哪个版本。同曲按次数递进（第 2 次带印象、第 3 次不耐烦、到阈值拒发），有冷却与「认歌用哪个模型」的设置，付费歌需自备会员 uin 与 key |
 | sticker-steal | 5.5.10 | 自动收集群友表情到本地库并按需配图；启用后接管「发表情」这件事 |
 | topic-ledger | 1.3.8 | 群聊话题台账：按话题归档、回溯与补录，减少重复讨论；台账页支持「精修收尾 / 强制收尾」、页头「全部精修 / 全部收尾」，右上角「编辑」可勾选两条相邻链「合并所选」；对应工具 `force_close` / `merge_chains` |
-| xhh-post | 1.0.12 | 识别小黑盒帖子链接，抓正文与评论后压缩成一段总结发群 |
+| viper-mode | 1.1.2 | 毒蛇模式：群里 @ 它说「开启毒蛇模式」，语气才切成尖酸刻薄、阴阳怪气——只拆话里的漏洞，不骂人。未激活时一句语料都不进提示词；开关在入站由钩子判定并落盘，不靠模型自觉；语料 152 句 / 14 类，其中一半以上是不依赖证据链的判决、降格与反问 |
+| xhh-post | 1.1.0 | 识别小黑盒帖子链接，抓正文与评论后整理成一段发群。先判体裁：资讯 / 攻略 / 评测 / 观点压成摘要，玩梗帖原文照录不改写；评论按「接梗 / 补设定 / 吐槽帖本身 / 疑问」分层；纯图 / 视频帖让视觉模型写画面描述 |
 
 ### 插件的来源与二次开发
 
 表里没有一个是「原版原样」的插件，全部经过二次开发，别拿它和市场版对照着用：
 
 - **起步来源**：多数插件最早是从原作者 Kondius 的「插件市场」下载的版本，作为起点；另一部分（`bili-video`、`xhh-post`、`dfy-chronicle` 等）直接在本地从零写的。粗略分辨法：看 `plugin.json` 的 `author`，写「本机定制 / 本地自建 / 为 QQ Agent 定制」的基本是自建或大改。
-- **版本已经跑偏**：这些插件是长期在本机群聊里按真实反馈迭代出来的，版本号和功能都远超市场版（如 `memory-plus` 2.14.2、`sticker-steal` 5.5.10、`topic-ledger` 1.3.8）。不少插件的原始行为被整段替换，配置项、数据结构、提示词注入方式都与市场版不同，**不保证兼容**，旧插件目录请整目录替换而不是挑文件覆盖。
+- **版本已经跑偏**：这些插件是长期在本机群聊里按真实反馈迭代出来的，版本号和功能都远超市场版（如 `memory-plus` 2.15.0、`music-link-voice` 2.7.0、`sticker-steal` 5.5.10、`topic-ledger` 1.3.8）。不少插件的原始行为被整段替换，配置项、数据结构、提示词注入方式都与市场版不同，**不保证兼容**，旧插件目录请整目录替换而不是挑文件覆盖。
 - **融合了别处的思路**：分层记忆 + 按需检索、话题台账与收尾、好感度与关系网、抑制 AI 腔、前缀缓存稳定化等做法，参考了若干开源项目与同类机器人的实现，再按本机场景重写；思路可以借鉴，代码以本仓库为准。
 - **欢迎反馈**：觉得某处有更省 token / 更稳的实现思路，或有功能建议、兼容问题，欢迎开 Issue（附插件版本号 + 相关日志片段最有效）。若有更好的方案，会直接改进来。
 
@@ -109,7 +110,7 @@ resources/app/
 
 ## 本地运行
 
-本仓库不含运行时，需要一份已安装好的 QQ Agent 0.5.1 宿主（Electron 壳 + 协议端）：
+本仓库不含运行时，需要一份已安装好的 QQ Agent 0.5.4 宿主（Electron 壳 + 协议端）：
 
 1. 插件：把 `extensions/plugins/*`、`extensions/skills/*` 放进安装根的 `extensions/` 对应目录，重启宿主或在控制台「技能」页点重载。
 2. 内核：把 `resources/app` 覆盖到安装根的 `resources\app`（覆盖前先备份），再执行 `npm install --omit=dev` 补齐依赖。
@@ -146,7 +147,7 @@ pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控�
 1. **安装根结构**：可执行文件、`resources\app\package.json`、`src\kernel`、`bundled`、`extensions\plugins`、`node_modules`；并拿 `package.json` 的 `dependencies` 逐个核对是否真装上了；运行数据目录只确认在不在。
 2. **清单文件**：`.dfy-setup\state.json` 里记的文件逐个查在不在、大小对不对（`adopt` 建的基线带文件名+大小，能查出被删和被改）。没有清单的老目录会提示先 `adopt`。
 3. **数据目录口径**：`.qq-agent-install.json` 必须存在且能解析；`dataDirectory`、`extensionDirectory` 为空都算故障，不再静默回退。外部数据目录记在 `runtimeDataDirectory`（由 `-Action marker` 按运行实例写入），verify 优先认它；`dataDirectory` 保持 core 能接受的安装目录内相对路径，避免下次启动被 `src/install/state.js` 拒绝。
-4. **小包版本 vs 已装版本**：给了 `-Source` 就逐个比，**包比已装旧会直接告警**；合集包会拆开看里面的 15 个插件，同样能揪出“合集包夹带旧版”。
+4. **小包版本 vs 已装版本**：给了 `-Source` 就逐个比，**包比已装旧会直接告警**；合集包会拆开看里面的 16 个插件，同样能揪出“合集包夹带旧版”。
 5. **包内声明**：打开小包的 `__manifest__.json`，比对路径有没有、大小对不对；除了已知二进制后缀，其余文件一律按文本处理，先统一换行再比哈希，避免 CRLF/LF 误报（`.py`/`.txt`/`.yml` 不再被当成二进制直接报“大小不符”）；加 `-StrictBytes` 恢复字节级严格比较，加 `-DeepHash` 再比原始 SHA256。这一项只在**显式给了 `-Source`** 时才做——不给源就不会拿本机历史小包目录去比，避免版本不同源时刷出一片假警报。小包目录里若有 `SHA256SUMS.txt`（`pack-split.ps1` 会一并产出），再逐个核对包本身是否下全。
 6. **插件本身**：`plugin.json` 能否解析、`id` 是否与目录名一致、有没有 `index.js`、`panels[].entry` 指向的页面在不在（页面在 `ui\` 下的也认）；技能目录查 `skill.json`/`plugin.json` 与入口文件。
 
@@ -195,13 +196,13 @@ pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控�
 | 作者博客（开发后记 / 结语 / 使用说明） | <https://www.kondius.cn/> |
 | 原项目仓库（QQ Agent，作者已停更；仓库当前不可公开访问） | <https://github.com/K0nd1us/QQ-agent> |
 
-原项目 `package.json` 标注 `license: MIT`、`author: QQ Agent contributors`，作者本人署名 **Kondius**。本仓库是它的 **0.5.1 版本**的二开快照，不是官方仓库，也未获原作者背书。
+原项目 `package.json` 标注 `license: MIT`、`author: QQ Agent contributors`，作者本人署名 **Kondius**。本仓库是它 **0.5 版本**的二开快照（当前 `0.5.4`），不是官方仓库，也未获原作者背书。
 
 ### 开源声明
 
-1. **来源与身份**：本仓库是基于 Kondius 开发的 QQ Agent 5.x（0.5.1）修改而来的**非官方衍生版本**（modified version）。一切原始设计、内核代码与内置扩展的著作权归原作者；本仓库只对「新增/改写的插件与技能 + 脱敏整理」主张权利。
+1. **来源与身份**：本仓库是基于 Kondius 开发的 QQ Agent 5.x（上游 0.5 线）修改而来的**非官方衍生版本**（modified version）。一切原始设计、内核代码与内置扩展的著作权归原作者；本仓库只对「新增/改写的插件与技能 + 脱敏整理」主张权利。
 2. **许可**：上游与本仓库均采用 **MIT License**（全文见 `LICENSE`）。依 MIT 要求，本仓库保留原作者版权声明与许可全文，并在 `LICENSE` 中明确标注为修改版本、注明修改者。
-3. **修改范围**：内核 `resources/app` 为原样快照（仅替换账号/群号/本机路径为占位值、移除运行期数据）；`extensions/` 下的 15 个插件与 3 个技能为在本机长期迭代后的改写版，逐版变更见各自 `plugin.json` 的「更新记录」。
+3. **修改范围**：内核 `resources/app` 源自上游 0.5 代码，但已按本机长期使用持续演进（内核与界面都不再与上游一致），并做了脱敏——账号 / 群号 / 本机路径替换为占位值、移除运行期数据；`extensions/` 下的 16 个插件与 3 个技能是在本机长期迭代后的改写版，逐版变更见各插件目录的 `CHANGELOG.md`（部分插件另有 `plugin.json` 内的说明）。
 4. **不含内容**：Git 树内不分发 Electron 运行时（`QQ Agent.exe`、`*.dll`、`*.pak`）、`node_modules`、OneBot 协议端（SnowLuma）程序或其配置、任何账号/密钥/令牌/聊天记录/记忆库/表情库/日志。便携包（Releases 附件）内会带 Electron 运行时（Electron 与 Node 的开源许可见 `LICENSE.electron.txt`、`LICENSES.chromium.html`），但**仍不含协议端与任何个人数据**。
 5. **二次分发**：可以自由使用、修改、再分发，但**必须**保留 `LICENSE` 全文、本声明与原作者署名；介绍时请写成「基于 Kondius 的 QQ Agent」，不得标注为官方版本，也不得移除或改写版权行。
 6. **与第三方的关系**：本项目与腾讯 / QQ、哔哩哔哩、小黑盒、DeepSeek 等公司均无关联，相关名称仅用于说明兼容对象；SnowLuma 等第三方组件有各自的 EULA / PRIVACY，须另行遵守。
@@ -219,7 +220,7 @@ pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控�
 |---|---|---|---|
 | `QQAgent-dfy-0.5.4-core-runtime-YYYYMMDD.zip` | 155 MB | `QQ Agent.exe` + Electron 运行时（`*.dll`、`*.pak`、`locales`、`icudtl.dat` 等），不含 `resources/app` | 只有换 Electron / 换程序本体时才重打 |
 | `QQAgent-dfy-0.5.4-core-app-YYYYMMDD.zip` | 2.5~6 MB | `resources/app`（内核源码 `src`/`ui`/`bundled`/`overrides` 与 `node_modules`），不含 `extensions/` | 每次改内核、界面就重打这一个 |
-| `QQAgent-dfy-0.5.4-extensions-YYYYMMDD.zip` | 3.7 MB | `extensions/plugins`（15 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
+| `QQAgent-dfy-0.5.4-extensions-YYYYMMDD.zip` | 3.3 MB | `extensions/plugins`（16 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
 
 安装顺序：先把运行时包解压到一个目录，再把应用包解压到**同一目录**（覆盖 `resources/app`），最后把插件包解压到**同一目录**（包内已保留 `extensions/` 层级）。三者都不含协议端、账号、聊天记录与任何个人数据。
 
@@ -239,7 +240,7 @@ pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-dfy-0.5.4-extensio
 
 脚本以**包内实际文件**为准扫描目标插件目录：包内没有、目标多出来的文件不直接删，移到 `_install-backup/<时间戳>/`；`config.json`、`data/**`、`*.local.json`、`.env`、`node_modules/**` 默认保留，规则在 `tools/apply-package.keep.json`。清单里的 `removedPlugins` 整目录移入备份。单插件包同样适用，把 `-Package` 换成对应的单插件 zip 即可。安装前先退出 QQ Agent；复制完成后重启宿主，或对改动插件做热重载。
 
-打包时 `tools/pack-split.ps1` 会自动生成清单，并在输出目录留一份 `*.manifest.json` 和 `*.deletions.md`，Release 正文的“本次删除 / 下架”直接贴后者。默认用 `git describe --tags --abbrev=0 HEAD^` 找上一发布 tag；要指定基准就加 `-PrevRef v0.5.1-dfy.2`。
+打包时 `tools/pack-split.ps1` 会自动生成清单，并在输出目录留一份 `*.manifest.json` 和 `*.deletions.md`，Release 正文的“本次删除 / 下架”直接贴后者。默认用 `git describe --tags --abbrev=0 HEAD^` 找上一发布 tag；要指定基准就加 `-PrevRef v0.5.3`。
 
 ### 单插件包
 
@@ -255,7 +256,7 @@ pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-dfy-0.5.4-extensio
 
 ```powershell
 pwsh tools/pack-split.ps1 -Only plugins   # 日常：只重打插件合集包
-pwsh tools/pack-split.ps1 -Only single    # 只重打 15 个单插件小包（输出到 release-split/plugins/）
+pwsh tools/pack-split.ps1 -Only single    # 只重打 16 个单插件小包（输出到 release-split/plugins/）
 pwsh tools/pack-split.ps1 -Only core -SplitCore -CoreSrc <解包好的客户端目录>   # 换内核/界面：只重打 core-app
 pwsh tools/pack-split.ps1 -Only core -CoreSrc <解包好的客户端目录>              # 换运行时：整包重打（155+ MB）
 pwsh tools/pack-split.ps1                 # 三样都打
@@ -325,3 +326,4 @@ pwsh tools/pack-split.ps1                 # 三样都打
 - 2026-12-07：插件七个版本跃迁。`affinity` **1.7.5** 对外给只读能力 `affinity.read(chatKey, uids)`（不写库、不落盘、查不到返回 `known:false`）；`dfy-state` **0.1.0 → 0.5.0**，心情多一路来源——按本轮开口的人去问好感度，只取触发批里的人、只认档位不认分数，走能力而不是直读别人的 `data/affinity.json`，`/状态` 显示同一份缓存；`fish-find-chicken` **1.4.2** 补「最接近的图源」的相似度与作者、新增 `ui/handshake.js` 把自己挂进进度面板；`memory-plus` **2.15.0** 整理过程写入进度文件（阶段文字实时落盘、结束后留 12 条历史），并修掉 `ctx.store.recent` 传对象当条数的老错——`slice(-NaN)` 会把整个会话史当成窗口；`music-link-voice` **1.1.0 → 2.7.0** 点歌链路重做：不再用关键词猜意图，改由模型判断后调 `music_voice`，插件负责认歌 → 认版本 → 没版权直说 → 取音频，语音条前先报歌名 / 歌手 / 哪个版本，同一首歌按次数递进（第 2 次带印象、第 3 次不耐烦、到阈值拒发）；`viper-mode` **1.1.2** 首次入库，语料 116 → 152 句，补「判决式 / 降格式 / 反问式」三类不靠证据链的句子；`xhh-post` **1.1.0** 先判体裁（资讯 / 攻略 / 评测 / 观点 / 玩梗）再决定怎么转，玩梗帖不再被压成资讯。
 - 2026-12-07：脱敏与口径。`dfy-state` 的 `ownerQq` 回落占位 `1000000000`（真实主人号只存在本机 `data/config.json`，不进仓库），`dfy-state` / `memory-plus` 的 CHANGELOG 里出现的账号号码改为称呼；`memory-plus` 2.14.4 条目保留，2.15.0 补写。
 - 2026-12-07：包名与版本串统一到 `0.5.4`（`resources/app/package.json`、`tools/pack-split.ps1` 默认值、README 与启动器示例），按 `0.5.4` 重打核心三包与 15 个单插件包。
+- 2026-12-07：README 与实际仓库对齐一遍：目录表的文件数改成当前口径（内核 514、扩展 133、tools 7、docs 3），插件表按 0.5.4 逐个重述版本与作用并补上 `viper-mode`（16 个插件 / 3 个技能），「修改范围」不再写「内核为原样快照」——内核早已随本机使用改动，只保留了脱敏；上游版本统一称「0.5 线」，不再钉在 0.5.1。

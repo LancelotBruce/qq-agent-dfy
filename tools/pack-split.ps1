@@ -1,13 +1,14 @@
-# 核心程序包 / 插件包分开打：插件改动只重打 4~5 MB 的插件包，不用重新传 150 MB 的核心包。
+# 核心程序包 / 插件包分开打：插件改动只重打 3~3.5 MB 的插件包，不用重新传 150 MB 的核心包。
 #
 # 用法（在仓库根目录跑）：
 #   pwsh tools/pack-split.ps1                    # 全部：核心包 + 插件合集包 + 每个插件单独包
 #   pwsh tools/pack-split.ps1 -Only plugins      # 只重打插件合集包（日常更新走这个）
-#   pwsh tools/pack-split.ps1 -Only single       # 只打每个插件的单独包（15 个小 zip）
+#   pwsh tools/pack-split.ps1 -Only single       # 只打每个插件的单独包（当前 16 个小 zip）
 #   pwsh tools/pack-split.ps1 -Only core         # 只打核心包（换内核/换版本时才用）
 #
-# 前置：核心包需要一个解包好的 QQ Agent 目录（默认取 ../release-build/QQAgent-0.5.1-win64，
-# 里面应有 QQ Agent.exe、resources/、locales/ 等）；插件包直接取本仓库的 extensions/，
+# 前置：核心包需要一个解包好的 QQ Agent 目录——本机是 ../release-build-core/QQAgent-0.5.1-win64，
+# 用 -CoreSrc 指定；没指定时取默认的 ../release-build/QQAgent-0.5.1-win64。目录里应有
+# QQ Agent.exe、resources/、locales/ 等。插件包直接取本仓库的 extensions/，
 # 所以仓库里的插件必须是已脱敏、能直接用的那一份。
 param(
   [ValidateSet('all','core','plugins','single')][string]$Only = 'all',
