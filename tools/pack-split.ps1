@@ -198,13 +198,17 @@ if ($Only -in @('all','core')) {
       "$($z.n)包 $($z.p)  $mb MB  $($z.c.Count) 个文件  sha256=$sha"
     }
     "合计 $([math]::Round(((Get-Item $zipRt).Length + (Get-Item $zipApp).Length)/1MB,1)) MB"
-    Write-Sums $OutDir
-    return
+    # 只有 -Only core 才在这里收尾；-Only all 还要继续打插件包与单插件包（早前这里直接 return，
+    # 会把 all 的插件部分整段跳过，输出目录里只剩两个核心包，SHA256SUMS 又把上一轮遗留的旧插件包算了进去）。
+    if ($Only -eq 'core') { Write-Sums $OutDir; return }
   }
-  New-ZipFromFiles $zip $CoreSrc $all.FullName
-  $mb = [math]::Round((Get-Item $zip).Length/1MB,1)
-  $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-  "核心包 $zip  $mb MB  $($all.Count) 个文件  sha256=$sha"
+  # 拆包模式下不再额外打一个「运行时 + 应用」整包：那份附件从来没有挂过 Release，白白多 158 MB。
+  if (-not $SplitCore) {
+    New-ZipFromFiles $zip $CoreSrc $all.FullName
+    $mb = [math]::Round((Get-Item $zip).Length/1MB,1)
+    $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+    "核心包 $zip  $mb MB  $($all.Count) 个文件  sha256=$sha"
+  }
 }
 
 if ($Only -in @('all','plugins')) {

@@ -493,7 +493,7 @@ export function createKernel({
   // removed rather than left behind as unreachable first-match shadows: maintaining both
   // tables lets registration order silently change public DTOs and bypass new side effects.
   const consoleRouteContext = {
-    config, sessions, store, memory, loader, orchestrator, log, bus, replyStats, capability, registry, permissions, priceUpdates,syncAppearance,appUpdate,desktopBrowser,
+    config, sessions, store, memory, loader, orchestrator, log, bus, replyStats, sdk, capability, registry, permissions, priceUpdates,syncAppearance,appUpdate,desktopBrowser,
     serviceLeaseOf, globalBlocklistOf,
     settingsSaveIdentity: () => {
       const settings = panelAdapters.listPanels().find(panel => panel.id === 'settings');

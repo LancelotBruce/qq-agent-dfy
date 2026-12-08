@@ -1,10 +1,15 @@
 /* 进度条 · 宿主面板
  *
- * 数据只有一处来源：GET /api/progress（kernel/progress.js 归一化 plugin-progress/*.json）。
- * 插件只报「走到哪一步」，这里只做三件事：
+ * 数据来源两处，互不影响：
+ *   GET /api/progress —— kernel/progress.js 归一化 plugin-progress/*.json，只看进度。
+ *   GET /api/viper/state + POST /api/viper/control —— 毒蛇模式的开关，走插件自己注册的 console 工具。
+ * 插件只在第一个里报「走到哪一步」；第二个是操作区，不参与进度计算。
+ *
+ * 这里只做四件事：
  *   1. 左栏列出每个在报进度的插件此刻在第几步；
  *   2. 右栏把每个在跑的任务画成一条阶段轨，卡住的阶段一眼可见；
- *   3. 最近任务可展开成同一条轨，失败停在哪一步直接看到。
+ *   3. 最近任务可展开成同一条轨，失败停在哪一步直接看到；
+ *   4. 毒蛇模式的状态与开关、插件的装上/移出，就地操作，不跳页。
  * 百分比一律由 已完成阶段 / 总阶段 算出来，不拿预估时长猜。
  */
 import { request, onShellEvent, onLeave, contentReady } from '/panels/panel-client.js';
@@ -13,8 +18,14 @@ import { $ } from '../ui.js';
 const meta = $('#meta'), badge = $('#badge'), reload = $('#reload');
 const sourcesEl = $('#sources'), runningEl = $('#running'), historyEl = $('#history');
 const srcCount = $('#src-count'), histCount = $('#hist-count');
+const viperEl = $('#viper'), viperNote = $('#viper-note');
+const viperGroup = $('#viper-group'), viperMin = $('#viper-min'), viperOpen = $('#viper-open');
+const plugList = $('#plug-list'), plugMsg = $('#plug-msg'), plugPath = $('#plug-path'), plugBtn = $('#plug-install'), plugCount = $('#plug-count');
 
-const st = { snap: null, timer: null, disposed: false, busy: false, open: null, expand: false };
+const st = {
+  snap: null, timer: null, disposed: false, busy: false, open: null, expand: false,
+  viper: null, viperErr: '', plugs: null, plugsErr: '', arm: null, armTimer: null, plugBusy: false,
+};
 const THUMB = 8; // 历史默认只露 8 条，剩下的点「展开全部」再看：空闲时不该被一张长表占满屏
 
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -36,6 +47,12 @@ function dur(ms) {
   return `${m}m${pad(s)}s`;
 }
 const stepMs = (ms) => (Number.isFinite(Number(ms)) && Number(ms) >= 0 ? dur(Number(ms)) : '');
+// 剩余时长只到分钟级：面板每几秒刷新一次，秒数抖起来反而像坏表。
+const left = (ms) => {
+  const value = Math.max(0, Number(ms) || 0), m = Math.ceil(value / 60000);
+  if (m >= 60) return `${Math.floor(m / 60)}h${pad(m % 60)}m`;
+  return `${m}m`;
+};
 
 function chatLabel(key) {
   const m = /^(group|private):(\d+)$/.exec(String(key || ''));
@@ -108,6 +125,200 @@ function renderSources(snap) {
     </div>`;
   }).join('');
 }
+
+/* ── 毒蛇模式 ── */
+function renderViper(viper) {
+  st.viper = viper;
+  if (!viper) {
+    viperNote.textContent = '· 没在运行';
+    viperEl.innerHTML = `<div class="rest">毒蛇模式插件没在运行（插件页启用后，这里就有开关）。</div>`;
+    return;
+  }
+  const chats = Array.isArray(viper.chats) ? viper.chats : [];
+  const on = chats.length > 0;
+  const today = viper.today || {};
+  viperNote.textContent = on ? `· ${chats.length} 场开着` : '· 没开';
+  const facts = [
+    `档位 ${viper.sharpness}`,
+    viper.guard ? '红线开' : '红线关',
+    viper.ownerOnly ? '仅主人能开' : '谁都能开',
+    `今日注入 ${Number(today.inject) || 0} 次`,
+    `拦下 ${Number(today.blocked) || 0} 次`,
+  ].join(' · ');
+  const chips = chats.map((item) => {
+    const key = String(item.chatKey || '');
+    const soon = item.leftMs && item.leftMs < 5 * 60000;
+    return `<span class="chip${soon ? ' soon' : ''}">
+      <b>${esc(chatLabel(key))}</b>
+      <i>${item.leftMs ? `剩 ${left(item.leftMs)}` : '不自动关'}</i>
+      <button type="button" class="chip-x" data-viper-close="${esc(key)}" title="关掉这一场" aria-label="${esc(chatLabel(key))} 关闭毒蛇模式">×</button>
+    </span>`;
+  }).join('');
+  viperEl.innerHTML = `
+    <div class="viper-top">
+      <span class="led${on ? ' on' : ''}"></span>
+      <b>${on ? `开着 ${chats.length} 场` : '当前没开'}</b>
+      <span class="viper-facts">${esc(facts)}</span>
+      ${on ? '<button type="button" class="ghost sm" data-viper-all="1">全部关闭</button>' : ''}
+    </div>
+    ${on
+      ? `<div class="chips">${chips}</div>`
+      : '<div class="viper-hint">群里 @它 说「开启毒蛇模式」也能开；这里只能关，或按上面的群号手动开一场。</div>'}`;
+}
+
+async function loadViper() {
+  if (st.disposed) return;
+  try {
+    const viper = await request('GET', '/api/viper/state');
+    st.viperErr = '';
+    if (!st.disposed && viper && typeof viper === 'object') renderViper(viper);
+  } catch (error) {
+    const message = String(error?.message || error || '');
+    if (st.disposed) return;
+    // 插件没启用时这条路由是 409：状态卡说清楚，别每 1 秒报一次错。
+    if (st.viperErr !== message) { st.viperErr = message; renderViper(null); }
+  }
+}
+
+async function viperControl(body) {
+  try {
+    const out = await request('POST', '/api/viper/control', body);
+    if (out?.state && typeof out.state === 'object') renderViper(out.state);
+    else await loadViper();
+    // 工具跑成功了但业务没成（比如这一场已经到期）：状态照常刷新，话要说出来。
+    if (out?.ok === false) viperNote.textContent = `· ${out.error || '没生效'}`;
+    void contentReady();
+  } catch (error) {
+    viperNote.textContent = `· ${error?.message || '操作没生效'}`;
+  }
+}
+
+viperEl.addEventListener('click', (event) => {
+  const target = event.target.closest('[data-viper-close]');
+  if (target) { void viperControl({ action: 'close', chatKey: target.dataset.viperClose }); return; }
+  if (event.target.closest('[data-viper-all]')) void viperControl({ action: 'closeAll' });
+});
+
+viperOpen.addEventListener('click', () => {
+  const digits = String(viperGroup.value || '').replace(/\D/g, '');
+  if (!/^[1-9]\d{4,14}$/.test(digits)) { viperNote.textContent = '· 群号填错了'; return; }
+  const minutes = Number(viperMin.value) || 0;
+  viperGroup.value = '';
+  void viperControl({ action: 'open', chatKey: `group:${digits}`, minutes });
+});
+
+viperGroup.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') { event.preventDefault(); viperOpen.click(); }
+});
+
+/* ── 插件增减 ── */
+const plugState = (item) => (item.active ? '运行中' : item.enabled ? '已装未运行' : '已停用');
+
+function renderPlugs() {
+  const list = st.plugs;
+  if (!list) {
+    plugList.innerHTML = `<div class="empty">${esc(st.plugsErr || '正在读取…')}</div>`;
+    plugCount.textContent = '';
+    return;
+  }
+  plugCount.textContent = list.length ? `· ${list.length}` : '';
+  if (!list.length) {
+    plugList.innerHTML = '<div class="empty">用户域里还没有插件，上面填个目录就能装。</div>';
+    return;
+  }
+  plugList.innerHTML = list.map((item) => {
+    const armed = st.arm === item.id;
+    return `<div class="plug">
+      <span class="dot ${item.active ? 'on' : ''}"></span>
+      <span class="plug-name">${esc(item.name || item.id)}</span>
+      <span class="plug-id">${esc(item.id)}${item.version ? ` · v${esc(item.version)}` : ''}</span>
+      <span class="plug-state${item.active ? ' on' : ''}">${esc(plugState(item))}</span>
+      <button type="button" class="${armed ? 'danger' : 'ghost'} sm" data-plug-remove="${esc(item.id)}">${armed ? '确认移出' : '移出'}</button>
+    </div>`;
+  }).join('');
+}
+
+async function loadPlugs() {
+  try {
+    const data = await request('GET', '/api/skills');
+    if (st.disposed) return;
+    st.plugsErr = '';
+    // 只列用户域：bundled 是安装包自带的，升级会重铺，不给在这里动。
+    st.plugs = (Array.isArray(data?.skills) ? data.skills : [])
+      .filter((item) => item && ['plugins', 'skills'].includes(item.root))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  } catch (error) {
+    if (st.disposed) return;
+    st.plugsErr = `读不到插件列表：${error?.message || error}`;
+    st.plugs = null;
+  }
+  renderPlugs();
+}
+
+function armRemove(id) {
+  if (st.arm === id) {
+    st.arm = null;
+    if (st.armTimer) clearTimeout(st.armTimer);
+    void removePlug(id);
+    return;
+  }
+  st.arm = id;
+  if (st.armTimer) clearTimeout(st.armTimer);
+  renderPlugs();
+  st.armTimer = setTimeout(() => { st.arm = null; if (!st.disposed) renderPlugs(); }, 5000);
+}
+
+/* 卸载只有一条路：先停用，再走宿主自己的 /delete（移进 trash，可恢复）。 */
+async function removePlug(id) {
+  if (st.plugBusy) return;
+  st.plugBusy = true;
+  plugMsg.textContent = `正在停用 ${id}…`;
+  try {
+    await request('POST', `/api/skills/${encodeURIComponent(id)}`, { enabled: false });
+    await request('POST', `/api/skills/${encodeURIComponent(id)}/delete`);
+    plugMsg.textContent = `${id} 已移出（代码在 trash 里，可恢复）。`;
+    await loadPlugs();
+  } catch (error) {
+    plugMsg.textContent = `移出失败：${error?.message || error}`;
+  } finally {
+    st.plugBusy = false;
+    renderPlugs();
+  }
+}
+
+async function installPlug() {
+  const source = String(plugPath.value || '').trim();
+  if (!source) { plugMsg.textContent = '先填一个本机目录。'; return; }
+  if (st.plugBusy) return;
+  st.plugBusy = true;
+  plugBtn.disabled = true;
+  plugMsg.textContent = `正在装入 ${source}…`;
+  try {
+    const out = await request('POST', '/api/skills/install-dir', { path: source });
+    const id = out?.installed;
+    if (!id) { plugMsg.textContent = '装完了但没拿到 id，去插件页确认一下。'; return; }
+    // 宿主按「先停用」的安全策略落盘；控制台里手动装的就是要用，直接启用。
+    await request('POST', `/api/skills/${encodeURIComponent(id)}`, { enabled: true });
+    plugMsg.textContent = `已装入并启用：${id}`;
+    plugPath.value = '';
+    await loadPlugs();
+  } catch (error) {
+    plugMsg.textContent = `装入失败：${error?.message || error}`;
+  } finally {
+    st.plugBusy = false;
+    plugBtn.disabled = false;
+  }
+}
+
+plugList.addEventListener('click', (event) => {
+  const target = event.target.closest('[data-plug-remove]');
+  if (target) armRemove(target.dataset.plugRemove);
+});
+
+plugBtn.addEventListener('click', () => { void installPlug(); });
+plugPath.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') { event.preventDefault(); void installPlug(); }
+});
 
 /* ── 阶段轨 ── */
 function visibleSteps(steps) {
@@ -227,6 +438,7 @@ async function tick() {
   st.busy = true;
   reload.setAttribute('aria-busy', 'true');
   try {
+    // 两路各管一摊：进度失败不影响毒蛇卡，反过来也一样。
     const snapshot = await request('GET', '/api/progress');
     if (!st.disposed && snapshot && typeof snapshot === 'object') {
       render(snapshot);
@@ -237,6 +449,7 @@ async function tick() {
   } finally {
     st.busy = false;
     reload.removeAttribute('aria-busy');
+    void loadViper();
     schedule();
   }
 }
@@ -270,17 +483,29 @@ historyEl.addEventListener('keydown', (event) => {
   row.click();
 });
 
-reload.addEventListener('click', () => { if (!st.busy) void tick(); });
+reload.addEventListener('click', () => {
+  if (!st.busy) void tick();
+  void loadViper();
+  void loadPlugs();
+});
 
-const offEvents = onShellEvent((name) => { if (name === 'hello' || name === 'resync') void tick(); });
+const offEvents = onShellEvent((name) => {
+  if (name !== 'hello' && name !== 'resync') return;
+  void tick();
+  void loadViper();
+  void loadPlugs();
+});
 
 function dispose() {
   if (st.disposed) return;
   st.disposed = true;
   if (st.timer) clearTimeout(st.timer);
+  if (st.armTimer) clearTimeout(st.armTimer);
   offEvents();
 }
 
 onLeave(dispose);
 window.addEventListener('pagehide', dispose);
 void tick();
+void loadViper();
+void loadPlugs();

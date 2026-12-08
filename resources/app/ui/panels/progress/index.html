@@ -27,10 +27,36 @@
     </aside>
 
     <section class="col-right">
+      <div class="cap">毒蛇模式 <span id="viper-note" class="cap-n"></span></div>
+      <div class="card viper">
+        <div id="viper" class="viper-body"><div class="empty">正在读取…</div></div>
+        <div class="viper-open">
+          <input id="viper-group" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="群号" aria-label="要开启的群号" />
+          <select id="viper-min" aria-label="开启时长">
+            <option value="30">30 分钟</option>
+            <option value="60" selected>60 分钟</option>
+            <option value="120">120 分钟</option>
+            <option value="0">不自动关</option>
+          </select>
+          <button type="button" id="viper-open" class="ghost sm">开一场</button>
+          <span class="viper-tip">控制台开的场次记在 console 名下，不改任何人的权限。</span>
+        </div>
+      </div>
+
       <div class="cap">正在运行</div>
       <div id="running" class="stack"><div class="empty">没有任务在跑</div></div>
       <div class="cap">最近任务 <span id="hist-count" class="cap-n"></span></div>
       <div class="card"><div id="history" class="rows"><div class="empty">还没有任务记录</div></div></div>
+
+      <div class="cap">插件增减 <span id="plug-count" class="cap-n"></span></div>
+      <div class="card plugs">
+        <div class="plug-add">
+          <input id="plug-path" type="text" autocomplete="off" spellcheck="false" placeholder="本机插件目录，如 D:\Work\my-plugin" aria-label="本机插件目录" />
+          <button type="button" id="plug-install" class="ghost sm">装入</button>
+        </div>
+        <div id="plug-list" class="plug-list"><div class="empty">正在读取…</div></div>
+        <div id="plug-msg" class="plug-msg" role="status" aria-live="polite"></div>
+      </div>
     </section>
   </div>
 

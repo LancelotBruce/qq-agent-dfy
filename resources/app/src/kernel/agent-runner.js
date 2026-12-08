@@ -219,7 +219,7 @@ const metadata = new Map();
       if (canceled()) break;
       res = await doCallLLM({ messages, tools: completing?.tools ?? toolDefs,
         ...(completing ? { toolChoice: 'required' } : {}),
-        ...(completing?.api ? {overrides:completing.api} : {}),
+        ...(completing?.api ? {overrides:completing.api, keepFallback:true} : {}),
         cfg, signal,sessionId:session.chatKey||session.id, capabilities, log, components, lifecycle, onRequest: () => {
         if (tracksRequests || requests > 0) usage.calls += 1;
         requests++;

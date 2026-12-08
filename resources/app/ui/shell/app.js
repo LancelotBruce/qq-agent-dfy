@@ -86,17 +86,69 @@ const controlApi=new ApiClient({token,base:'',onTokenChange:next=>{api.setToken(
 // panelStep 永远 resolve（超时/异常都只记一笔），所以链本身不会传递失败。
 // 18s 的取法：单环最坏 = api.get 的 15s + replace 里 unmount 的 1.2s guard ≈ 16.4s，
 // 留一点余量，免得把"其实已经做完"的环误记成 timeout。
+// ── 方案三第一步：只加观测，不改排队/取消逻辑（零业务回归）──
+// 1) entry 在「入队时刻」就建好（由 panelStepEnqueue 捕获 now），queueMs = 真正开跑 - 入队。
+//    旧实现的 entry 在 .then 回调里才建，链上排队时长完全看不见——这是之前的核心盲点。
+// 2) refresh 环在 task 里记 apiMs / isCurrent 起止（过期快照 = C 嫌疑的指纹）。
+// 3) 会话视图走 registry.emit → iframe postMessage，不经 panelTransition；这里只记
+//    session-* 事件计数与最后时间，卡住时用「session 还在涨 / panel 不涨」做反证。
 const PANEL_STEP_TIMEOUT=18000;
+const PANEL_STALL_THRESHOLD_MS=20000;
 const panelTrace=[];
-function panelStep(label,task,timeout=PANEL_STEP_TIMEOUT){
-  const started=Date.now(),entry={label,at:new Date(started).toISOString(),ms:null,state:'pending'};
+const panelPathStats={panelSteps:0,sessionEvents:0,lastSessionEventAt:null};
+let lastPanelRenderAt=Date.now(),panelStallReported=false;
+function panelTraceDump(reason){
+  try{
+    const now=Date.now();
+    const snapshot={at:new Date(now).toISOString(),reason,
+      sinceLastRenderMs:now-lastPanelRenderAt,
+      stats:{...panelPathStats},
+      steps:panelTrace.slice(-20).map(entry=>({...entry}))};
+    window.__qqaPanelTraceLast=snapshot;
+    // main.js:361-362 会把 console.warn(level>=2) 自动追加到 dataDir/boot-diag.log
+    console.warn('[qqa-panel-observe] '+JSON.stringify(snapshot));
+  }catch{}
+}
+function markPanelRender(){lastPanelRenderAt=Date.now();}
+function checkPanelStall(){
+  if(panelStallReported)return;
+  const now=Date.now();
+  // 只在真有「在途/排队」环超过阈值时判卡住；空闲 shell 不误报。
+  const stuck=panelTrace.some(e=>(e.state==='queued'&&now-e.enqueuedMs>PANEL_STALL_THRESHOLD_MS)
+                                ||(e.state==='pending'&&now-e.startedMs>PANEL_STALL_THRESHOLD_MS));
+  if(!stuck)return;
+  panelStallReported=true;panelTraceDump('stall>'+PANEL_STALL_THRESHOLD_MS+'ms');
+}
+setInterval(checkPanelStall,5000);
+// entry 在「入队时刻」就创建并入 trace（旧实现在 .then 里才建，排队环完全看不见）。
+function panelStepEnqueue(label,task,timeout=PANEL_STEP_TIMEOUT){
+  const enqueuedAt=Date.now();
+  const entry={label,step:++panelPathStats.panelSteps,
+    enqueuedAt:new Date(enqueuedAt).toISOString(),enqueuedMs:enqueuedAt,
+    queueMs:null,startedAt:null,startedMs:null,
+    apiMs:null,isCurrent:null,isCurrentAtEnd:null,
+    ms:null,state:'queued'};
   panelTrace.push(entry);while(panelTrace.length>40)panelTrace.shift();
   window.__qqaPanelTrace=panelTrace;
+  panelTransition=panelTransition.then(()=>panelStep(entry,task,timeout));
+  return panelTransition;
+}
+function panelStep(entry,task,timeout=PANEL_STEP_TIMEOUT){
+  const started=Date.now();
+  entry.startedAt=new Date(started).toISOString();entry.startedMs=started;
+  entry.queueMs=started-entry.enqueuedMs;entry.state='pending';
   return new Promise(resolve=>{
     let done=false;
-    const finish=state=>{if(done)return;done=true;entry.ms=Date.now()-started;entry.state=state;clearTimeout(timer);resolve();};
+    const finish=state=>{
+      if(done)return;done=true;
+      try{entry.isCurrentAtEnd=typeof entry._isCurrent==='function'?entry._isCurrent():null;}catch{}
+      delete entry._isCurrent;
+      entry.ms=Date.now()-started;entry.state=state;clearTimeout(timer);
+      if(state==='ok'||state==='error')markPanelRender();
+      checkPanelStall();resolve();
+    };
     const timer=setTimeout(()=>finish('timeout'),timeout);
-    Promise.resolve().then(task).then(()=>finish('ok'),error=>{entry.error=String(error?.message??error).slice(0,200);finish('error');});
+    Promise.resolve().then(()=>task(entry)).then(()=>finish('ok'),error=>{entry.error=String(error?.message??error).slice(0,200);finish('error');});
   });
 }
 let panelTransition=Promise.resolve(),accountSwitcher=null,currentPanelId=null;
@@ -350,7 +402,7 @@ function open(id,options={}) {
   if(id!=='community')embeddedBrowser.hide();
   if(options.automatic!==true)startupNavigation.navigate();
   const {automatic,...mountOptions}=options;
-  panelTransition=panelTransition.then(()=>panelStep(`open:${id}`,async()=>{try { await registry.mount(id,mountOptions);for(const button of nav.querySelectorAll('button'))setNavActive(button,button.dataset.panel===id);updateWorkspace();if(document.body.classList.contains('navigation-peek'))setNavigationPeek(false,{restoreFocus:true}); }catch(error) { toast(error.message,'error'); }},8000));
+  panelStepEnqueue(`open:${id}`,async()=>{try { await registry.mount(id,mountOptions);for(const button of nav.querySelectorAll('button'))setNavActive(button,button.dataset.panel===id);updateWorkspace();if(document.body.classList.contains('navigation-peek'))setNavigationPeek(false,{restoreFocus:true}); }catch(error) { toast(error.message,'error'); }},8000);
   return panelTransition;
 }
 window.qqAgentShell?.onBrowserOpen?.(()=>{void open('community',{section:'browser'});});
@@ -380,11 +432,17 @@ async function applyPanelManifest(data,{isCurrent=()=>true}={}){
   if(isCurrent())renderNav();
 }
 const panelRefresh=createRefreshQueue(({isCurrent})=>{
-  panelTransition=panelTransition.then(()=>panelStep('refresh',async()=>{
-    if(!isCurrent())return;
-    try{const data=await api.get('/api/panels');await applyPanelManifest(data,{isCurrent});}
+  panelStepEnqueue('refresh',async(entry)=>{
+    entry._isCurrent=isCurrent;entry.isCurrent=isCurrent();
+    if(!entry.isCurrent)return;
+    try{
+      const apiStart=Date.now();
+      const data=await api.get('/api/panels');
+      entry.apiMs=Date.now()-apiStart;
+      await applyPanelManifest(data,{isCurrent});
+    }
     catch(error){if(isCurrent()){panelFailed(error);toast(error.message,'error');}}
-  }));
+  });
   return panelTransition;
 });
 function refreshPanels(){return panelRefresh.request();}
@@ -437,11 +495,13 @@ function notifyExtensionUpdates(available=[]){
 }
 async function readAvailableExtensionUpdates(){try{const result=await api.get('/api/extensions/updates');notifyExtensionUpdates((result.updates||[]).filter(row=>row.status==='available').map(row=>({...row,version:row.latestVersion})));}catch{/* Older or replaced consoles can keep local reload controls. */}}
 let firstSseConnected=false;
-sse=new SseClient({token:api.token,base:api.base,recoverAuth:api.recoverAuth,onEvent:(name,payload)=>{if(['accounts','hello','onebot-status','local-protocols'].includes(name))void accountSwitcher?.refresh();if(name==='session-delta'){registry.emit(name,payload);return;}if(['hello','session-start','session-update','session-end'].includes(name))scheduleStatusPoll();if(name==='hello'){void refreshPermissionRequests();void readAvailableExtensionUpdates();}if(name==='status'&&payload?.extensionUpdates)notifyExtensionUpdates(payload.available||[]);if(name==='status'&&payload?.configUpdated){++configGeneration;void configRefresh.request().catch(()=>{});}if(name==='status')applyRuntimeStatus(payload);else{state.set({[name]:payload});const runtimeKey={'onebot-status':'onebot'}[name];if(runtimeKey)applyRuntimeStatus({[runtimeKey]:payload});}registry.emit(name,payload);if(['plugin-loaded','plugin-unloaded','plugin-error'].includes(name)||(name==='permission-decision'&&payload?.scope==='ui.panel')||(name==='hello'&&!registry.list().length))refreshPanels();if(name==='session-stall'||name==='session-hard-limit'){toast(name==='session-stall'?'本轮会话因停滞被中止':'本轮会话超过硬上限被中止','warning');}if(name==='permission-ask')renderPermissionCard(payload);if(name==='permission-decision'&&payload?.decision!=='ask'){const card=document.querySelector(`[data-permission-id="${CSS.escape(payload.requestId||'')}"]`);card?.remove();}},onState:(status,error)=>{consoleAuth.invalidate(error);if(error?.status===401&&!registry.list().length){panelFailed(error);if(!consoleAuth.automatic)sse.close();}const labels={connecting:'正在连接',connected:'实时同步',reconnecting:'正在重连'};if(status==='connected'){if(firstSseConnected)registry.emit('resync',{reason:'reconnect'});firstSseConnected=true;}indicator.textContent=error?`${labels[status]||'连接异常'}：${error.message}`:labels[status]||'SSE 异常';dot.classList.toggle('online',status==='connected');}});
+sse=new SseClient({token:api.token,base:api.base,recoverAuth:api.recoverAuth,onEvent:(name,payload)=>{// 方案三观测：会话视图走 registry.emit → postMessage，不经 panelTransition；计数用于「session 在涨 / panel 卡住」反证
+if(String(name).startsWith('session-')){panelPathStats.sessionEvents++;panelPathStats.lastSessionEventAt=new Date().toISOString();}
+if(['accounts','hello','onebot-status','local-protocols'].includes(name))void accountSwitcher?.refresh();if(name==='session-delta'){registry.emit(name,payload);return;}if(['hello','session-start','session-update','session-end'].includes(name))scheduleStatusPoll();if(name==='hello'){void refreshPermissionRequests();void readAvailableExtensionUpdates();}if(name==='status'&&payload?.extensionUpdates)notifyExtensionUpdates(payload.available||[]);if(name==='status'&&payload?.configUpdated){++configGeneration;void configRefresh.request().catch(()=>{});}if(name==='status')applyRuntimeStatus(payload);else{state.set({[name]:payload});const runtimeKey={'onebot-status':'onebot'}[name];if(runtimeKey)applyRuntimeStatus({[runtimeKey]:payload});}registry.emit(name,payload);if(['plugin-loaded','plugin-unloaded','plugin-error'].includes(name)||(name==='permission-decision'&&payload?.scope==='ui.panel')||(name==='hello'&&!registry.list().length))refreshPanels();if(name==='session-stall'||name==='session-hard-limit'){toast(name==='session-stall'?'本轮会话因停滞被中止':'本轮会话超过硬上限被中止','warning');}if(name==='permission-ask')renderPermissionCard(payload);if(name==='permission-decision'&&payload?.decision!=='ask'){const card=document.querySelector(`[data-permission-id="${CSS.escape(payload.requestId||'')}"]`);card?.remove();}},onState:(status,error)=>{consoleAuth.invalidate(error);if(error?.status===401&&!registry.list().length){panelFailed(error);if(!consoleAuth.automatic)sse.close();}const labels={connecting:'正在连接',connected:'实时同步',reconnecting:'正在重连'};if(status==='connected'){if(firstSseConnected)registry.emit('resync',{reason:'reconnect'});firstSseConnected=true;}indicator.textContent=error?`${labels[status]||'连接异常'}：${error.message}`:labels[status]||'SSE 异常';dot.classList.toggle('online',status==='connected');}});
 tokenManagement=createTokenManagement({api:controlApi,auth:consoleAuth,sse});
 panelRecovery=createPanelRecovery({host,api,auth:consoleAuth,onRecovered:async data=>{
   if(statusPollClosed)return;
-  panelTransition=panelTransition.then(()=>panelStep('recovery',()=>applyPanelManifest(data)));await panelTransition;
+  panelStepEnqueue('recovery',()=>applyPanelManifest(data));await panelTransition;
   if(statusPollClosed)return;
   if(sse.token!==consoleAuth.token)sse.setToken(consoleAuth.token);if(sse.closed)sse.connect();
   void pollStatus();void refreshPermissionRequests();

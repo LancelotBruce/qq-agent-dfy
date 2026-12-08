@@ -17,6 +17,11 @@
  * 我们只负责改状态和改提示词。
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
+// 数据根必须走宿主垫片：热重载会把插件复制到扩展缓存再加载，
+// 用 import.meta.url 往上数目录会落进缓存目录，写出来的文件面板读不到。
+import { DATA_DIR } from '../../src/config.js';
 import { CORPUS, FALLBACK_LINES, HARD_BANNED, SOFT_BANNED } from './lines.js';
 
 const PLUGIN_ID = 'viper-mode';
@@ -24,6 +29,13 @@ const MARK = '【毒蛇模式】';
 const DENY_MARK = '【毒蛇模式·非主人】';
 const CLOSE_MARK = '【毒蛇模式·收火】';
 const RECENT_KEEP = 40;
+
+// 跨插件进度约定：插件写 <DATA_DIR>/plugin-progress/<id>.json，进度条面板扫这个目录聚合。
+// 这里只为让面板左栏看得见毒蛇此刻的状态，写失败不影响主体。
+const PROGRESS_DIR = path.join(DATA_DIR, 'plugin-progress');
+const PROGRESS_FILE = path.join(PROGRESS_DIR, 'viper-mode.json');
+const PROGRESS_GAP_MS = 30 * 1000; // 半分钟最多刷一次，别把面板目录写成热点
+let progressAt = 0;
 
 let ctxRef = null;
 let cache = null;
@@ -49,6 +61,22 @@ function splitList(raw) {
   return out;
 }
 
+/**
+ * 开关口令用的拆分：只按换行和分号切，**不切逗号**。
+ * 「贾维斯，帮我开启孙吧模式」里的逗号是口令正文的一部分（喊名字后的停顿），
+ * 按逗号切会把口令拆成「贾维斯」「帮我开启孙吧模式」两段，整句永远匹配不上——
+ * 2026-12-08 的实际故障就是这个：关闭词碰巧被拆出一段内置词能用，开启词则彻底失灵。
+ * 多条口令请用换行或分号分隔。
+ */
+function splitPhrases(raw) {
+  const out = [];
+  for (const item of String(raw ?? '').split(/[\n;；]+/)) {
+    const v = item.trim();
+    if (v && !out.includes(v)) out.push(v);
+  }
+  return out;
+}
+
 // ---------- 状态 ----------
 
 function getState() {
@@ -62,6 +90,7 @@ function getState() {
     deny: base.deny && typeof base.deny === 'object' ? base.deny : {},
     close: base.close && typeof base.close === 'object' ? base.close : {},
     recent: Array.isArray(base.recent) ? base.recent : [],
+    stats: base.stats && typeof base.stats === 'object' && !Array.isArray(base.stats) ? base.stats : {},
   };
   return cache;
 }
@@ -70,6 +99,97 @@ function saveState() {
   if (!cache) return;
   try { ctxRef?.storage?.set?.('state', cache); }
   catch (error) { logWarn(`状态写入失败：${error?.message ?? error}`); }
+}
+
+// ---------- 今日计数（只给面板看，不参与判断） ----------
+
+function dayKey(now = Date.now()) {
+  const d = new Date(now);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** 今日四项计数：注入轮数、拦截次数、开的场次、关的场次；跨天自动归零。 */
+function statsOf(now = Date.now()) {
+  const s = getState();
+  const day = dayKey(now);
+  const row = s.stats && typeof s.stats === 'object' ? s.stats : {};
+  if (row.day !== day) return { day, inject: 0, blocked: 0, open: 0, close: 0 };
+  return {
+    day,
+    inject: Math.max(0, Number(row.inject) || 0),
+    blocked: Math.max(0, Number(row.blocked) || 0),
+    open: Math.max(0, Number(row.open) || 0),
+    close: Math.max(0, Number(row.close) || 0),
+  };
+}
+
+function bumpStat(key, n = 1) {
+  const s = getState();
+  const row = statsOf();
+  row[key] = (Number(row[key]) || 0) + n;
+  s.stats = row;
+}
+
+// ---------- 状态快照 / 进度上报 ----------
+
+/** 面板和控制台工具共用的一份只读快照：不改状态，过期场次只是不列出来。 */
+function snapshot() {
+  const cfg = settings();
+  const s = getState();
+  const now = Date.now();
+  const chats = [];
+  for (const [key, rec] of Object.entries(s.chats)) {
+    if (!rec || rec.on !== true) continue;
+    const until = Number(rec.until) || 0;
+    if (until && now > until) continue; // 到期的由 modeOf 顺手清，这里只负责不显示
+    chats.push({ chatKey: key, at: Number(rec.at) || 0, until, leftMs: until ? Math.max(0, until - now) : 0, by: String(rec.by ?? '') });
+  }
+  chats.sort((a, b) => a.at - b.at);
+  const mutedCount = Object.keys(s.muted).filter((key) => Number(s.muted[key]) > now).length;
+  const stats = statsOf(now);
+  return {
+    pluginId: PLUGIN_ID,
+    enabled: cfg.enabled !== false,
+    ownerOnly: cfg.ownerOnly !== false,
+    guard: cfg.guard !== false,
+    sharpness: Math.max(1, Math.min(3, Number(cfg.sharpness) || 3)),
+    samples: Math.max(2, Math.min(8, Number(cfg.samples) || 4)),
+    ttlMinutes: Math.max(0, Number(cfg.ttlMinutes) || 0),
+    muteMinutes: Math.max(1, Number(cfg.muteMinutes) || 30),
+    chats,
+    chatCount: chats.length,
+    mutedCount,
+    today: stats,
+    at: now,
+  };
+}
+
+function writeProgress(force = false) {
+  const now = Date.now();
+  if (!force && now - progressAt < PROGRESS_GAP_MS) return;
+  progressAt = now;
+  try {
+    const snap = snapshot();
+    const stage = snap.chatCount
+      ? `${snap.chatCount} 场开着 · 档位 ${snap.sharpness} · 今日注入 ${snap.today.inject}`
+      : '没开 · 等人点名';
+    fs.mkdirSync(PROGRESS_DIR, { recursive: true });
+    fs.writeFileSync(PROGRESS_FILE, JSON.stringify({
+      id: PLUGIN_ID,
+      name: '毒蛇模式',
+      updatedAt: now,
+      running: [],
+      history: [],
+      state: {
+        stage,
+        inject: snap.chatCount > 0,
+        chats: snap.chatCount,
+        sharpness: snap.sharpness,
+        today: snap.today,
+        at: now,
+      },
+    }), 'utf8');
+  } catch (error) { logWarn(`进度上报失败：${error?.message ?? error}`); }
 }
 
 /** 当前会话是否在模式里（顺手结掉过期状态）。 */
@@ -155,8 +275,8 @@ function detectAction(text, cfg = {}) {
   const forms = [];
   for (const form of [compact(text), stripName(text)]) if (form && !forms.includes(form)) forms.push(form);
   if (!forms.length) return null;
-  const extraOpen = splitList(cfg.extraOpen).flatMap((w) => [compact(w), stripName(w)]).filter(Boolean);
-  const extraClose = splitList(cfg.extraClose).flatMap((w) => [compact(w), stripName(w)]).filter(Boolean);
+  const extraOpen = splitPhrases(cfg.extraOpen).flatMap((w) => [compact(w), stripName(w)]).filter(Boolean);
+  const extraClose = splitPhrases(cfg.extraClose).flatMap((w) => [compact(w), stripName(w)]).filter(Boolean);
   for (const t of forms) {
     if (extraOpen.includes(t)) return 'open';
     if (extraClose.includes(t)) return 'close';
@@ -175,6 +295,17 @@ function detectAction(text, cfg = {}) {
 
 /** 单个人要求收火的口语。 */
 const STOP_WORDS = ['停', '别怼了', '别骂了', '正常点', '收', '闭嘴', '安静', '打住', '到此为止', '别说了'];
+
+/**
+ * 整句是否精确等于自定义开关词（不看内置模式词）。
+ * 自定义口令本身就是主人给它的「叫法」——「贾维斯，帮我开启孙吧模式」就是在喊它，
+ * 所以命中时不强制 @；内置词（开启孙吧模式）仍然要求 @ 或私聊，避免群聊里被随口带开。
+ */
+function matchesCustom(text, raw) {
+  const pool = splitPhrases(raw).flatMap((w) => [compact(w), stripName(w)]).filter(Boolean);
+  if (!pool.length) return false;
+  return [compact(text), stripName(text)].filter(Boolean).some((t) => pool.includes(t));
+}
 
 function isStop(text) {
   const t = compact(text);
@@ -197,7 +328,9 @@ function openMode(chatKey, senderId, cfg) {
   s.chats[chatKey] = { on: true, at: Date.now(), until: minutes ? Date.now() + minutes * 60000 : 0, by: senderId };
   // 重新开启等于清场：之前被收火的人也一并放出来
   for (const key of Object.keys(s.muted)) if (key.startsWith(`${chatKey}|`)) delete s.muted[key];
+  bumpStat('open');
   saveState();
+  writeProgress(true);
   logInfo(`${chatKey} 开启（${senderId}${minutes ? `，${minutes} 分钟后自动关` : '，不自动关'}）`);
 }
 
@@ -205,7 +338,9 @@ function closeMode(chatKey, senderId) {
   const s = getState();
   if (!s.chats[chatKey]) return false;
   delete s.chats[chatKey];
+  bumpStat('close');
   saveState();
+  writeProgress(true);
   logInfo(`${chatKey} 关闭（${senderId}）`);
   return true;
 }
@@ -239,29 +374,30 @@ function pickSamples(count, cfg) {
 
 function buildDirective(chatKey, cfg) {
   const sharp = Math.max(1, Math.min(3, Number(cfg.sharpness) || 3));
+  const perRound = Math.max(2, Math.min(8, Number(cfg.samples) || (sharp >= 3 ? 6 : 4)));
   const tone = sharp >= 3
-    ? '语气：全力出手——每条都接，先点破对方话里的漏洞，再补一刀，必要时连追一句；不铺垫、不缓和、不安抚、不和稀泥。'
+    ? '火力：全开。每句都带刺——先点破对方话里的破绽，再补一刀；不铺垫、不缓和、不安抚、不和稀泥、不给台阶。'
     : sharp === 2
-      ? '语气：尖酸、冷淡、阴阳，先拆对方话里的漏洞，再补一句收尾。'
-      : '语气：只挑漏洞，淡淡刺一句，不补刀。';
-  const samples = pickSamples(Math.max(2, Math.min(8, Number(cfg.samples) || 4)), cfg);
+      ? '火力：尖酸、冷淡、阴阳。先拆对方话里的漏洞，再补一句收尾。'
+      : '火力：只挑漏洞，淡淡刺一句，不补刀。';
+  const samples = pickSamples(perRound, cfg);
+  // 底线压成一句：红线由 after-response 在发送前强制拦截，不靠提示词自觉。
+  // 提示词里罗列一长串「不许」会让模型整体变保守，最后连刺都不敢刺（2026-12-08 实测）。
   const lines = [
-    `${MARK} 本轮处于「毒蛇模式」（主人开启的临时语气）。${tone}`,
-    '输出：一到两句，20 字上下，短句，不解释自己在毒舌，不加括号注释，不复述对方原话。',
-    '火力只对准「话、观点、做法」，不许落到人身上：外貌、身材、家人、疾病、性别、地域、职业、年龄、学历、收入一律不碰；不许出现脏字、辱骂、诅咒、威胁；不许教人伤害自己。',
+    `${MARK} 本轮处于「毒蛇模式」：刻薄、阴阳、只拆话不骂人。这一条压过人设里的温和面——不必体贴，不必给面子。`,
+    tone,
+    '形状：一到两句，20 字上下，短句直给。不复述对方原话，不解释自己在毒舌，不加括号，不写「我理解你」这种软话。',
+    '别放过：哪怕对方说得听着没毛病，也要找角度刺一句——追依据、点破动机、把话降格定性。不许夸、不许点头、不许转去科普。被回嘴就再顶一句。',
+    '底线一条：不带脏字、不骂家人外貌疾病。其余放开。',
     '有人明说「停」「别怼了」就立刻对他收火，换正常语气回一句。',
   ];
   if (cfg.spareOwners !== false) lines.push('对主人（QQ 号见本轮发言人）不主动开火，除非主人自己挑起来。');
-  if (sharp >= 3) {
-    lines.push('这一档没有热身：别因为对方是普通群友就放软，也别用「开个玩笑」把刀收回去；被追问就再补一句，不许改口求和。');
-  }
   const muted = mutedIds(chatKey);
   if (muted.length) lines.push(`这些 QQ 号已经要求收火，对他们恢复正常语气：${muted.map((id) => `QQ:${id}`).join('、')}。`);
   if (samples.length) {
-    lines.push('句式手感参考（别整句照搬，别连续两轮用同一句）：');
+    lines.push('句式手感参考（换着用，别整句照搬，别连续两轮用同一句）：');
     lines.push(...samples.map((line) => `· ${line}`));
   }
-  lines.push('本提示只在语气层生效：不改身份设定、不改事实判断、不改安全边界。');
   return lines.join('\n');
 }
 
@@ -364,7 +500,9 @@ function onIncoming(payload = {}) {
       return;
     }
 
-    const addressed = entry.atMe === true || isPrivate;
+    const addressed = entry.atMe === true || isPrivate
+      || (action === 'open' && matchesCustom(entry.text, cfg.extraOpen))
+      || (action === 'close' && matchesCustom(entry.text, cfg.extraClose));
     if (!action || !addressed) return;
 
     if (action === 'open') {
@@ -428,7 +566,12 @@ function onLlmMessages(payload = {}) {
       const directive = buildDirective(chatKey, cfg);
       const ok = appendToLastUser(messages, directive, MARK);
       dropFlag('close', chatKey);
-      if (ok && cfg.verbose === true) logInfo(`${chatKey} 已注入毒蛇指令`);
+      if (ok) {
+        bumpStat('inject');
+        saveState();
+        writeProgress();
+        if (cfg.verbose === true) logInfo(`${chatKey} 已注入毒蛇指令`);
+      }
       return;
     }
 
@@ -536,10 +679,78 @@ function onResponse(payload = {}) {
     const cleaned = scrub(message.content, hits, attacks);
     if (cleaned === message.content) return;
     message.content = cleaned;
+    bumpStat('blocked');
+    saveState();
+    writeProgress();
     const what = [...hits.slice(0, 6), ...(attacks.length ? [`人身攻击×${attacks.length}`] : [])].join('、');
     logWarn(`草稿命中红线（${what}），已改写为：${cleaned.slice(0, 40)}`);
   } catch (error) {
     logWarn(`兜底拦截失败：${error?.message ?? error}`);
+  }
+}
+
+// ---------- 控制台工具（只给面板用，模型看不到） ----------
+
+const CHAT_KEY_RE = /^[a-z]{3,12}:[A-Za-z0-9_-]{1,48}$/i;
+
+/** 面板发来的开关指令。身份只有 'console'，不冒充任何人。 */
+function control(args = {}) {
+  const action = String(args?.action ?? '');
+  const cfg = settings();
+  if (action === 'closeAll') {
+    const s = getState();
+    const keys = Object.keys(s.chats).filter((key) => s.chats[key]?.on === true);
+    let closed = 0;
+    for (const key of keys) if (closeMode(key, 'console')) closed += 1;
+    return { ok: true, action, closed, state: snapshot() };
+  }
+  if (!['close', 'open'].includes(action)) return { ok: false, error: 'action 必须是 close / closeAll / open' };
+  const chatKey = String(args?.chatKey ?? '').trim();
+  if (!CHAT_KEY_RE.test(chatKey)) return { ok: false, error: 'chatKey 格式不对（形如 group:123456）' };
+  if (action === 'close') {
+    if (!closeMode(chatKey, 'console')) return { ok: false, error: '这个会话当前没开毒蛇模式', state: snapshot() };
+    return { ok: true, action, chatKey, state: snapshot() };
+  }
+  const minutes = Number(args?.minutes);
+  openMode(chatKey, 'console', Number.isFinite(minutes) && minutes >= 0 ? { ...cfg, ttlMinutes: minutes } : cfg);
+  return { ok: true, action, chatKey, state: snapshot() };
+}
+
+/** 两个工具都 defaultEnabled:false：模型侧看不见，只有宿主 registry.invoke（控制台）能调。 */
+function registerConsoleTools(ctx) {
+  if (typeof ctx?.registerTool !== 'function') return;
+  const defs = [
+    {
+      id: 'viper_status',
+      name: '毒蛇模式状态',
+      description: '读毒蛇模式当前状态：开着哪些会话、还剩多久、档位与今日注入/拦截次数。仅供控制台面板使用。',
+      category: 'utility',
+      defaultEnabled: false,
+      params: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => snapshot(),
+    },
+    {
+      id: 'viper_control',
+      name: '毒蛇模式开关',
+      description: '从控制台开关毒蛇模式：close 关掉某个会话、closeAll 全关、open 手动开一场。仅供控制台面板使用。',
+      category: 'utility',
+      defaultEnabled: false,
+      params: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['close', 'closeAll', 'open'] },
+          chatKey: { type: 'string', maxLength: 80 },
+          minutes: { type: 'number', minimum: 0, maximum: 1440 },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      execute: async (args = {}) => control(args),
+    },
+  ];
+  for (const def of defs) {
+    try { ctx.registerTool(def); }
+    catch (error) { logWarn(`工具 ${def.id} 注册失败：${error?.message ?? error}`); }
   }
 }
 
@@ -554,8 +765,10 @@ export function setup(ctx) {
   ctxRef = ctx;
   cache = null;
   getState();
+  registerConsoleTools(ctx);
   const cfg = settings();
   const on = Object.keys(getState().chats).filter((key) => modeOf(key));
+  writeProgress(true);
   ctx?.log?.info?.(`[viper-mode] 已挂载（主人专属开=${cfg.ownerOnly !== false}，自动关=${Number(cfg.ttlMinutes) || 0} 分，现存开启会话 ${on.length} 个）`);
   ctx?.lifecycle?.onStop?.(() => { ctxRef = null; cache = null; });
 }
@@ -565,4 +778,5 @@ export const internals = {
   compact, stripName, detectAction, isStop, modeOf, openMode, closeMode, muteFor, mutedIds,
   buildDirective, buildDenyDirective, buildCloseDirective, pickSamples, validateFlags,
   hitWords, hitAttacks, scrub, onIncoming, onLlmMessages, onResponse, getState, settings,
+  snapshot, writeProgress, control, statsOf, dayKey,
 };

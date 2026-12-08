@@ -603,7 +603,8 @@ export async function chatCompletionWithRetry(args, retries = 2) {
     timeoutMs: cfg?.api?.timeoutMs ?? DEFAULT_TIMEOUT_MS, provider: cfg?.api?.provider ?? '',
   });
   if (args.overrides) candidates[0] = { ...candidates[0], ...args.overrides };
-  for (const fb of args.overrides ? [] : cfg?.api?.fallbackModels ?? []) {
+  // overrides 分两种：外部显式指定渠道（不加兜底，尊重指定）；内部 completing 复用第一轮端点（keepFallback，仍保留跨模型兜底）。
+  for (const fb of (args.overrides && !args.keepFallback) ? [] : cfg?.api?.fallbackModels ?? []) {
     if (!fb?.model) continue;
     if (fb.provider) {
       const p = (cfg?.providers ?? []).find((x) => x && x.id === fb.provider);

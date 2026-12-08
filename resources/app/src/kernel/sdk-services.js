@@ -133,6 +133,10 @@ const STOP_METHODS = new Set(['process.mcp:stopAll', 'runtime.reminders:stop']);
 export function createSdkAccess({ config, permissions, loaderOf = () => null, facets = {}, resolveProvider = null, bus = null } = {}) {
   const instances = new WeakMap();
   const consumerContext = new AsyncLocalStorage();
+  // 未完成清单第 6 项（2026-12-08）：SDK live() fail-closed 计数器。
+  // 纯内存、零副作用——只在原本就要 throw 的指纹失效分支上 +1，不改变任何控制流。
+  // 刻意不用 bus.emit：未注册事件名会被 bus.js:56 丢弃、零订阅也会空转（kernel.js:110 已踩过此坑）。
+  const fingerprintStale = { codeFingerprint: 0, authFingerprint: 0 };
   const bundledFor = (entry) => entry.rootKind === 'bundled';
   const declared = (entry, scope) => ['fs.namespace', 'scheduler'].includes(scope)
     || (entry.manifest.permissions ?? []).some((item) => (item === 'web_fetch' ? 'net.outbound' : item) === scope);
@@ -141,8 +145,8 @@ export function createSdkAccess({ config, permissions, loaderOf = () => null, fa
     if (!entry || entry.disposed || entry.suspended || entry.controller?.signal.aborted) throw new Error('插件实例已失效');
     const loader = loaderOf();
     if (entry.status !== 'loading' && loader?.hostEntry && loader.hostEntry(entry.manifest.id) !== entry) throw new Error('插件代际已失效');
-    if (entry.status !== 'loading' && loader?.contentCurrent && !loader.contentCurrent(entry.manifest.id, entry.fingerprint)) throw new Error('插件代码指纹已失效');
-    if (!bundledFor(entry) && !permissions.isCurrent(entry.manifest.id, entry.fingerprint)) throw new Error('插件授权指纹已失效');
+    if (entry.status !== 'loading' && loader?.contentCurrent && !loader.contentCurrent(entry.manifest.id, entry.fingerprint)) { fingerprintStale.codeFingerprint += 1; throw new Error('插件代码指纹已失效'); }
+    if (!bundledFor(entry) && !permissions.isCurrent(entry.manifest.id, entry.fingerprint)) { fingerprintStale.authFingerprint += 1; throw new Error('插件授权指纹已失效'); }
   }
   function checkSync(entry, scope, name, method) {
     live(entry);
@@ -471,6 +475,7 @@ export function createSdkAccess({ config, permissions, loaderOf = () => null, fa
   }
   // Host-only: never copied into setup(ctx) or its execution contexts.
   return { capabilityAccess, toolContext, callbackContext, providerContext, check,
+    fingerprintStaleSnapshot: () => ({ ...fingerprintStale }),
     consumerSignal: () => consumerContext.getStore() ?? null,
     withoutConsumerContext: action => consumerContext.run(null, action),
   };

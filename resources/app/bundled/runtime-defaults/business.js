@@ -59,7 +59,19 @@ export function buildToolBundle({ c = {}, cfgFor }, { registry, loader }) {
   const loadedNow = () => new Set(searchSession ? searchSession.requestTools().map((d) => d.id) : []);
   const searchRejects = new Map();
 
-  const currentAvailability = name => {
+  // 模型常照插件提示词里的短名调用（music_voice），而注册 id 是 <插件id>__<工具名>。
+  // 唯一后缀命中即归一为完整 id；同名候选不止一个时保持原样，让它照旧被拒，不猜。
+  const resolveName = (raw) => {
+    const name = String(raw ?? '').trim();
+    if (!name || offered.has(name)) return name;
+    const suffix = `__${name}`;
+    const hits = [];
+    for (const id of offered.keys()) if (id.endsWith(suffix)) hits.push(id);
+    return hits.length === 1 ? hits[0] : name;
+  };
+
+  const currentAvailability = raw => {
+    const name = resolveName(raw);
     // Enabling or registering a new tool must not let an old request invoke a
     // schema it was never shown. Replacement definitions need a fresh bundle too.
     if (!offered.has(name)) return { ok: false, reason: '本轮未提供此工具，请重新获取工具列表' };
@@ -77,7 +89,8 @@ export function buildToolBundle({ c = {}, cfgFor }, { registry, loader }) {
     canEndAfterSend() {
       return offered.get('finish')?.allowAfterSendCompletion === true && currentAvailability('finish').ok;
     },
-    async invoke(name, args, execCtx) {
+    async invoke(rawName, args, execCtx) {
+      const name = resolveName(rawName);
       if (searchSession && name === 'tool_search') {
         const loaded = searchSession.searchAndLoad(args?.query, args?.max_results);
         return { ok: true, result: { ok: true, ...loaded } };

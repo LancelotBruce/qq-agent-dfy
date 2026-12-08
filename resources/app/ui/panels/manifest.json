@@ -838,6 +838,30 @@
         {
           "method": "GET",
           "path": "/api/progress"
+        },
+        {
+          "method": "GET",
+          "path": "/api/viper/state"
+        },
+        {
+          "method": "POST",
+          "path": "/api/viper/control"
+        },
+        {
+          "method": "GET",
+          "path": "/api/skills"
+        },
+        {
+          "method": "POST",
+          "path": "/api/skills/:id"
+        },
+        {
+          "method": "POST",
+          "path": "/api/skills/install-dir"
+        },
+        {
+          "method": "POST",
+          "path": "/api/skills/:id/delete"
         }
       ]
     }

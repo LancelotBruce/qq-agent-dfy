@@ -593,7 +593,9 @@ export function registerConsoleRoutes(http, deps) {
     // 第18条/未完成清单第4项：引用诊断累计计数（进程级，重启归零，与 uptimeMs 同语义）。
     // 此前 reply.dropped/reply.corrected 零订阅、emit 空转，无法按天验收「引用错对象」。
     const replyStats = safe(() => deps.replyStats?.snapshot?.() ?? null, null);
-    return { ok: true, version, dataDir, uptimeMs: Date.now() - startedAt, onebot: ob, orchestrator: { paused: !!orch.paused, running: orch.running ?? [], waiting: orch.waiting ?? [], consolidating: orch.consolidating ?? false, proactive: orch.proactive ?? null }, usage: { tokens: usage.totalTokens ?? 0, runs: usage.runs ?? 0, search: usage.webSearchCount ?? 0, ...usage }, cost, cacheHitRate: todayPrompt ? Math.min(1, todayCached / todayPrompt) : 0, plugins, ...(replyStats ? { replyStats } : {}), ...(reset ? { reset } : {}) };
+    // 未完成清单第 6 项（2026-12-08）：SDK live() 指纹失效计数（进程级，重启归零，与 uptimeMs 同语义）。
+    const sdkFingerprintStale = safe(() => deps.sdk?.fingerprintStaleSnapshot?.() ?? null, null);
+    return { ok: true, version, dataDir, uptimeMs: Date.now() - startedAt, onebot: ob, orchestrator: { paused: !!orch.paused, running: orch.running ?? [], waiting: orch.waiting ?? [], consolidating: orch.consolidating ?? false, proactive: orch.proactive ?? null }, usage: { tokens: usage.totalTokens ?? 0, runs: usage.runs ?? 0, search: usage.webSearchCount ?? 0, ...usage }, cost, cacheHitRate: todayPrompt ? Math.min(1, todayCached / todayPrompt) : 0, plugins, ...(replyStats ? { replyStats } : {}), ...(sdkFingerprintStale ? { sdkFingerprintStale } : {}), ...(reset ? { reset } : {}) };
   });
   http.route('GET', '/api/usage/stats', async ({ query }) => { const range = query.range ?? query.days ?? '7'; const {stats}=await withUsageChatNames(usageRows(sessions, range, dataDir, cfg(), routeDeps)); return { ok: true, range: String(range), ...stats }; });
   http.route('GET', '/api/usage/breakdown', async ({ query }) => {
@@ -1069,15 +1071,41 @@ export function registerConsoleRoutes(http, deps) {
 
   // 本地 ZIP 与市场安装共用身份校验和停用策略，目录名始终等于清单 id。
   function installExtensionZip(buffer,options){return withSharedMutation(()=>installExtensionZipUnlocked(buffer,options));}
-  async function installExtensionZipUnlocked(buffer, { requestedId = '', kind: requestedKind } = {}) {
+  async function installExtensionZipUnlocked(buffer, options = {}) {
     if (!buffer.length || buffer.length > MARKET_MAX_ZIP_BYTES) bad('ZIP 内容为空或超过 8MB 上限');
+    let stage;
+    try { stage = extractZipSafely(buffer, safeManagementDirectory('staging')); }
+    catch (e) { bad(`安装失败：${e.message}`, 400); }
+    try { return await installExtensionStage(stage, options); }
+    finally { fs.rmSync(stage, { recursive: true, force: true }); }
+  }
+
+  // 手工目录安装用：递归复制到 staging，符号链接一律拒绝（扩展根不认符号链接）。
+  function copyExtensionTree(source, target) {
+    let files = 0, bytes = 0;
+    const walk = (from, to) => {
+      fs.mkdirSync(to, { recursive: true });
+      for (const item of fs.readdirSync(from, { withFileTypes: true })) {
+        if (item.name === '.git' || item.name === '.DS_Store') continue;
+        if (item.isSymbolicLink()) bad(`目录里含符号链接（${item.name}），拒绝安装`, 403);
+        const src = path.join(from, item.name), dst = path.join(to, item.name);
+        if (item.isDirectory()) { walk(src, dst); continue; }
+        if (!item.isFile()) continue;
+        files += 1; bytes += fs.statSync(src).size;
+        if (files > 4000 || bytes > 64 * 1024 * 1024) bad('目录内容过大（上限 4000 个文件 / 64MB）', 413);
+        fs.copyFileSync(src, dst);
+      }
+    };
+    walk(source, target);
+  }
+
+  // ZIP 与目录安装共用的落盘流程：校验清单身份 → 查重三个域 → 先停用 → 挪进扩展根 → 装载。
+  // stage 必须是「待安装内容」的独立临时目录，成功后它会被 rename 走。
+  async function installExtensionStage(stage, { requestedId = '', requestedKind } = {}) {
     if (requestedId && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(requestedId)) bad('skillId 非法');
     if (requestedKind != null && !['skill', 'plugin'].includes(requestedKind)) bad('kind 必须为 skill 或 plugin');
     if (typeof loader?.loadDir !== 'function') bad('核心未提供 loadDir', 500);
-    const staging = safeManagementDirectory('staging');
-    let stage;
     try {
-      stage = extractZipSafely(buffer, staging);
       const manifests = ['skill.json', 'plugin.json'].filter((name) => fs.existsSync(path.join(stage, name)));
       if (manifests.length !== 1) bad('安装包根目录必须有且只有一个 skill.json 或 plugin.json');
       const raw = JSON.parse(fs.readFileSync(path.join(stage, manifests[0]), 'utf8').replace(/^\uFEFF/, ''));
@@ -1124,7 +1152,7 @@ export function registerConsoleRoutes(http, deps) {
       try {
         // 明确停用必须先于装载；清单 enabledByDefault 不等于用户信任。
         config.update({ skills: { [manifest.id]: { enabled: false } } });
-        fs.renameSync(stage, destination); stage = null;
+        fs.renameSync(stage, destination);
       } catch (e) { config.update({ skills: { __replace__: oldSkills } }); throw e; }
       await loader.loadDir(kind, destination);
       const skill = (loader.listEntries?.() ?? []).find((item) => item.id === manifest.id);
@@ -1132,7 +1160,6 @@ export function registerConsoleRoutes(http, deps) {
       emit(deps,'extensions.changed',{id:manifest.id,operation:'install'});
       return { ok: true, installed: manifest.id, root: kind, enabled: false, skill: skill ? extensionDto(skill) : null };
     } catch (e) { if (e.expose && e.status !== 502) throw e; bad(`安装失败：${e.message}`, 400); }
-    finally { if (stage) fs.rmSync(stage, { recursive: true, force: true }); }
   }
   http.route('POST', '/api/skills/install', async ({ body }) => {
     const zipBase64 = body?.zipBase64;
@@ -1141,6 +1168,29 @@ export function registerConsoleRoutes(http, deps) {
     if (!/^[A-Za-z0-9+/]*={0,2}$/.test(zipBase64) || zipBase64.length % 4 !== 0 || Buffer.from(zipBase64, 'base64').toString('base64') !== zipBase64) bad('zipBase64 不是合法 base64');
     return installExtensionZip(Buffer.from(zipBase64, 'base64'), { requestedId: body?.skillId == null ? '' : String(body.skillId).trim(), kind: body?.kind });
   });
+  // 从本机目录直接装（写插件时不用先打包）：校验、查重、停用、落盘与 ZIP 完全同一条路。
+  http.route('POST', '/api/skills/install-dir', async ({ body }) => withSharedMutation(async () => {
+    const source = typeof body?.path === 'string' ? body.path.trim() : '';
+    if (!source) bad('缺少 path');
+    if (source.length > 1000) bad('路径过长');
+    const requestedKind = body?.kind == null ? undefined : body.kind;
+    if (requestedKind !== undefined && !['skill', 'plugin'].includes(requestedKind)) bad('kind 必须为 skill 或 plugin');
+    let real = null;
+    try { real = fs.realpathSync(path.resolve(source)); } catch { bad('目录不存在或不可访问', 404); }
+    const stat = fs.statSync(real);
+    if (!stat.isDirectory()) bad('只能安装普通文件夹');
+    const userRoot = fs.realpathSync(path.resolve(managementRoot));
+    if (real === userRoot || real.startsWith(`${userRoot}${path.sep}`)) bad('这个目录已经在用户扩展根里，直接启用即可', 409);
+    if (real === fs.realpathSync(path.resolve(applicationRoot))) bad('不能把应用根目录当扩展装进来', 403);
+    // 先认清单再复制：指错目录（比如整个 C:\Windows）时不该先拷上几千个文件才发现不对。
+    const manifests = ['skill.json', 'plugin.json'].filter((name) => fs.existsSync(path.join(real, name)));
+    if (manifests.length !== 1) bad('目录根下要有且只有一个 skill.json 或 plugin.json（跟 zip 包一样）');
+    const stage = path.join(safeManagementDirectory('staging'), `dir-${Date.now()}-${crypto.randomUUID()}`);
+    try {
+      copyExtensionTree(real, stage);
+      return await installExtensionStage(stage, { requestedId: '', requestedKind });
+    } finally { fs.rmSync(stage, { recursive: true, force: true }); }
+  }));
   http.route('POST', /^\/api\/skills\/(?<id>[^/]+)$/, async ({ params, body }) => {
     extensionUpdates.assertMutable?.(params.id);
     const entry = (loader?.listEntries?.() ?? []).find((item) => item.id === params.id); if (!entry) bad(`Skill 不存在：${params.id}`, 404);
@@ -1505,6 +1555,35 @@ export function registerConsoleRoutes(http, deps) {
     if (!outcome?.ok) bad(outcome?.error ?? '体检没有跑完', 400);
     const ledger = readAuditLedger(chatKey);
     return { ok: true, chatKey, lastScanAt: Number(ledger?.lastScanAt) || 0, coverage: ledger?.coverage ?? {} };
+  });
+  // 毒蛇模式面板：状态与开关都由插件自己注册的两个 console 工具提供（defaultEnabled:false，
+  // 模型侧看不见）。身份恒为 'console'，不冒充群成员，也不改动任何人的权限。
+  http.route('GET', '/api/viper/state', async () => {
+    const toolId = 'viper-mode__viper_status';
+    if (!registry?.get?.(toolId)) bad('毒蛇模式插件没在运行（未启用或未注册状态工具）', 409);
+    const outcome = await registry.invoke(toolId, {}, { execCtx: { source: 'console' } });
+    if (!outcome?.ok) bad(outcome?.error ?? '读取毒蛇模式状态失败', 500);
+    return outcome.result;
+  });
+  http.route('POST', '/api/viper/control', async ({ body }) => {
+    const action = String(body?.action ?? '');
+    if (!['close', 'closeAll', 'open'].includes(action)) bad('action 必须是 close / closeAll / open');
+    const args = { action };
+    if (action !== 'closeAll') {
+      const chatKey = String(body?.chatKey ?? '').trim();
+      if (!auditKeyOk(chatKey)) bad('chatKey 格式错误');
+      args.chatKey = chatKey;
+    }
+    if (action === 'open' && body?.minutes != null) {
+      const minutes = Number(body.minutes);
+      if (!Number.isFinite(minutes) || minutes < 0 || minutes > 1440) bad('minutes 必须在 0–1440 之间');
+      args.minutes = minutes;
+    }
+    const toolId = 'viper-mode__viper_control';
+    if (!registry?.get?.(toolId)) bad('毒蛇模式插件没在运行（未启用或未注册开关工具）', 409);
+    const outcome = await registry.invoke(toolId, args, { execCtx: { source: 'console' } });
+    if (!outcome?.ok) bad(outcome?.error ?? '毒蛇模式开关没有生效', 409);
+    return outcome.result;
   });
   http.route('POST', '/api/media-data', async ({ body }) => {
     try {

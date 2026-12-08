@@ -156,3 +156,69 @@ body[data-panel="progress"] > main {
   .layout { grid-template-columns: 1fr; }
   .head { flex-wrap: wrap; }
 }
+
+/* ── 毒蛇模式 ── */
+.viper { padding: 11px 13px 10px; }
+.viper-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.viper-top b { font-size: 13px; font-weight: 650; }
+.led { width: 7px; height: 7px; border-radius: 50%; background: var(--line-strong); flex: none; }
+.led.on { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.viper-facts { font-size: 11px; color: var(--muted); min-width: 0; }
+.viper-top .ghost { margin-left: auto; }
+
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 9px;
+  border: 1px solid var(--line-strong); border-radius: var(--r-pill); font-size: 11px;
+  background: var(--surface-2); min-width: 0;
+}
+.chip b { font-weight: 600; }
+.chip i { color: var(--faint); font-style: normal; font-variant-numeric: tabular-nums; }
+.chip.soon { border-color: color-mix(in srgb, var(--warn) 50%, var(--line)); }
+.chip.soon i { color: var(--warn); }
+.chip-x {
+  width: 17px; height: 17px; min-height: 0; padding: 0; border-radius: 50%;
+  font-size: 12px; line-height: 1; color: var(--muted);
+  background: transparent; border: 1px solid var(--line-strong);
+}
+.chip-x:hover:not(:disabled) { color: var(--bad); border-color: var(--bad); background: transparent; transform: none; }
+
+.viper-hint { font-size: 11px; color: var(--faint); margin-top: 7px; line-height: 1.6; }
+.viper-open {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin-top: 10px; padding-top: 9px; border-top: 1px dashed var(--line);
+}
+.viper-open input, .plug-add input {
+  font: inherit; font-size: 11.5px; color: var(--text);
+  background: var(--surface-2); border: 1px solid var(--line);
+  border-radius: var(--r-sm); padding: 3px 8px; min-height: 26px; min-width: 0;
+}
+.viper-open input { width: 108px; }
+.viper-open input:focus, .plug-add input:focus { border-color: var(--accent-line); outline: none; }
+.viper-open select {
+  font: inherit; font-size: 11.5px; color: var(--text); background: var(--surface-2);
+  border: 1px solid var(--line); border-radius: var(--r-sm); padding: 3px 6px; min-height: 26px;
+}
+.viper-tip { font-size: 10.5px; color: var(--faint); }
+button.sm { min-height: 24px; padding: 2px 9px; font-size: 11px; border-radius: var(--r-sm); }
+
+/* ── 插件增减 ── */
+.plugs { padding: 9px 11px 8px; }
+.plug-add { display: flex; gap: 6px; align-items: center; }
+.plug-add input { flex: 1 1 auto; }
+.plug-list { display: flex; flex-direction: column; margin-top: 8px; }
+.plug {
+  display: flex; align-items: center; gap: 8px; padding: 6px 2px;
+  border-top: 1px solid var(--line-soft); font-size: 12px; min-width: 0;
+}
+.plug-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%; }
+.plug-id { color: var(--faint); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; }
+.plug-state { font-size: 10.5px; color: var(--muted); flex: none; }
+.plug-state.on { color: var(--good); }
+.plug button { flex: none; }
+.plug-msg { font-size: 11px; color: var(--muted); margin-top: 6px; min-height: 14px; line-height: 1.5; }
+.plug-msg:empty { display: none; }
+
+@media (max-width: 860px) {
+  .plug-name { max-width: none; }
+}

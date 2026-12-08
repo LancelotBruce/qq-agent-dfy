@@ -109,7 +109,9 @@ function settings() {
     timeoutMs: num(c.timeoutMs, 20000, 5000, 60000),
     modelMaxTokens: num(c.modelMaxTokens, 900, 200, 2000),
     maxImages: num(c.maxImages, 3, 1, 9),
-    visionChars: num(c.visionChars, 220, 60, 500)
+    visionChars: num(c.visionChars, 220, 60, 500),
+    // 喂给模型的楼层数：比展示楼层多，才不会把后面几楼的声音整类漏掉
+    feedLimit: num(c.feedLimit, 20, 3, 50)
   };
 }
 
@@ -619,6 +621,69 @@ function tidyTopics(list) {
     .slice(0, 4);
 }
 
+// 评论分类：模型只负责"每条楼归哪类"，声量（几楼在说）由代码数——别让模型自己报"多数/少数"，
+// 它对声量的判断经常和真实楼数对不上，还会为了写短把整整一类并掉。
+const COMMENT_TAGS = ['接梗', '补设定', '吐槽帖本身', '疑问', '观点', '质疑口径', '实测', '嘲讽', '水'];
+
+function gistOf(text, n = 16) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n)}…` : t;
+}
+
+// 模型常把"质疑这个榜/这个平台"顺手写成观点或疑问。只在它落到这两类、且文本确实在说
+// 平台或统计时才纠偏成质疑口径——不做关键词大分类，避免把正常观点也拖进来。
+const CALIBER_HINT = /openrouter|聚合平台|榜单|统计|口径|份额|数据来源|样本/i;
+function refineTag(text, tag) {
+  if ((tag === '观点' || tag === '疑问') && CALIBER_HINT.test(String(text || ''))) return '质疑口径';
+  return tag;
+}
+
+// 把逐楼归类聚合成"标签 · 概括（N 楼）"。未归类的楼只要有赞或有点字数，兜到"观点"，
+// 避免某一类被模型整体漏掉时在文案里彻底消失。
+function composeTopics(comments, buckets, { max = 5 } = {}) {
+  const list = Array.isArray(comments) ? comments : [];
+  if (!list.length) return [];
+  const marks = new Map();
+  for (const b of (Array.isArray(buckets) ? buckets : [])) {
+    const i = Number(b && (b.i ?? b.index ?? b.n));
+    if (!Number.isInteger(i) || i < 1 || i > list.length) continue;
+    const tag = String((b && b.tag) || '').trim();
+    if (!COMMENT_TAGS.includes(tag) || tag === '水') continue;
+    if (marks.has(i)) continue;
+    marks.set(i, { tag: refineTag(list[i] && list[i].text, tag), gist: String((b && (b.gist || b.text)) || '').trim() });
+  }
+  const orphans = [];
+  for (let i = 0; i < list.length; i++) {
+    if (marks.has(i + 1)) continue;
+    const c = list[i];
+    const up = Number((c && c.up) || 0) || 0;
+    const text = String((c && c.text) || '').trim();
+    if (up >= 2 || text.length >= 15) orphans.push({ c, up });
+  }
+
+  const groups = new Map();
+  const add = (tag, c, gist) => {
+    if (!groups.has(tag)) groups.set(tag, { tag, count: 0, top: -1, gists: [] });
+    const g = groups.get(tag);
+    g.count += 1;
+    const up = Number((c && c.up) || 0) || 0;
+    if (up > g.top) g.top = up;
+    // 同一类里的楼各说各的，只留最高赞那句会把另外两楼的要点又吞掉；留两个要点就够看
+    const text = String(gist || gistOf(c && c.text)).trim();
+    if (text && !g.gists.includes(text) && g.gists.length < 2) g.gists.push(text);
+  };
+  for (let i = 0; i < list.length; i++) {
+    const m = marks.get(i + 1);
+    if (m) add(m.tag, list[i], m.gist);
+  }
+  for (const o of orphans) add('观点', o.c, '');
+
+  return [...groups.values()]
+    .sort((a, b) => (b.count - a.count) || (b.top - a.top))
+    .slice(0, max)
+    .map((g) => `${g.tag} · ${g.gists.map((x) => gistOf(x, 20)).join('；')}（${g.count} 楼）`);
+}
+
 async function buildSummary(post, comments, { signal } = {}) {
   const s = settings();
   const limit = s.summaryChars;
@@ -639,13 +704,19 @@ async function buildSummary(post, comments, { signal } = {}) {
     };
   }
 
-  const cmtText = commentDigest(comments.slice(0, s.commentCount));
+  // 展示楼层数和喂给模型的楼层数分开：文案里 8 楼够看，但归纳话题要看到更多楼，
+  // 否则第 9 楼往后整类整类地丢（"统计不到三家用量""光吃 token 不干活"就是这么消失的）。
+  const feed = comments.slice(0, Math.max(Number(s.commentCount) || 8, Number(s.feedLimit) || 20));
+  const cmtText = commentDigest(feed);
+  const topicsOf = (got) => (Array.isArray(got.buckets) && got.buckets.length
+    ? composeTopics(feed, got.buckets)
+    : got.topics);
 
   const system = '你在帮群友读一条小黑盒帖子。只描述帖子本身，不发表立场，不编造，不补充帖子里没有的信息。'
     + '\n\n第一步判断体裁 postKind，只能取这五个值之一：'
     + '\n- news 资讯/新闻/爆料/公告；guide 攻略/教程/配置/做法；review 评测/体验/使用感受；opinion 观点/讨论；'
     + '\nmeme 玩梗/整活/段子/仿写/接龙/错位调侃——只有帖子本身就是一段玩笑文字或梗图时才选这个。'
-    + '\n\n输出严格 JSON：{"postKind":"...","summary":"...","aside":"...","topics":["...","..."]}'
+    + '\n\n输出严格 JSON：{"postKind":"...","summary":"...","aside":"...","buckets":[{"i":1,"tag":"实测","gist":"一句话概括"}]}'
     + `\n\nsummary 规则：`
     + `\n- 非 meme：不超过 ${limit} 字${tooLong ? '。帖子很长，只抓最关键的几点，不要保留原文的分点结构' : '，保留原文的关键细节（数字、做法、结论、装备/价格）'}；`
     + '说清讲了什么、结论或观点是什么；不要以"这篇帖子""作者表示"开头；不要复述标题；不要加 emoji。'
@@ -653,15 +724,23 @@ async function buildSummary(post, comments, { signal } = {}) {
     + '绝不要给梗帖加"网传/据悉/官方/爆料/流出"这类信源词——帖子里没写的性质不能写。'
     + '\n\naside 规则：一句话点出梗在哪，不超过 60 字，例如"把赐神之心的排比套在璃月角色上，包袱在最后"。'
     + '非 meme 帖给空字符串；梗一看就懂也给空字符串，别硬解释，解释多了反而扫兴。'
-    + '\n\ntopics 规则：把评论按"实际在干什么"归类，标签只能取 接梗 / 补设定 / 吐槽帖本身 / 疑问 / 观点 / 水。'
-    + '\n- 接梗 = 顺着帖子的梗往下续、改词、谐音、接下一句；梗帖优先给这个，直接引用赞最高的那条原话'
-    + '\n- 补设定 = 解释原作背景、补设定的"懂哥"；吐槽帖本身 = 评论在讨论这条帖子自身（抄格式、出处、发帖人）；'
-    + '\n- 疑问 = 真在提问；观点 = 正经表态；水 = 无意义短回复，能不给就不给。'
-    + '\n每条格式「标签 · 内容」，内容不超过 16 字，要能看出声量（多数 / 不少人 / 少数）。'
+    + '\n\nbuckets 规则（逐楼归类，一条都不许漏）：'
+    + '\n- 不要自己写话题清单。给 buckets 数组：[{"i":1,"tag":"实测","gist":"大肥鱼长任务越干越傻"}, …]，'
+    + 'i 就是上面评论的序号（1、2、3…），每条主楼都要有一条，不许合并，不许跳过。'
+    + '\n- 标签只能取这九个之一：接梗 / 补设定 / 吐槽帖本身 / 疑问 / 观点 / 质疑口径 / 实测 / 嘲讽 / 水。'
+    + '\n  接梗=顺着梗往下续、改词、谐音、接下一句；补设定=解释原作背景的"懂哥"；'
+    + '吐槽帖本身=只在讨论这条帖子本身怎么发的、抄的谁、发帖人是谁；吐槽模型或产品一律不算，归实测或嘲讽。'
+    + '疑问=真的在求答案（怎么办、求推荐、求解），反问和"这也能…？"这种阴阳怪气不算；'
+    + '质疑口径=质疑数据来源、统计方法、榜单能不能代表全球、平台自己有没有利益——包括"这平台谁在用""统计得到 OpenAI 吗"这类反问；'
+    + '实测=自己真用过，讲 token / 价格 / 能力对比或搭配方案（吐槽用得累、越干越傻也算实测）；嘲讽=笑模型或作者只会烧 token、光吃白饭；'
+    + '观点=正经表态但上面几类都不沾；水=没内容的短回复。'
+    + '\n- gist 写这条楼在说什么，12 字以内，别整段照抄。几楼在说哪一类由程序去数，你绝对不要写"多数 / 不少人 / 少数"。'
+    + '\n- 只要评论在质疑这个榜、这个平台、这份数据（不管语气是陈述还是反问），一律归质疑口径，不要塞进观点或疑问。'
+    + '\n- 短梗句（"又赢了""笑死""绝了"这种）算接梗，不算水，哪怕只有三四个字；水只给跟帖子内容完全无关的纯语气回复。'
+    + '\n- 每个非"水"的类都要出现，哪怕只有一楼；0 赞的水帖标"水"。'
     + '\n注意：整活圈里"参考文献/出处/抄格式"是玩梗术语，说的是段子的模板来源，不是学术引用，'
     + '不要读成"质疑来源可信度"。梗帖不要给"争议/质疑"这种标签，除非评论区真的在对骂。'
-    + '\n评论集中在一个方向就只给 1 条；方向多再给 2~4 条，最多 4 条；没有评论给空数组；不要编造评论里没有的方向。'
-    + '\n如果挑出来的楼全是 0 赞的水回复、没有一句像样的话，topics 直接给空数组，别为凑数硬编方向。';
+    + '\n评论楼全是 0 赞水回复、没有一句像样的话，buckets 给空数组，别为凑数硬编方向。';
 
   const user = `标题：${post.title}\n\n正文：\n${bodyText.slice(0, 4000)}`
     + (cmtText ? `\n\n评论区（帖子共 ${post.commentNum} 条，下面是按赞挑出来的主楼，缩进是它的回复）：\n${cmtText}` : '\n\n评论区：暂无评论');
@@ -688,13 +767,14 @@ async function buildSummary(post, comments, { signal } = {}) {
         kind,
         summary,
         aside,
-        topics: tidyTopics(parsed.topics)
+        topics: tidyTopics(parsed.topics),
+        buckets: Array.isArray(parsed.buckets) ? parsed.buckets : []
       };
     }
     const plain = String(out || '').replace(/```(?:json)?/gi, '').trim();
     const m = plain.match(/"summary"\s*:\s*"([\s\S]*?)"\s*(?:,\s*"topics"|\})/);
-    if (m && m[1].trim()) return { kind: 'news', summary: m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').trim(), aside: '', topics: [] };
-    if (!plain.includes('"summary"') && plain.length >= 20) return { kind: 'news', summary: plain, aside: '', topics: [] };
+    if (m && m[1].trim()) return { kind: 'news', summary: m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').trim(), aside: '', topics: [], buckets: [] };
+    if (!plain.includes('"summary"') && plain.length >= 20) return { kind: 'news', summary: plain, aside: '', topics: [], buckets: [] };
     return null;
   };
 
@@ -714,7 +794,7 @@ async function buildSummary(post, comments, { signal } = {}) {
         // 抓来的正文段间常带空行，梗帖靠节奏吃饭，折成单换行更接近原帖
         summary: bodyText.slice(0, s.memeChars).replace(/\n{2,}/g, '\n'),
         aside: got.aside,
-        topics: got.topics,
+        topics: topicsOf(got),
         byModel: true,
         compressed: bodyLen > s.memeChars
       };
@@ -727,7 +807,7 @@ async function buildSummary(post, comments, { signal } = {}) {
       kind: got.kind === 'meme' ? 'news' : got.kind,
       summary,
       aside: '',
-      topics: got.topics,
+      topics: topicsOf(got),
       byModel: true,
       compressed: tooLong
     };
@@ -754,7 +834,7 @@ async function buildVisionSummary(post, comments, { signal } = {}) {
   const imgs = (post.images || []).slice(0, 4);
   const limit = s.visionChars || 220;
   const cmt = (comments || [])
-    .slice(0, 8)
+    .slice(0, Math.max(Number(s.commentCount) || 8, Number(s.feedLimit) || 20))
     .map((c) => String((c && c.text) || '').replace(/\s+/g, ' ').trim().slice(0, 60))
     .filter(Boolean)
     .map((t) => `- ${t}`);
@@ -769,8 +849,8 @@ async function buildVisionSummary(post, comments, { signal } = {}) {
           (post.liveVideos || []).length ? '其中几张是实况照片/短视频，给的是封面帧。' : '',
           '只依据看到的画面说话：场景、人物在做什么、能看清的屏幕/文字/物件。看不清或没把握就写"看不太清"，不要编造。',
           `输出严格 JSON：{"summary":"...","topics":["..."]}。summary 不超过 ${limit} 字，像转述给群友听那样讲清这几张图在说啥；`,
-          'topics 把评论按实际在聊什么归类：每条「标签 · 内容」，标签从 争议 / 质疑 / 玩梗 / 经验 / 提问 / 对比 / 吐槽 里挑，',
-          '内容 16 字内并带声量（多数 / 不少人 / 少数）；方向集中就给 1 条，方向多给 2~4 条，最多 4 条；只从下面的评论里提炼。',
+          'topics 把评论按实际在聊什么归类：每条「标签 · 一句话」，标签从 争议 / 质疑口径 / 玩梗 / 实测 / 提问 / 对比 / 吐槽 里挑，',
+          '一句话 18 字内；不要写"多数 / 不少人 / 少数"这种声量词，方向多给 2~5 条，最多 5 条；只从下面的评论里提炼。',
           cmt.length ? `\n评论节选（共 ${post.commentNum || comments.length} 条）：\n${cmt.join('\n')}` : '\n没有可用评论，topics 给空数组。',
           extra
         ].filter(Boolean).join('\n')
@@ -788,7 +868,7 @@ async function buildVisionSummary(post, comments, { signal } = {}) {
       const summary = String(j.summary || '').trim();
       if (!summary) return null;
       const topics = Array.isArray(j.topics)
-        ? j.topics.map((t) => String(t).replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 4)
+        ? j.topics.map((t) => String(t).replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 5)
         : [];
       return { summary, topics };
     } catch { return null; }
@@ -990,7 +1070,8 @@ async function handlePost({ chatKey, id, url, signal }) {
   let comments = [];
   if (!degraded) {
     try {
-      comments = await fetchComments(id, { limit: s.commentCount, signal });
+      // 一次多抓些：文案只展示 commentCount 楼，但归纳话题要看 feedLimit 楼，分两次抓没必要
+      comments = await fetchComments(id, { limit: Math.max(s.commentCount, s.feedLimit), signal });
     } catch (e) {
       warn(`评论抓取失败（不影响正文转发）：${e?.message ?? e}`);
     }
@@ -1176,7 +1257,7 @@ export function setup(api) {
         if (!id) return { content: '没认出小黑盒帖子 ID，请贴完整链接', isError: true };
         try {
           const post = await fetchPost(id);
-          const comments = await fetchComments(id, { limit: 8 }).catch(() => []);
+          const comments = await fetchComments(id, { limit: Math.max(8, settings().feedLimit) }).catch(() => []);
           const sum = await buildSummary(post, comments);
           return {
             content: `标题：${post.title}\n作者：${post.author}\n评论：${post.commentNum} · 赞：${post.favourCount}\n\n`

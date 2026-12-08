@@ -181,7 +181,29 @@ export default {
       execute: async (args, c) => {
         const m = findByMid(c.chatKey, Number(args.messageId), c.session);
         if (!m) return { ok: false, error: `当前会话找不到消息 ${args.messageId}。${rowHint(args.messageId)}${midHint(c.chatKey)}` };
-        const images = (m.media ?? []).filter((x) => x.kind === 'image');
+        let images = (m.media ?? []).filter((x) => x.kind === 'image');
+        // 触发消息本身可能只是“引用+文字”，图在被引用消息里：沿 reply.mid 最多追 3 跳找原图。
+        let imageSourceNote = '';
+        if (images.length === 0 && m.reply?.mid != null) {
+          let cur = m;
+          const seen = new Set([String(m.mid ?? '')]);
+          for (let hop = 0; hop < 3 && images.length === 0; hop++) {
+            const refMid = cur.reply?.mid;
+            if (refMid == null) break;
+            const refKey = String(refMid);
+            if (seen.has(refKey)) break;
+            seen.add(refKey);
+            const ref = findByMid(c.chatKey, Number(refMid), c.session);
+            if (!ref) break;
+            const refImages = (ref.media ?? []).filter((x) => x.kind === 'image');
+            if (refImages.length > 0) {
+              images = refImages;
+              imageSourceNote = `（图来自被引用消息 #${ref.mid ?? refMid}）`;
+              break;
+            }
+            cur = ref;
+          }
+        }
         if (images.length === 0) return { ok: true, result: '这条消息里没有图片', mediaParts: [] };
         const reader = typeof K.mediaReader === 'function' ? K.mediaReader() : K.mediaReader;
         if (!reader) return { ok: false, error: '图片读取服务未装配' };
@@ -202,7 +224,7 @@ export default {
           }
         }
         if (parts.length === 0) return { ok: false, error: `图片获取失败：${failures.join('；')}` };
-        return { ok: true, result: `共 ${success} 张图${failures.length ? `（另有 ${failures.length} 张获取失败）` : ''}${routes.size ? `（${[...routes].join('；')}）` : ''}`, mediaParts: parts };
+        return { ok: true, result: `共 ${success} 张图${imageSourceNote}${failures.length ? `（另有 ${failures.length} 张获取失败）` : ''}${routes.size ? `（${[...routes].join('；')}）` : ''}`, mediaParts: parts };
       },
     });
 

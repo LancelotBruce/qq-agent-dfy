@@ -275,7 +275,9 @@ export function formatEntry(m, { withId = true, memberNotes = {}, speakerFormat 
     const summary = m.reply.status === 'resolved'
       ? [replyWho, m.reply.text].filter(Boolean).join('：')
       : ['recalled', 'missing', 'legacy'].includes(m.reply.status) ? m.reply.text : '[引用来源无法核实]';
-    replyPrefix = `[引用 ${summary}] `;
+    // 引用块带上被引用消息的 #mid：模型要对引用里的图/旧消息调工具时能直接取到真实 ID，不用猜。
+    const replyMid = m.reply.status === 'resolved' && m.reply.mid != null ? ` #${m.reply.mid}` : '';
+    replyPrefix = `[引用 ${summary}${replyMid}] `;
   }
   let who;
   if (m.self) {
