@@ -1179,6 +1179,7 @@ export function createPluginLoader({
           Object.assign(payload[key], value);
         }
       }
+      if (entry.errorStreak) entry.errorStreak = 0; // 成功一次即清零，只有"连续"失败才累加
       return sanitizeSdkValue(result);
     } finally {
       clearTimeout(timer); removeAbort?.(); for (const release of cleanup) release();
@@ -1209,12 +1210,24 @@ export function createPluginLoader({
     return out; // 顺序 = 装载序（stable）
   }
 
+  // 连续失败熔断（2026-12-10）：单个插件连续抛错到阈值就摘出去，别让它每轮刷日志、拖事件循环。
+  // 只对用户/扩展插件生效；bundled 核心插件（传输、记忆服务等）摘掉比报错更糟，只记不摘。
+  const ERROR_STREAK_LIMIT = 10;
   function recordError(ownerId, error, details = {}, expected = null) {
     const entry = entries.get(ownerId);
     if (!entry || (expected && expected !== entry)) return;
     entry.lastError = String(error?.message ?? error);
     entry.lastErrorAt = Date.now();
-    bus?.emit('plugin.error', { id: ownerId, error: entry.lastError, phase: 'runtime', ...details });
+    entry.errorStreak = (entry.errorStreak ?? 0) + 1;
+    bus?.emit('plugin.error', { id: ownerId, error: entry.lastError, phase: 'runtime', streak: entry.errorStreak, ...details });
+    if (entry.errorStreak >= ERROR_STREAK_LIMIT && !entry.suspended && entry.rootKind !== 'bundled') {
+      entry.suspended = true; // 恢复方式：控制台启用/热重载或重启
+      log.error?.(`[loader] ${ownerId} 连续 ${entry.errorStreak} 次异常，已熔断摘除（重启或重新启用后恢复）`);
+      bus?.emit('plugin.circuit-open', {
+        id: ownerId, streak: entry.errorStreak, lastError: entry.lastError,
+        at: entry.lastErrorAt, ...details,
+      });
+    }
   }
 
   function promptSections(context) {

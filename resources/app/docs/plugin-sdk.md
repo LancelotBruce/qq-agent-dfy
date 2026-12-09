@@ -79,6 +79,8 @@ export default {
 
 HTTP、发送及用户能力方法在授权等待和执行阶段都检查身份；撤权、源码指纹改变或实例停止会取消在途操作并拒绝旧结果。调用者的 `signal` 与实例取消共同生效。MCP 子进程句柄只暴露 `request/notify/stop`，按调用插件拥有，清理不会停止别的插件的连接。
 
+`ctx.http.fetch` 的完整参数与默认限额（`maxBytes` 默认 5 MiB、`timeoutMs` 15000、`redirect:'manual'`，响应体额外带 `truncated` 标记）见[完整扩展参考](extension-reference.md) 的 HTTP 一节。被截断的响应应按失败处理，先检查 `response.ok` 与 `response.truncated` 再解析内容，不要当成完整结果；`maxBytes` 只改单次上限，不解除回环/私网与危险重定向限制。
+
 这些约束针对宿主 API。Node 动态 import 本身不是进程沙箱，插件仍应来自管理员认可的代码来源。
 
 默认插件的额外 host binding 同时检查实际 bundled 域、具名默认 ID、facet 和方法。用户扩展即使采用相同显示名称或声明 `hostConfig`，也不会获得默认插件权限；全局业务对象没有打包成可遍历的 `host.services`。

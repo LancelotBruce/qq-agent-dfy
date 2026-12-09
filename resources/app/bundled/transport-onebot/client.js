@@ -12,6 +12,7 @@ const SLOW_TIMEOUT_MS = 90_000;
 const FAST_TIMEOUT_MS = 15_000;
 const RECONNECT_BASE_MS = 3_000;
 const RECONNECT_MAX_MS = 30_000;
+const PROBE_FAIL_LIMIT = 3;   // 连续探活失败达到该次数即判定假活并主动重连
 
 // Fetch's top-level message is often only "fetch failed". Keep diagnostics
 // bounded and useful without exposing credentials from a nested cause.
@@ -159,6 +160,7 @@ export class OneBotClient {
     for (const timer of this._probeTimers) clearTimeout(timer);
     this._probeTimers.clear();
     this._probeLoop = null;
+    this._probeFails = 0;   // 每次重连/换配置重新计数，避免旧代际的失败累积误杀
     this._probeController?.abort(new Error('OneBot 健康检测已更新'));
   }
 
@@ -512,17 +514,33 @@ export class OneBotClient {
       this._probeBusy = busy;
       this._probeController = controller;
       let pending;
+      let probeOk = false;
       try {
         pending = this.call('get_login_info', {}, { probeGeneration: gen, signal: controller.signal });
         this._probeInFlight = pending;
         await pending;
+        probeOk = true;
       } catch { /* call publishes the current cause; only read-only probes retry. */ }
       finally {
         if (this._probeInFlight === pending) this._probeInFlight = null;
         if (this._probeController === controller) this._probeController = null;
         if (this._probeBusy === busy) this._probeBusy = null;
         finish();
-        if (current()) schedule(this._probeIntervalMs);
+        // 假活兜底（2026-12-10）：WS 层不报 close 的半开连接，探活会一直失败却不断线。
+        // 连续 PROBE_FAIL_LIMIT 次失败即认定链路已死，主动换代际重连。
+        if (current()) {
+          if (probeOk) this._probeFails = 0;
+          else {
+            this._probeFails = (this._probeFails ?? 0) + 1;
+            if (this._probeFails >= PROBE_FAIL_LIMIT) {
+              this.log.warn?.(`[onebot] 连续 ${this._probeFails} 次探活失败，判定连接假活，主动重连`);
+              this._probeFails = 0;
+              this.reconnect();
+              return;
+            }
+          }
+          schedule(this._probeIntervalMs);
+        }
       }
     };
     const schedule = delay => {
