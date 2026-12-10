@@ -824,8 +824,15 @@ function Invoke-Adopt {
       $pjPath = Join-Path $root ('extensions\plugins\' + $k.Substring(7) + '\plugin.json')
       if (Test-Path -LiteralPath $pjPath) { try { $ver = [string]((Get-Content -LiteralPath $pjPath -Raw -Encoding UTF8 | ConvertFrom-Json).version) } catch {} }
     } elseif ($k -like 'skill:*') {
-      $sjPath = Join-Path $root ('extensions\skills\' + $k.Substring(6) + '\skill.json')
-      if (Test-Path -LiteralPath $sjPath) { try { $ver = [string]((Get-Content -LiteralPath $sjPath -Raw -Encoding UTF8 | ConvertFrom-Json).version) } catch {} }
+      $skDir = Join-Path $root ('extensions\skills\' + $k.Substring(6))
+      foreach ($meta in @('skill.json', 'plugin.json')) {
+        $sjPath = Join-Path $skDir $meta
+        if (-not (Test-Path -LiteralPath $sjPath)) { continue }
+        try {
+          $v = [string]((Get-Content -LiteralPath $sjPath -Raw -Encoding UTF8 | ConvertFrom-Json).version)
+          if ($v) { $ver = $v; break }
+        } catch {}
+      }
     }
     $mb = [math]::Round((($list | Measure-Object -Property size -Sum).Sum) / 1MB, 1)
     Say ("  " + $k.PadRight(22) + $list.Count.ToString().PadLeft(5) + " 个文件  " + $mb.ToString().PadLeft(7) + " MB  " + $ver) 'Gray'
