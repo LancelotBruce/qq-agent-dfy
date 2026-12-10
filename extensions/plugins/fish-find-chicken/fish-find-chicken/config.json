@@ -18,5 +18,7 @@
   "foundImage": "",
   "sendOnMiss": true,
   "cooldownSec": 30,
+  "perUserDay": 50,
+  "globalDay": 500,
   "localPathRoot": ""
 }

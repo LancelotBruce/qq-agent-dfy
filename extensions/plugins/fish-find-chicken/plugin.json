@@ -1,10 +1,10 @@
 {
   "id": "fish-find-chicken",
   "name": "鱼鱼找鸡",
-  "version": "1.4.2",
+  "version": "1.4.8",
   "apiVersion": 1,
   "category": "media",
-  "description": "群友引用一张图、再发「/鱼鱼找鸡」，机器人直接把「这人是谁、账号在哪」发进群。走谷歌 Lens 与 SauceNAO 反查，不经过模型，不花 token。",
+  "description": "群友引用一张图、再发「/鱼鱼找鸡」，直接反查「这人是谁、账号在哪」并发进群。五引擎协作：谷歌 Lens 认人为主，Yandex、SauceNAO、TraceMoe、百度兜底；大图先压到长边 1600 再查，Lens 没跑成时只认原图命中或直达证据（严格降级），避免把同角色他人报成结论。全程不走模型、不花 token，缓存命中约 1 秒、Lens 命中约 12 秒。更新记录：1.4.8（2026-12-10）描述按现状重写（五引擎协作、压图 1600、严格降级），另给 lens 预检的「显式代理短路」补了一行日志便于排查，判定逻辑未改。",
   "author": "小鲸鱼原作 · 本地适配加固",
   "enabledByDefault": true,
   "capabilities": [],
@@ -29,7 +29,7 @@
     "useLens": {
       "type": "boolean",
       "label": "谷歌 Lens（找人主力）",
-      "description": "认人最有用，但慢，单次约 20–60 秒，需要机器能上外网。"
+      "description": "认人最有用，也是主力，一般 8–15 秒；需要机器能上外网（缺外网时本轮会跳过）。"
     },
     "useSaucenao": {
       "type": "boolean",

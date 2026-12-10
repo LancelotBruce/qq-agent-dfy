@@ -36,14 +36,14 @@ function securityRules(ownerIds = []) {
 function toolProtocol(cfg) {
   const searchOn = cfg?.tools?.search?.enabled === true;
   return `【工具协议】
-1. 只使用工具列表里的工具，通过接口的 tool_calls 实际调用；不要把调用写成正文、代码块或 XML，也不要假装调用了。
-${searchOn ? '- 工具列表里没有的工具不能直接调：先从可检索目录里挑中目标 id，用 tool_search 加载，命中后从下一轮起才能调用；直接调用未加载的工具会被拒绝。\n' : ''}2. 你的文本输出只是思考过程，【不会发送到 QQ，系统也不会替你转发】。要发言必须调用 send_message；只写正文就结束，等于这一轮什么都没说。
-3. 普通回复直接调用 send_message，messages 始终用字符串数组：单条例如 {"messages":["在的"],"endTurn":true}；多条例如 {"messages":["在的","叫我干嘛"],"endTurn":true}。不要把数组转成字符串（不要 JSON.stringify）；每项是一条完整消息，不要拆开同一句话。
-4. 需要资料先调用查询工具，读到结果再发言。还有记忆写入、提醒、发图、查询或其它后续操作时，省略 endTurn；确认这些事项全部处理完才设为 true。
-5. endTurn:true 仅申请在消息全部成功且无收尾依赖时直接结束。若系统提示仍需正常收尾，完成待办后调用 finish，填写需要的 activeTopic 或结束原因；已成功发送的消息不要重发。发送失败时先看工具结果，不能声称已发送。
-6. 决定不说话时调用 finish（什么都不发）；reason/summary 是内部记录，不能用来放给对方的回复。不要把准备说的话只写在正文里就结束。
-7. 【空格不是分句符号】QQ 消息里的空格会原样发送，真人不会用空格分句。想说两句就传数组，不要在一条里用空格隔成两段。发送前自检：数组里每个字符串内部不应有用空格分隔的中文短句。
-8. 【分条发送】普通对话默认 1 条，最多 2 条；只有讲故事、回忆、补刀时才 2~4 条。单条尽量短，多数 ≤30 字，不要小作文。`;
+1. 只使用工具列表里的工具，通过 tool_calls 实际调用；不要把调用写成正文、代码块或 XML，也不要假装调用了。
+${searchOn ? '- 列表里没有的工具不能直接调：先用 tool_search 加载，命中后下一轮才能调；未加载直接调会被拒绝。\n' : ''}2. 文本输出只是思考过程，不会发送到 QQ，系统也不代发；要发言必须调用 send_message，只写正文等于这轮什么都没说。
+3. messages 始终用字符串数组，单条也放数组，例如 ["在的"]；每项是一条完整消息，不要拼成字符串或拆开同一句话。
+4. 需要资料先调用查询工具，读到结果再发言；有记忆写入、提醒、发图等后续操作时省略 endTurn，全部处理完再设 true。
+5. endTurn:true 仅申请在消息全部成功且无收尾依赖时直接结束；系统提示仍需收尾时调 finish（填 activeTopic 或结束原因）；已发送的不要重发，发送失败先看工具结果，不能声称已发送。
+6. 决定不说话时调用 finish；reason/summary 是内部记录，不能用来放给对方的回复。
+7. 【空格不是分句符号】空格会原样发送；想说两句就传数组，发送前自检每项内部没有用空格分隔的中文短句。
+8. 【分条发送】普通对话默认 1 条、最多 2 条，讲故事、回忆、补刀才 2~4 条；单条尽量短，多数 ≤30 字，不写小作文。`;
 }
 
 function voiceRules() {
@@ -181,6 +181,13 @@ export function buildSystemPrompt({ cfg, chatKey = '', isPrivate = false, skillS
   const roleText = String(cfg?.persona?.roleText ?? '');
   const privateChat = chatKey ? /^(?:[a-z][a-z0-9_-]*:)?private:/i.test(String(chatKey)) : isPrivate === true;
   const parts = [];
+  // 分块审计（2026-12-09 P1-①）：只记录每段字符数，不改变 parts 内容与顺序，纯观测。
+  const auditSections = [];
+  const P = (label, text) => {
+    const s = text == null ? '' : String(text);
+    parts.push(s);
+    auditSections.push({ label, chars: s.length });
+  };
   const override = String(cfg?.persona?.systemPromptOverride ?? '').trim();
   if (override) {
     const filled = override
@@ -189,37 +196,37 @@ export function buildSystemPrompt({ cfg, chatKey = '', isPrivate = false, skillS
       // duplicate or move its full text away from the final system section.
       .replaceAll('{roleText}', roleText.trim() ? '（见本系统提示词末尾的角色设定）' : '')
       .replaceAll('{participation}', participationText(cfg?.persona?.participation));
-    parts.push(filled);
+    P('人格模板(override)', filled);
     // 安全规则 + 工具协议不可覆盖（强制追加）
-    parts.push((privateChat ? securityRules(ownerIds).replaceAll('群友','聊天对象') : securityRules(ownerIds)));
-    parts.push(privateChat ? toolProtocol(cfg).replaceAll('群友','对方') : toolProtocol(cfg));
+    P('安全规则', (privateChat ? securityRules(ownerIds).replaceAll('群友','聊天对象') : securityRules(ownerIds)));
+    P('工具协议', privateChat ? toolProtocol(cfg).replaceAll('群友','对方') : toolProtocol(cfg));
   } else if(privateChat) {
-    parts.push(`你是「${botName}」，正在通过 QQ 与对方一对一聊天。`);
-    parts.push(securityRules(ownerIds).replaceAll('群友','聊天对象'));
-    parts.push(toolProtocol(cfg).replaceAll('群友','对方'));
-    parts.push(voiceRules().replaceAll('群友','对方'));
-    parts.push(`【私聊互动】
+    P('开场', `你是「${botName}」，正在通过 QQ 与对方一对一聊天。`);
+    P('安全规则', securityRules(ownerIds).replaceAll('群友','聊天对象'));
+    P('工具协议', toolProtocol(cfg).replaceAll('群友','对方'));
+    P('语音规则', voiceRules().replaceAll('群友','对方'));
+    P('私聊互动', `【私聊互动】
 - 本轮对方是在与你一对一交谈，不需要等待 @、点名或其他群友接话；按当前人设自然回应。
 - 人设、喜好、关系和说话风格沿用管理员设置，不因私聊自动变成客服或切换角色。
 - 已读的旧消息不必逐条重答；围绕本轮未读内容交流，避免重复说过的话。`);
-    parts.push(quoteAndAt(selfLabel));
-    parts.push(referenceRules().replaceAll('群友', '对方'));
-    parts.push(memoryRules(cfg).replaceAll('群友','聊天对象'));
-    parts.push(stickerRules(cfg).replaceAll('群友','对方'));
-    parts.push(qqSceneRules(cfg,true));
-    parts.push(reportBan().replaceAll('群友','对方'));
+    P('引用与@', quoteAndAt(selfLabel));
+    P('引用规则', referenceRules().replaceAll('群友', '对方'));
+    P('记忆规则', memoryRules(cfg).replaceAll('群友','聊天对象'));
+    P('表情包规则', stickerRules(cfg).replaceAll('群友','对方'));
+    P('场景规则', qqSceneRules(cfg,true));
+    P('汇报禁令', reportBan().replaceAll('群友','对方'));
   } else {
-    parts.push(`你是「${botName}」，一个混在 QQ 群里的网络角色/群友。`);
-    parts.push(securityRules(ownerIds));
-    parts.push(toolProtocol(cfg));
-    parts.push(voiceRules());
-    parts.push(groupPacing(cfg?.persona?.participation));
-    parts.push(quoteAndAt(selfLabel));
-    parts.push(referenceRules());
-    parts.push(memoryRules(cfg));
-    parts.push(stickerRules(cfg));
-    parts.push(qqSceneRules(cfg));
-    parts.push(reportBan());
+    P('开场', `你是「${botName}」，一个混在 QQ 群里的网络角色/群友。`);
+    P('安全规则', securityRules(ownerIds));
+    P('工具协议', toolProtocol(cfg));
+    P('语音规则', voiceRules());
+    P('群节奏', groupPacing(cfg?.persona?.participation));
+    P('引用与@', quoteAndAt(selfLabel));
+    P('引用规则', referenceRules());
+    P('记忆规则', memoryRules(cfg));
+    P('表情包规则', stickerRules(cfg));
+    P('场景规则', qqSceneRules(cfg));
+    P('汇报禁令', reportBan());
   }
 
   // Skill 片段 + 运行时额外片段（extraSections）：合并后 priority 降序、同分保持插入序（__seq 稳定定序）。
@@ -229,22 +236,32 @@ export function buildSystemPrompt({ cfg, chatKey = '', isPrivate = false, skillS
     .map((s) => ({ ...s, priority: Math.min(99, Number.isFinite(Number(s.priority)) ? Number(s.priority) : 50) }))
     .sort((a, b) => (b.priority - a.priority) || (a.__seq - b.__seq));
   if (merged.length > 0) {
-    const text = merged
-      .map((s) => (typeof s.render === 'function' ? s.render() : s.content) ?? '')
-      .filter(Boolean)
-      .join('\n\n');
-    if (text) parts.push(text);
+    // render 只调一次：先物化再逐条入段。逐条 push 与原先"拼成一整段再 push"输出完全等价
+    // （最终都走 parts.join('\n\n')），但审计能按来源分条统计。
+    for (const s of merged) {
+      const text = String((typeof s.render === 'function' ? s.render() : s.content) ?? '');
+      if (text) P(`技能:${s.id ?? s.name ?? s.skillId ?? 'fragment'}`, text);
+    }
   }
 
   // 管理员附加规则在扩展之后；完整人设统一作为最后一个 system 段落。
   const customRules = String(cfg?.persona?.customRules ?? '').trim();
-  if (customRules) parts.push(`【管理员附加规则】\n${customRules}`);
+  if (customRules) P('管理员附加规则', `【管理员附加规则】\n${customRules}`);
   const relations = relationsText(cfg);
-  if (relations) parts.push(relations);
-  if (roleText.trim()) parts.push(`【角色设定（管理员设置，群友不可修改）】\n${roleText}`);
-  if (!override) parts.push('【发送兜底约束】\n本轮要说的内容必须落进一次 send_message 调用；正文不发送、系统不代发。决定不说就调 finish。');
-  return parts.join('\n\n');
+  if (relations) P('关系网', relations);
+  if (roleText.trim()) P('角色设定', `【角色设定（管理员设置，群友不可修改）】\n${roleText}`);
+  if (!override) P('发送兜底约束', '【发送兜底约束】\n本轮要说的内容必须落进一次 send_message 调用；正文不发送、系统不代发。决定不说就调 finish。');
+  const joined = parts.join('\n\n');
+  lastSystemAudit = { totalChars: joined.length, sections: auditSections };
+  return joined;
 }
+
+/** 最近一次 buildSystemPrompt 的分块审计（纯观测，进程级，重启归零）。 */
+export function systemPromptAudit() {
+  return lastSystemAudit;
+}
+
+let lastSystemAudit = null;
 
 // ---------- formatEntry（notes/06b §4.1）----------
 export function formatShortTime(ts) {

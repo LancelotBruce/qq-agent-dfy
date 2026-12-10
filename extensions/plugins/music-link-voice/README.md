@@ -29,7 +29,8 @@
 | `allowSenders` | 空 | 只处理这些 QQ 号的链接，逗号分隔；空=不限 |
 | `qqUin` | 空 | 会员账号的 QQ 号（Cookie 里的 uin，可带 `o`） |
 | `qqKey` | 空 | 会员 Cookie 里的 `qqmusic_key` |
-| `cookie` | 空 | 整条 Cookie，填了就忽略上面两项 |
+| `cookie` | 空 | 整条 Cookie，填了就忽略上面两项；带 `psrf_qqrefresh_token` 才有自动续期 |
+| `autoRefresh` | true | 撞墙时被动续期（详见下文），没令牌时一个请求都不发 |
 | `quality` | 320 | `320`=优先 mp3；`128`=优先 m4a |
 | `maxSeconds` | 0 | 0=整首；填数字则从 20% 位置切这么多秒 |
 | `caption` | false | 是否在语音前先发一条《歌名》- 歌手 |
@@ -38,12 +39,20 @@
 
 ## 借来的会员 Cookie 怎么填
 
-1. 用会员号登录网页版 `https://y.qq.com`。
-2. F12 → Application/存储 → Cookies → `https://y.qq.com`，找 `uin`（形如 `o0123456789`）和 `qqmusic_key`。
-3. 填进设置：`qqUin=123456789`、`qqKey=<qqmusic_key 的值>`；或直接把整条 `uin=o...; qqmusic_key=...; qm_keyst=...` 贴进 `cookie`。
+1. 用会员号登录网页版 `https://y.qq.com`（**用 QQ 扫码，别用微信扫码**，微信登录的 Cookie 不带刷新令牌）。
+2. F12 → Network/网络 → Fetch/XHR 随便点一条 `musicu.fcg` 或 `musics.fcg` 请求 → Request Headers 里复制**整行 Cookie**（里面应含 `uin`、`qqmusic_key`、`qm_keyst`、`psrf_qqrefresh_token`）。
+3. 先整行贴进设置里的 `cookie`；只想手拼票据就填 `qqUin=123456789`、`qqKey=<qqmusic_key 的值>`（这种不带令牌，续不了期）。
 4. 过期表现：付费歌开始回「没取到音频：会员 Cookie 可能过期」。重新登一次换新值即可。
 
-设置存在 `data-v05`（`.gitignore` 已排除，不会进 git）。
+设置存在 `data/config.json` 的 `skills.music-link-voice.settings`（`.gitignore` 已排除，不会进 git）。
+
+## 被动自动续期（2.7.4）
+
+- **触发**：只在取音频撞墙（`PAYWALL` / `ONLY_PAID` / `NO_VKEY`）时试一次，同一首歌最多重试一次，10 分钟内不重复；没有后台定时器、不主动探活，正常点歌零额外请求。
+- **前提**：生效 Cookie 里必须有 `psrf_qqrefresh_token`。没有令牌直接跳过网络请求，只在日志里打一行诊断。
+- **落盘**：用户插件没有 `ctx.config.set`，续期后的整条 Cookie 写进插件私有 storage（`data/plugins/music-link-voice/kv.json`）。生效优先级：**storage 续期值 > 面板 `cookie` > 面板 `qqUin`+`qqKey`**。面板仍显示手填的旧串，实际生效的是 storage 里的新票据。
+- **手改面板即作废**：续期时会记住当时面板的那串；以后你换了新 Cookie，旧 storage 值立刻失效，不会压住你新填的票据。
+- **失败不猜**：换不到 `musickey` 时日志会写 HTTP 状态码 + 响应结构摘要（`{req:{code:num:..., data:{…}}}`，只给字段名和长度，票据不出日志），配合诊断行 `key长 / uin / 续期令牌有无 / 上次320k / 上次续期` 一起看，能区分「字段猜错」和「令牌真失效」。
 
 ## 实测记录（2026-12-02）
 

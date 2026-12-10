@@ -1,7 +1,7 @@
 {
   "id": "chatter-guard",
   "name": "水聊免回",
-  "version": "1.0.1",
+  "version": "1.2.1",
   "apiVersion": 1,
   "category": "message",
   "entry": "index.js",
@@ -19,7 +19,14 @@
     "skipMedia": true,
     "skipFiller": true,
     "fillerWords": "",
-    "alwaysReplyWhenAtMe": true
+    "alwaysReplyWhenAtMe": true,
+    "shadowMode": "shadow",
+    "shadowThreshold": 0.45,
+    "botBrakeEnabled": true,
+    "botUins": "1000000000",
+    "botBurstMax": 4,
+    "botCooldownMin": 5,
+    "botBurstWindowMin": 15
   },
   "configSchema": {
     "enabled": {
@@ -63,6 +70,49 @@
       "label": "@ 它时仍然回",
       "description": "默认关。开着的话，哪怕对方在刷表情包，只要 @ 了它就照常接（适合「@ 必须有回应」的场合）。",
       "group": "判定"
+    },
+    "shadowMode": {
+      "type": "enum",
+      "values": ["shadow", "off"],
+      "label": "免回判官影子模式（只统计不影响放行）",
+      "description": "shadow=只统计「规则放行但判官认为该拦」的比例，绝不拦截（默认，推荐）；off=完全关闭统计。此项不改变任何实际免回判定。",
+      "group": "判官"
+    },
+    "shadowThreshold": {
+      "type": "number",
+      "label": "判官分数阈值（shadow，不影响实际免回）",
+      "description": "默认 0.45，可设 0.1–0.95（超出自动 clamp）。只影响 shadow 统计的 wouldSkip 判定，不影响实际放行；分数低于阈值记为 wouldSkip。",
+      "group": "判官"
+    },
+    "botBrakeEnabled": {
+      "type": "boolean",
+      "label": "双 Bot 连击刹车",
+      "description": "默认开。允许和群里另一台机器人你来我往整活，但连聊到上限就自动冷却，防半夜死循环烧 token 刷屏。",
+      "group": "双 Bot"
+    },
+    "botUins": {
+      "type": "string",
+      "label": "其他机器人 QQ 号",
+      "description": "逗号分隔，默认占位 1000000000。真人玩梗自称「孤」的号不要加进来。",
+      "group": "双 Bot"
+    },
+    "botBurstMax": {
+      "type": "number",
+      "label": "最多连回几轮",
+      "description": "默认 4。第 5 条对方 Bot 的发言起不再回，进入冷却。真人一插话立即清零。",
+      "group": "双 Bot"
+    },
+    "botCooldownMin": {
+      "type": "number",
+      "label": "冷却几分钟",
+      "description": "默认 5 分钟。冷却期内不回复对方机器人（仍然回真人）。真人在冷却期内说话会立刻解除冷却。",
+      "group": "双 Bot"
+    },
+    "botBurstWindowMin": {
+      "type": "number",
+      "label": "多久没聊就重新计数（分钟）",
+      "description": "默认 15。两条 Bot 消息间隔超过这个时长，连击计数从 0 开始，避免拿隔了几小时的旧账凑一轮。",
+      "group": "双 Bot"
     }
   },
   "_note_tools_is_metadata": "本插件不注册工具，只包 onIncoming。",

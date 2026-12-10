@@ -10,6 +10,7 @@ import { resolveRequestApiKey } from './llm.js';
 import { createCompositionLifecycle } from './composition-lifecycle.js';
 import { createResetGuards } from './reset-guards.js';
 import { createReplyStats } from './reply-stats.js';
+import { hookDegradeSnapshot, setHookDegradeRebuilder } from './agent-runner.js';
 import { createProgressStore } from './progress.js';
 import { defaultComponents } from '../../bundled/runtime-defaults/components.js';
 import { applicationVersion } from '../update/layout.js';
@@ -282,6 +283,9 @@ export function createKernel({
       },
     },
   });
+  // 10.3 ②：把插件加载器的热重载能力登记给 agent-runner，用于降级后 30 分钟自动重建钩子。
+  // 只登记回调，不主动触发；重建在 runner 的降级分支按定时器调用 loadAll(hot=true)。
+  setHookDegradeRebuilder(() => loader.loadAll({ reason: 'hook-degrade-rebuild', hot: true }));
   capability._setActiveProbe(loader.isActive.bind(loader));
   for (const [name, provider] of Object.entries(facets)) {
     if (!['media.reader', 'web.search', 'process.mcp'].includes(name)) capability.register(name, 'kernel', provider);
@@ -494,6 +498,7 @@ export function createKernel({
   // tables lets registration order silently change public DTOs and bypass new side effects.
   const consoleRouteContext = {
     config, sessions, store, memory, loader, orchestrator, log, bus, replyStats, sdk, capability, registry, permissions, priceUpdates,syncAppearance,appUpdate,desktopBrowser,
+    hookDegradeSnapshot,
     serviceLeaseOf, globalBlocklistOf,
     settingsSaveIdentity: () => {
       const settings = panelAdapters.listPanels().find(panel => panel.id === 'settings');

@@ -2,6 +2,37 @@
 
 连着发表情包或一直说水话时，机器人不接；拦在入站处，0 token。
 
+## 1.2.0 · 2026-12-10
+
+**媒体桶改用专用启发式打分（阶段 1：零成本，仍不调任何 API）。**
+
+- 问题：`shadowScore` 只看文本，纯图消息的文本是占位符 `[图片]`，直接命中 `SHADOW_NOISE_RE`，必然 0.28 分、必然判免回——分不出"刷图"和"发图讨论"。
+- 新增 `shadowScoreMedia(entry, cfg, {botSpokeAt, now})`，四个信号：图张数、是否 @、是否处于近期对话流、图文混发。基准分 0.40（与规则层"纯图算水"一致），@ +0.30、对话流 +0.12、2–3 张 +0.05、≥4 张 −0.25；占位符之外还有真文字时取原打分的更高者。
+- 分派：`shadowObserve` 里 `src==='media'` 走新启发式，`pass` / `water` 两桶仍走原 `shadowScore`，判定链一行未改。
+- 效果：`media` 桶的 `skipRate` 不再恒定 100%，开始有区分度（单图无上下文 0.40 免回；单图被人 @ 0.70 该回；对话流中 0.52 该回；4 张连发 0.15 免回）。
+- 离线用例 14/14；旧用例回归 14/14 + 20/20 + 14/14。
+- **未做**：不看图内容（无人调用视觉模型）。想让判官真看见图，属阶段 2，另议。
+
+## 1.1.1 · 2026-12-10
+
+**修统计口径 bug：`skipRate` 的分母混入了规则已判水的消息。**
+
+- 根因：`guard()` 有两个位置调 `shadowObserve()`——规则放行（L352），以及规则判水但连续条数没到门槛（L367）。两者进同一个 `evaluated`，而后者（尤其"只有表情/图片"）判官天然打低分。结果是 skipRate 结构性偏高，且"满一周且 skipRate < 5%"的 active 门槛在这种分母下**数学上不可达**。
+- 修法：`shadowObserve(entry, chatKey, cfg, src)` 增第 4 参，按来源分三桶——`pass`（规则放行）、`media`（规则因"只有表情/图片"判水）、`water`（其他水词/重复/纯标点）。`shadowStats.byRule` 与每日桶 `daily[].byRule` 分别计数；`recent` 与每日样本补 `src` 字段。
+- 新增判定字段：`metricBucket: 'pass'`、`passEvaluated`、`passWouldSkip`、`passSkipRate`。**active 门槛只看 `passSkipRate`**；旧的 `skipRate` 保留为三桶混算，仅供与 1.1.0 及更早的历史数字对照。
+- 日志改为一行双口径：`… skipRate X%（混算，仅历史对照） / 规则放行 N 条 · passSkipRate Y%（判定用这个） / media … · water …`。
+- 兼容：旧 `kv.json` 无 `byRule`，重启后从零开始，不回溯。故 `passEvaluated` 会小于 `evaluated`——**这是有意的，不是丢数据**。
+- 行为未变：仍是影子模式，`shadowObserve` 恒返回 `undefined`，不改任何实际免回判定。
+
+## 1.1.0 · 2026-12-09
+
+- 新增**免回判官影子模式**（`shadowMode`，默认 `shadow`）：对"规则放行"的消息再打一次分，只统计"如果启用会拦哪条"，**绝不改变任何实际免回判定**（`shadowObserve` 恒返回 `undefined`，原 `{skip:true}` 分支一行未动）。设成 `off` 完全关闭统计。
+- 判官四维：纯水短句/感叹词、长度（8/16 字两档）、提问讨论信号、是否处于近期对话流。第 3 维改用 `message.sent` 的真实发言时刻（近 3 分钟才加分），不再用配置开关近似。
+- 阈值 `shadowThreshold`（默认 0.45，可设 0.1–0.95）**只影响统计结论，不影响实际放行**。
+- 落盘：`data/plugins/chatter-guard/kv.json` 的 `shadowStats`，含 `skipRate`（判定①）、`recent`（最近 20 条）、`daily`（按天归档的 14 天样本，判定②的抽检材料）、`lowValueConfirmed`（人工回填，程序不覆盖）。
+- 重启不再清零：累计计数、每日桶、人工回填值在启动时从 `kv.json` 读回。
+- 观测出口：每 20 条或 60 秒打一行 `shadow 评估 N 条 / wouldSkip M / skipRate X%` 日志；`chatter-guard.status` 能力返回同一份快照。
+
 ## 1.0.1 · 2026-12-01
 
 - 「看起来像纯媒体、其实是内容」的一律不再算水：合并转发、聊天记录、链接、卡片、视频、语音都按有内容处理。这一版之前的规则会把这几种渲染成 `[xxx]` 的标签当成表情包刷屏，7 天回放里 26 条「转发一段记录给你看」被误拦。

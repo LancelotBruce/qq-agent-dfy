@@ -8,6 +8,7 @@
 // - 并发满 → 排队，名额释放立即调度；跟踪式 3s 检查兜底，stop 时全部回收
 import { resolveContextTier, triggerLabels, isAtMe } from './wake.js';
 import { buildSystemPrompt, buildUserPrompt, buildPastState, resolvePromptAnchor, resolveHistoryLimit, formatEntry, ownerIdsOf, selfSpeakerLabel } from './prompt.js';
+import { recordPromptUsage } from './prompt-usage.js';
 import { runAgent } from './agent-runner.js';
 import { isRetryableError } from './llm.js';
 import { mdToPlain, splitText, prepareTextBatch } from './send-text.js';
@@ -327,6 +328,24 @@ export function createOrchestrator({
     watchContext();
     if (entry.recalled) return;
     if (isPausedNow()) return;
+    // 主人专属 /清屏（2026-12-10）：宿主在入口直接吃掉，0 token、不叫醒模型，
+    // 顺手把该群的短期上下文锚点清掉 —— 下一轮从最新消息重新起锚，
+    // 不再顺着上一段（比如双 Bot 吵架）的语气往下接。非主人发这条就当没这句指令。
+    const clearCmd = String(entry.text ?? '').trim();
+    if (!entry.self && (clearCmd === '/清屏' || clearCmd === '/忘掉刚才')) {
+      const ownerList = ownerIdsOf(cfg()).map(String);
+      if (ownerList.includes(String(entry.senderId ?? ''))) {
+        promptAnchors.delete(chatKey);
+        promptAnchorLimits.delete(chatKey);
+        store.markEntryRead(chatKey, entry.id);
+        bus?.emit('chat.update', chatKey);
+        try {
+          await send?.sendTextBatch?.(chatKey, ['🧹 当前会话短期上下文已重置'], { textFormat: 'prepared', source: { type: 'command', id: '/清屏' } });
+        } catch (error) { log?.warn?.(`[anchor] 清屏回执发送失败：${error?.message ?? error}`); }
+        log?.info?.(`[anchor] 主人 /清屏 chat=${chatKey}，锚点已清，下一轮重新起锚`);
+        return;
+      }
+    }
     const isPrivate = chatKey.startsWith('private:');
     if (await vetoIncoming(chatKey, entry, isPrivate)) {
       // 与核心「不触发」路径一致：消息照常入库，只是不叫醒模型。
@@ -938,6 +957,9 @@ export function createOrchestrator({
     if (signal?.aborted) throw signal.reason ?? new Error('已中止');
     const systemPrompt = await systemPromptFor({ lifecycle, cfg: { ...c, persona: chatPersona }, chatKey, isPrivate, skillSections, extraSections: ownerRules, ownerIds: ownerIdsOf(c), selfLabel });
     session.promptChars = systemPrompt.length + userPrompt.length;
+    // ④ token 先告警：只记录本轮 system+user 的字符与估算 token，不改任何提示词内容、
+    // 不参与会话策略；超阈值时按 10 分钟限流打一条 [ctx] 日志（见 kernel/prompt-usage.js）。
+    recordPromptUsage({ system: systemPrompt, user: userPrompt, chatKey, log });
 
     // 工具集（唯一口径；excludedTools 可解释）
     const toolBundle = buildToolsFor ? buildToolsFor({ chatKey, session, c, cfgChat }) : { tools: [], excludedTools: [] };

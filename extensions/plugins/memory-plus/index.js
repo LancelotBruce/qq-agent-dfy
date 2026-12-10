@@ -59,7 +59,7 @@ const {
   promoteLongToTrait, updateTrait, removeTrait, demoteTraitToLong, demoteLongToCandidate, demoteStale,
   expireProfileShort,
   profileDir: profileDirOf, readProfile, writeProfile, listProfiles, profileSummary, sim: profileSim,
-  promotionReady
+  promotionReady, setProfileBotFilter
 } = profileMod;
 
 // ── 模块级状态 ──────────────────────────────────────────────────────────
@@ -318,6 +318,25 @@ function warn(...args) {
 function verbose(...args) { if (cfg().verbose) log(...args); }
 
 function ownerId() { return String(cfg().ownerQq || '').replace(/\D/g, ''); }
+
+// ── 其他机器人（2026-12-10 双 Bot 隔离）──────────────────────────────
+// 群里另一台机的机器人（默认占位 1000000000）说的话可以随便在前台聊，
+// 但绝不入档：① 扫描存档时不把它的发言当候选；② 不许拿它的话当某个成员的原话出处。
+// 两条闸门一关，"删了记忆十分钟后又从存档复活"这条链就断了。
+const BOT_UIN_DEFAULT = '1000000000';
+function botUinSet() {
+  const raw = cfg().botUins;
+  const list = Array.isArray(raw) ? raw : String(raw ?? BOT_UIN_DEFAULT).split(/[\s,，;；、]+/);
+  const ids = list.map((x) => String(x).replace(/\D/g, '')).filter(Boolean);
+  return new Set(ids.length ? ids : [BOT_UIN_DEFAULT]);
+}
+function isBotUin(id) {
+  const u = String(id ?? '').replace(/\D/g, '');
+  return !!u && botUinSet().has(u);
+}
+// 【记忆】段守卫：其他机器人的档案不进提示词（画像/标签/长期/近期一起挡）。
+// 只挡注入，不动磁盘——它自己的档案文件仍按「条数不变、只改文本」保留。
+setProfileBotFilter((uid) => isBotUin(uid));
 function isOwnerPrivateKey(chatKey) {
   const id = ownerId();
   return !!id && String(chatKey) === `private:${id}`;
@@ -1672,6 +1691,8 @@ function keyPointScan(chatKey, { days = 3, max = 40, scan = 1500 } = {}) {
   } else {
     rows = rows.filter((m) => m && Number(m.ts) > 0 && !m.self && !m.isPoke && !m.recalled);
   }
+  // 双 Bot 隔离：别的机器人的发言不进候选池（它的玩笑不能变成谁的"生活事实"）
+  rows = rows.filter((m) => !isBotUin(m.senderId));
   const repeat = new Map();
   for (const m of rows) {
     const t = String(m.text || '').replace(/\s+/g, ' ').trim();
@@ -1943,7 +1964,7 @@ function groundEvidence(evidence, uid, rows) {
   const u = String(uid || '').replace(/\D/g, '');
   if (!u) return { ok: false, reason: '没有 QQ 号' };
   const pool = (rows || [])
-    .filter((m) => m && !m.self && !m.recalled && String(m.senderId || '').replace(/\D/g, '') === u)
+    .filter((m) => m && !m.self && !m.recalled && !isBotUin(m.senderId) && String(m.senderId || '').replace(/\D/g, '') === u)
     .map((m) => ({ id: Number(m.id) || 0, ts: Number(m.ts) || 0, text: normLoose(m.text) }))
     .filter((m) => m.text);
   for (const n of [8, 6]) {
@@ -2010,6 +2031,8 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
     } else {
       list = readRecentFromDisk(ctx.chatKey, pullLimit);
     }
+    // 双 Bot 隔离：别的机器人的发言不参与提取（吵得再热闹也不入档）
+    list = (list || []).filter((m) => !isBotUin(m && m.senderId));
 
     let rangeText = '';
     if (rangeDays > 0) {
@@ -2328,6 +2351,7 @@ function deepScanRows(chatKey) {
   try { rows = readRecentFromDisk(chatKey, 40000) || []; } catch { return []; }
   return rows
     .filter((m) => m && Number(m.ts) > 0 && !m.isPoke && !m.recalled && String(m.text || '').trim())
+    .filter((m) => !isBotUin(m.senderId))
     .sort((a, b) => (Number(a.ts) - Number(b.ts)) || ((Number(a.id) || 0) - (Number(b.id) || 0)));
 }
 
@@ -2951,6 +2975,28 @@ export const hooks = {
         }
       } else if (sessionId) {
         blockCache.delete(String(sessionId));
+      }
+
+      // ①·5 旧话自称归一（2026-12-10）：只改机器人自己历史发言里的自称，群友原样保留；
+      //      只改本轮内存里的提示词，磁盘存档不动。默认开，enableSelfAddressNorm=false 可关。
+      if (cfg().enableSelfAddressNorm !== false) {
+        let normHits = 0;
+        const applyNorm = (text) => {
+          const r = promptMod.normalizeSelfSpeech(String(text));
+          normHits += r.hits;
+          return r.text;
+        };
+        for (const msg of messages) {
+          if (!msg || msg.role === 'system') continue;
+          if (typeof msg.content === 'string') msg.content = applyNorm(msg.content);
+          else if (Array.isArray(msg.content)) {
+            for (const part of msg.content) {
+              if (part && part.type === 'text' && typeof part.text === 'string') part.text = applyNorm(part.text);
+            }
+          }
+        }
+        stats.selfNorm = normHits;
+        if (normHits) verbose(`旧话自称归一：本轮改写 ${normHits} 段（只改内存，存档未动）`);
       }
 
       // ② 裁剪聊天记录 + ③ 裁系统提示段落

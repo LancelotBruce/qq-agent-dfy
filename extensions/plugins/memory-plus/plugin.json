@@ -33,6 +33,7 @@
     "enableArchiveTools": true,
     "enableHistoryTrim": true,
     "historyLimit": 40,
+    "botUins": "1000000000",
     "enableSystemTrim": false,
     "trimSectionTitles": "",
     "trimSkipChats": "",
@@ -116,6 +117,11 @@
       "max": 200,
       "step": 5,
       "default": 40
+    },
+    "botUins": {
+      "type": "string",
+      "label": "其他机器人 QQ（不建档，逗号或换行分隔）",
+      "description": "填群里其他机器人的 QQ 号（默认占位 1000000000，本机填自己那台）。这些号的发言只在前台聊天里用，一律不进记忆：扫描存档时不提取它们说的话，也别想拿它们的话当某个成员的「原话出处」。双 Bot 互怼再热闹，也不会写进任何档案，定时整理也不会把旧吵架翻出来复活。"
     },
     "enableSystemTrim": {
       "type": "boolean",

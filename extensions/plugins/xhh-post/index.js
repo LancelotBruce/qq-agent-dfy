@@ -180,7 +180,13 @@ function loadCoolUntil() {
   } catch { return 0; }
 }
 function saveCoolUntil(t) {
-  try { fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true }); fs.writeFileSync(STATE_FILE, JSON.stringify({ captchaUntil: t, at: new Date().toISOString() }, null, 2), 'utf8'); } catch { /* ignore */ }
+  try {
+    fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+    // tmp + rename 原子替换：写一半被重启也不会留下半截 JSON（那样冷却会被静默清空）
+    const tmp = `${STATE_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ captchaUntil: t, at: new Date().toISOString() }, null, 2), 'utf8');
+    fs.renameSync(tmp, STATE_FILE);
+  } catch { /* ignore */ }
 }
 loadCoolUntil();
 
@@ -201,10 +207,12 @@ async function throttle() {
   lastCallAt = Date.now();
 }
 
-function netFetch(url, init) {
+function netFetch(url, init = {}) {
   const f = apiRef?.http?.fetch;
   if (typeof f === 'function') return f(url, init);
-  return fetch(url, init);
+  // 裸 fetch 没有超时：宿主 http 能力缺失（离线脚本、降级路径）时会一直挂着
+  const signal = init.signal ?? AbortSignal.timeout(settings().timeoutMs);
+  return fetch(url, { ...init, signal });
 }
 
 async function xhhGet(pathname, params = {}, { signal } = {}) {
@@ -461,8 +469,11 @@ async function fetchComments(id, { limit = 8, signal } = {}) {
 
 // ── 模型调用（读应用自身的 api 配置，避免依赖插件拿不到的 llm 能力）────
 let apiCfgCache = null;
+let apiCfgAt = 0;
+const API_CFG_TTL_MS = 60 * 1000; // 控制台换渠道/改 Key，等一分钟自动生效，不用重启客户端
 function readApiConfig() {
-  if (apiCfgCache) return apiCfgCache;
+  if (apiCfgCache && Date.now() - apiCfgAt < API_CFG_TTL_MS) return apiCfgCache;
+  apiCfgCache = null;
   const scanned = [];
   try {
     for (const name of fs.readdirSync(INSTALL_ROOT)) {
@@ -493,6 +504,7 @@ function readApiConfig() {
           temperature: Number(a.temperature) || 0.5,
           timeoutMs: Number(a.timeoutMs) || 120000
         };
+        apiCfgAt = Date.now();
         return apiCfgCache;
       }
       scanned.push(`${name}:没有 baseUrl/apiKey`);
@@ -585,7 +597,7 @@ function clampText(text, limit) {
 // 没有模型时的"话题"：直接挑几条评论原句
 function commentTopics(comments, n = 2) {
   return (comments || [])
-    .map((c) => String((c && c.text) || '').replace(/\s+/g, ' ').trim())
+    .map((c) => stripLinks((c && c.text) || '').replace(/\s+/g, ' ').trim())
     .filter((t) => t.length >= 8 && !/^[a-z0-9]+$/i.test(t))
     .slice(0, n)
     .map((t) => t.slice(0, 30));
@@ -625,8 +637,20 @@ function tidyTopics(list) {
 // 它对声量的判断经常和真实楼数对不上，还会为了写短把整整一类并掉。
 const COMMENT_TAGS = ['接梗', '补设定', '吐槽帖本身', '疑问', '观点', '质疑口径', '实测', '嘲讽', '水'];
 
+// 评论里贴的原帖链接、截图链接不能带进话题文案。模型还会把链接截断成
+// "https://www.xiao…" 这种半截，所以从协议头一直清到空白或中文标点为止。
+function stripLinks(text) {
+  return String(text || '')
+    .replace(/(?:https?:\/\/|www\.)[^\s，。；、）)]*/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[，,、；;:：]+$/, '')
+    .replace(/…+$/, '')
+    .trim();
+}
+
 function gistOf(text, n = 16) {
-  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  const t = stripLinks(text).replace(/\s+/g, ' ').trim();
   return t.length > n ? `${t.slice(0, n)}…` : t;
 }
 
@@ -669,7 +693,8 @@ function composeTopics(comments, buckets, { max = 5 } = {}) {
     const up = Number((c && c.up) || 0) || 0;
     if (up > g.top) g.top = up;
     // 同一类里的楼各说各的，只留最高赞那句会把另外两楼的要点又吞掉；留两个要点就够看
-    const text = String(gist || gistOf(c && c.text)).trim();
+    const cleaned = stripLinks(gist);
+    const text = String(cleaned || gistOf(c && c.text)).trim();
     if (text && !g.gists.includes(text) && g.gists.length < 2) g.gists.push(text);
   };
   for (let i = 0; i < list.length; i++) {
@@ -682,6 +707,22 @@ function composeTopics(comments, buckets, { max = 5 } = {}) {
     .sort((a, b) => (b.count - a.count) || (b.top - a.top))
     .slice(0, max)
     .map((g) => `${g.tag} · ${g.gists.map((x) => gistOf(x, 20)).join('；')}（${g.count} 楼）`);
+}
+
+// 配图物理特征：接口 block 里自带宽高，不额外发任何请求。
+// 只用来帮文本模型判断"信息是不是全在长图里"，不把画面内容透给它。
+function figureHint(post) {
+  const imgs = (post.blocks || []).filter((b) => b.type === 'img');
+  const n = Number(post.imageCount) || imgs.length || 0;
+  if (!n) return '';
+  const dims = imgs.map((b) => (b.width && b.height ? { w: b.width, h: b.height } : null)).filter(Boolean);
+  if (!dims.length) return `共 ${n} 张`;
+  const tall = dims.filter((d) => d.h > d.w * 1.6).sort((a, b) => b.h - a.h)[0];
+  const wide = dims.filter((d) => d.w > d.h * 1.6).sort((a, b) => b.w - a.w)[0];
+  const bits = [`共 ${n} 张`];
+  if (tall) bits.push(`含长竖图 ${tall.w}x${tall.h}`);
+  else if (wide) bits.push(`含横图 ${wide.w}x${wide.h}`);
+  return bits.join('，');
 }
 
 async function buildSummary(post, comments, { signal } = {}) {
@@ -700,6 +741,7 @@ async function buildSummary(post, comments, { signal } = {}) {
       aside: '',
       topics: commentTopics(comments, 2),
       byModel: false,
+      needVision: false,
       compressed: tooLong
     };
   }
@@ -716,7 +758,7 @@ async function buildSummary(post, comments, { signal } = {}) {
     + '\n\n第一步判断体裁 postKind，只能取这五个值之一：'
     + '\n- news 资讯/新闻/爆料/公告；guide 攻略/教程/配置/做法；review 评测/体验/使用感受；opinion 观点/讨论；'
     + '\nmeme 玩梗/整活/段子/仿写/接龙/错位调侃——只有帖子本身就是一段玩笑文字或梗图时才选这个。'
-    + '\n\n输出严格 JSON：{"postKind":"...","summary":"...","aside":"...","buckets":[{"i":1,"tag":"实测","gist":"一句话概括"}]}'
+    + '\n\n输出严格 JSON：{"postKind":"...","summary":"...","aside":"...","needVision":false,"buckets":[{"i":1,"tag":"实测","gist":"一句话概括"}]}'
     + `\n\nsummary 规则：`
     + `\n- 非 meme：不超过 ${limit} 字${tooLong ? '。帖子很长，只抓最关键的几点，不要保留原文的分点结构' : '，保留原文的关键细节（数字、做法、结论、装备/价格）'}；`
     + '说清讲了什么、结论或观点是什么；不要以"这篇帖子""作者表示"开头；不要复述标题；不要加 emoji。'
@@ -724,6 +766,12 @@ async function buildSummary(post, comments, { signal } = {}) {
     + '绝不要给梗帖加"网传/据悉/官方/爆料/流出"这类信源词——帖子里没写的性质不能写。'
     + '\n\naside 规则：一句话点出梗在哪，不超过 60 字，例如"把赐神之心的排比套在璃月角色上，包袱在最后"。'
     + '非 meme 帖给空字符串；梗一看就懂也给空字符串，别硬解释，解释多了反而扫兴。'
+    + '\n\nneedVision 规则（决定要不要再花钱看一次图，判错就是白烧 token）：'
+    + '\n- 只有一种情况填 true：正文极短或几乎没有（正文只是"如图 / 看图 / 详见下图 / 节奏榜如图"这类指路），'
+    + '并且评论区在讨论图里的具体数据、榜单名次、公告条目、配装细节——说明核心资料确实在图片里。'
+    + '\n- 其余一律 false：玩梗配图、表情包、角色立绘、单纯晒图、截图复述正文、以及文字已经把事说清楚（哪怕正文不长）。'
+    + '\n- 帖子里没有配图，必须 false。postKind 是 meme，必须 false。'
+    + '\n- 不要因为"有配图"就填 true，也不要因为"想知道图里是什么"就填 true。'
     + '\n\nbuckets 规则（逐楼归类，一条都不许漏）：'
     + '\n- 不要自己写话题清单。给 buckets 数组：[{"i":1,"tag":"实测","gist":"大肥鱼长任务越干越傻"}, …]，'
     + 'i 就是上面评论的序号（1、2、3…），每条主楼都要有一条，不许合并，不许跳过。'
@@ -742,7 +790,9 @@ async function buildSummary(post, comments, { signal } = {}) {
     + '不要读成"质疑来源可信度"。梗帖不要给"争议/质疑"这种标签，除非评论区真的在对骂。'
     + '\n评论楼全是 0 赞水回复、没有一句像样的话，buckets 给空数组，别为凑数硬编方向。';
 
+  const fig = figureHint(post);
   const user = `标题：${post.title}\n\n正文：\n${bodyText.slice(0, 4000)}`
+    + (fig ? `\n\n配图信息：${fig}（尺寸由接口给出，你没看过图）` : '')
     + (cmtText ? `\n\n评论区（帖子共 ${post.commentNum} 条，下面是按赞挑出来的主楼，缩进是它的回复）：\n${cmtText}` : '\n\n评论区：暂无评论');
 
   const ask = (extra = '') => chatJson(
@@ -763,18 +813,21 @@ async function buildSummary(post, comments, { signal } = {}) {
       const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
       const aside = typeof parsed.aside === 'string' ? parsed.aside.trim().slice(0, 80) : '';
       if (kind !== 'meme' && !summary) return null;
+      // 梗帖一律不 waking 视觉模型；其余按模型判定，字段名两种写法都收
+      const wantVision = (parsed.needVision === true || parsed.need_vision === true) && kind !== 'meme';
       return {
         kind,
         summary,
         aside,
+        needVision: wantVision,
         topics: tidyTopics(parsed.topics),
         buckets: Array.isArray(parsed.buckets) ? parsed.buckets : []
       };
     }
     const plain = String(out || '').replace(/```(?:json)?/gi, '').trim();
     const m = plain.match(/"summary"\s*:\s*"([\s\S]*?)"\s*(?:,\s*"topics"|\})/);
-    if (m && m[1].trim()) return { kind: 'news', summary: m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').trim(), aside: '', topics: [], buckets: [] };
-    if (!plain.includes('"summary"') && plain.length >= 20) return { kind: 'news', summary: plain, aside: '', topics: [], buckets: [] };
+    if (m && m[1].trim()) return { kind: 'news', summary: m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').trim(), aside: '', needVision: false, topics: [], buckets: [] };
+    if (!plain.includes('"summary"') && plain.length >= 20) return { kind: 'news', summary: plain, aside: '', needVision: false, topics: [], buckets: [] };
     return null;
   };
 
@@ -794,6 +847,7 @@ async function buildSummary(post, comments, { signal } = {}) {
         // 抓来的正文段间常带空行，梗帖靠节奏吃饭，折成单换行更接近原帖
         summary: bodyText.slice(0, s.memeChars).replace(/\n{2,}/g, '\n'),
         aside: got.aside,
+        needVision: false,
         topics: topicsOf(got),
         byModel: true,
         compressed: bodyLen > s.memeChars
@@ -807,6 +861,7 @@ async function buildSummary(post, comments, { signal } = {}) {
       kind: got.kind === 'meme' ? 'news' : got.kind,
       summary,
       aside: '',
+      needVision: got.needVision === true,
       topics: topicsOf(got),
       byModel: true,
       compressed: tooLong
@@ -823,6 +878,7 @@ async function buildSummary(post, comments, { signal } = {}) {
       aside: '',
       topics: commentTopics(comments, 2),
       byModel: false,
+      needVision: false,
       compressed: brief ? false : tooLong
     };
   }
@@ -831,7 +887,10 @@ async function buildSummary(post, comments, { signal } = {}) {
 // ── 图/视频帖：让视觉模型看画面 + 读评论，合成一段话 ────────────────────
 async function buildVisionSummary(post, comments, { signal } = {}) {
   const s = settings();
-  const imgs = (post.images || []).slice(0, 4);
+  // 识图张数上限：走 settings.maxImages（默认 3），硬顶 5 张。
+  // 6~9 张长图的 token 成本是线性涨的，前 3 张足够概括一份榜单/公告。
+  const cap = Math.max(1, Math.min(Number(s.maxImages) || 3, 5));
+  const imgs = (post.images || []).slice(0, cap);
   const limit = s.visionChars || 220;
   const cmt = (comments || [])
     .slice(0, Math.max(Number(s.commentCount) || 8, Number(s.feedLimit) || 20))
@@ -847,8 +906,10 @@ async function buildVisionSummary(post, comments, { signal } = {}) {
         text: [
           `这是小黑盒帖子《${post.title || ''}》的图片，共 ${post.imageCount || imgs.length} 张，下面是其中 ${imgs.length} 张（按帖子顺序）。`,
           (post.liveVideos || []).length ? '其中几张是实况照片/短视频，给的是封面帧。' : '',
-          '只依据看到的画面说话：场景、人物在做什么、能看清的屏幕/文字/物件。看不清或没把握就写"看不太清"，不要编造。',
-          `输出严格 JSON：{"summary":"...","topics":["..."]}。summary 不超过 ${limit} 字，像转述给群友听那样讲清这几张图在说啥；`,
+          '任务只有一件：把图里的文字资料抄成文字。只提取核心文字、数据表格、更新公告、活动时间、配装/数值/排行榜要点，总长不超过 150 字。',
+          '不要描述画面、不要评价画面、不要补充图片里没有的信息。',
+          '如果这几张图只是表情包、角色立绘、截图晒图、风景照，或者看不出任何实质文字资料，严格只输出 NONE 四个字母：不要 JSON、不要解释、不要猜。',
+          `有实质资料时输出严格 JSON：{"summary":"...","topics":["..."]}。summary 只写你从图里提取到的文字要点，不超过 ${limit} 字；`,
           'topics 把评论按实际在聊什么归类：每条「标签 · 一句话」，标签从 争议 / 质疑口径 / 玩梗 / 实测 / 提问 / 对比 / 吐槽 里挑，',
           '一句话 18 字内；不要写"多数 / 不少人 / 少数"这种声量词，方向多给 2~5 条，最多 5 条；只从下面的评论里提炼。',
           cmt.length ? `\n评论节选（共 ${post.commentNum || comments.length} 条）：\n${cmt.join('\n')}` : '\n没有可用评论，topics 给空数组。',
@@ -861,12 +922,14 @@ async function buildVisionSummary(post, comments, { signal } = {}) {
 
   const parse = (out) => {
     const raw = String(out || '').replace(/```(?:json)?/gi, '').trim();
+    // 快速拒答：模型按约定只吐 NONE，表示"图里没有可抄的文字资料"
+    if (/^none[\s。.!！]*$/i.test(raw)) return { none: true };
     const m = raw.match(/\{[\s\S]*\}/);
     if (!m) return null;
     try {
       const j = JSON.parse(m[0]);
       const summary = String(j.summary || '').trim();
-      if (!summary) return null;
+      if (!summary || /^none$/i.test(summary)) return { none: true };
       const topics = Array.isArray(j.topics)
         ? j.topics.map((t) => String(t).replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 5)
         : [];
@@ -883,23 +946,18 @@ async function buildVisionSummary(post, comments, { signal } = {}) {
       warn('图帖看图没按 JSON 返回，重试一次');
       got = parse(await ask('\n注意：上次输出不合格式。这次只输出 JSON 对象本身。'));
     }
-    if (!got) throw new Error('视觉模型两次都没给出可用描述');
+    if (!got) throw new Error('视觉模型两次都没给出可用结果');
+    if (got.none) {
+      writeFileLog('INFO', `视觉模型判定图内无实质文字（NONE），跳过图片部分（${imgs.length} 张）`);
+      return { mode: 'vision', summary: '', topics: commentTopics(comments, 2), byModel: true, none: true, compressed: false };
+    }
     let summary = got.summary.replace(/^["“]|["”]$/g, '');
     summary = clampText(summary, limit);
     return { mode: 'vision', summary, topics: got.topics, byModel: true, compressed: false };
   } catch (e) {
     warn(`图帖看图失败：${e?.message ?? e}`);
-    const fallback = (comments || [])
-      .map((c) => String((c && c.text) || '').replace(/\s+/g, ' ').trim())
-      .filter((t) => t.length >= 8)
-      .sort((x, y) => y.length - x.length)[0];
-    return {
-      mode: 'vision',
-      summary: fallback ? `这条是图帖（${post.imageCount} 张图），画面没解析出来。评论里说得最具体的一条：${fallback.slice(0, 80)}` : '',
-      topics: commentTopics(comments, 2),
-      byModel: false,
-      compressed: false
-    };
+    // 视觉不可用时静默降级：群里不再出现"画面没解析出来"这种内部话，只留日志。
+    return { mode: 'vision', summary: '', topics: commentTopics(comments, 2), byModel: false, none: true, compressed: false };
   }
 }
 
@@ -937,8 +995,14 @@ async function downloadCover(url, id, { signal, tag = '' } = {}) {
   fs.mkdirSync(dir, { recursive: true });
   pruneOldFiles(dir);
   const file = path.join(dir, `${id}${tag ? `-${tag}` : ''}-${Date.now()}.jpg`);
-  const res = await netFetch(jpgUrl(url), { signal, headers: { Referer: 'https://www.xiaoheihe.cn/' } });
+  // 宿主 http 能力默认 5MB 就截断且不报错，一图流攻略会被读成半张坏图，这里显式抬到 15MB 并查 truncated
+  const res = await netFetch(jpgUrl(url), {
+    signal,
+    maxBytes: 15 * 1024 * 1024,
+    headers: { Referer: 'https://www.xiaoheihe.cn/' }
+  });
   if (!res.ok) throw new Error(`封面 HTTP ${res.status}`);
+  if (res.truncated) throw new Error('封面超过 15MB，已被宿主截断');
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.length < 1000) throw new Error('封面内容异常（太小）');
   fs.writeFileSync(file, buf);
@@ -972,8 +1036,16 @@ function buildCaption(post, sum, comments) {
       lines.push(post.textLen ? `（原文 ${post.textLen} 字，已压缩）` : '（原文较长，已压缩）');
     }
   }
+  if (sum.figure) {
+    lines.push('');
+    lines.push(`【图内要点】${sum.figure}`);
+  }
   if (sum.mode === 'vision') {
-    lines.push(`（图帖 ${post.imageCount || 0} 张${sum.byModel ? '，按画面整理' : '，画面没解析出来'}）`);
+    const n = post.imageCount || 0;
+    if (sum.summary) lines.push(`（图帖 ${n} 张，已从图里提取要点）`);
+    // 图里没字（NONE）或视觉不可用：有文字总结或评论要点就直接发，不提图片这一茬；
+    // 只有整条帖子除此以外什么都没有时，才用一句极短说明垫住，避免发出一条空气泡。
+    else if (!sum.topics.length) lines.push(`（图帖 ${n} 张，图里没读到可用文字）`);
   }
   if (post.degraded) lines.push('（接口在限流，这条只从网页拿了摘要，评论没取到）');
 
@@ -1077,10 +1149,26 @@ async function handlePost({ chatKey, id, url, signal }) {
     }
   }
 
-  // 有正文就总结正文；只有图/视频就看图说话
-  const sum = body
-    ? await buildSummary(post, comments, { signal })
-    : await buildVisionSummary(post, comments, { signal });
+  // 时序不再是"有正文→文本、没正文→视觉"的硬二分：
+  // 有标题/正文/评论一律先走便宜的文本模型，由它顺手判定 needVision，只有真需要才唤醒视觉模型。
+  let sum;
+  if (body) {
+    sum = await buildSummary(post, comments, { signal });
+    // 模型正常：只认它给的 needVision。模型整段挂了（byModel=false）而正文又只有"如图"这类几个字：
+    // 没人能替它判断，这时才退回老路直接看图，别让一条真·一图流只剩一句"如图"。
+    const wantVision = sum.needVision || (s.useModel && !sum.byModel && body.length <= 40);
+    if (wantVision && imgs.length) {
+      log(`文本模型判定核心资料在图里，唤醒视觉模型（取前 ${Math.min(imgs.length, Math.max(1, Math.min(Number(s.maxImages) || 3, 5)))} 张）`);
+      const v = await buildVisionSummary(post, comments, { signal });
+      if (v && v.summary) sum.figure = v.summary;
+      else log('识图没拿到实质资料，只发文字总结');
+    }
+  } else {
+    const v = await buildVisionSummary(post, comments, { signal });
+    sum = v && v.summary
+      ? { mode: 'vision', summary: v.summary, topics: v.topics, byModel: true, compressed: false }
+      : { mode: 'vision', summary: '', topics: (v && v.topics) || [], byModel: !!(v && v.byModel), compressed: false };
+  }
   const caption = buildCaption(post, sum, comments);
 
   // 默认不发图：图片靠文字描述代替，群里只出一条文案
@@ -1301,7 +1389,9 @@ export const internals = {
   fetchPostHtml,
   fetchComments,
   buildSummary,
+  buildVisionSummary,
   buildCaption,
+  figureHint,
   senderAllowed,
   senderIdOf,
   seenRecently

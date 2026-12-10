@@ -115,6 +115,7 @@ const DEFAULTS = {
   qqUin: '',
   qqKey: '',
   cookie: '',
+  autoRefresh: true,
   quality: '320',
   maxSeconds: 0,
   caption: false,
@@ -152,15 +153,259 @@ function senderAllowed(c, senderId) {
   return list.includes(String(senderId || ''));
 }
 
-/** 会员 Cookie：优先整条 cookie 字段，其次 uin + qqmusic_key。 */
-function cookieOf(c) {
-  const raw = String(c.cookie || '').trim();
+// ── 凭据：解析 / 运行时覆盖 / 被动续期 ─────────────────────────────────────
+// 用户插件拿不到 ctx.config.set（SDK 只有 get/all/onChange），续期后的新票据只能落插件
+// 私有 storage（data/plugins/music-link-voice/kv.json）。所以生效顺序固定为：
+//   storage 里续期过的整条 Cookie → 面板 cookie → 面板 qqUin + qqKey
+// 面板永远显示手填的旧值，实际生效以 storage 为准（plugin.json 设置页已写明）。
+const STORE_COOKIE = 'renewedCookie';
+const STORE_RENEWED_AT = 'renewedAt';
+const STORE_BASE = 'renewedFrom'; // 续期时面板上那串，用来判断面板有没有被手改过
+const REFRESH_FIELD = 'psrf_qqrefresh_token';
+const OPENID_FIELD = 'psrf_qqopenid';
+const REFRESH_COOLDOWN_MS = 10 * 60 * 1000;
+const REFRESH_ENDPOINT = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
+// 撞到这三类错误才值得试续期：PAYWALL=没配 Cookie 的会员歌，ONLY_PAID=配了但只给会员版，
+// NO_VKEY=配了却一个直链都没拿到（票据过期最常见的表现）。
+const REFRESH_CODES = new Set(['PAYWALL', 'ONLY_PAID', 'NO_VKEY']);
+
+let sessionCookie = '';     // storage 写失败时的内存兜底，重启即失效
+let sessionBase = '';       // 与 sessionCookie 配套的面板基准串
+let refreshInFlight = null; // 在途锁：同一时刻只允许一次刷新
+let lastRefreshAt = 0;      // 上次发起刷新（冷却从发起时算，失败也不立刻重试）
+let lastRefreshResult = ''; // 上次结论，只进日志
+let lastMp3OkAt = 0;        // 上次真的拿到 320k mp3 的时间，用来回答"320 为什么从没成"
+
+/** "a=1; b=2" → { a:'1', b:'2' }，值原样保留（不 trim 内部、不 url 解码）。 */
+function cookieFields(raw) {
+  const out = {};
+  for (const part of String(raw || '').split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    const name = part.slice(0, eq).trim();
+    if (name) out[name] = part.slice(eq + 1).trim();
+  }
+  return out;
+}
+
+/** storage 里的续期 Cookie；读不到就当没有，随时能回落面板配置。 */
+function storedCookie() {
+  try {
+    return String(ctxRef?.storage?.get?.(STORE_COOKIE) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function storedBase() {
+  try {
+    return String(ctxRef?.storage?.get?.(STORE_BASE) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+/** 面板上那串（不看 storage）：cookie 整条优先，其次 uin + qqmusic_key。 */
+function panelCookieOf(c) {
+  const raw = String(c?.cookie || '').trim();
   if (raw) return raw.replace(/;$/, '');
-  const uin = String(c.qqUin || '').trim();
-  const key = String(c.qqKey || '').trim();
+  const uin = String(c?.qqUin || '').trim();
+  const key = String(c?.qqKey || '').trim();
   if (!uin || !key) return '';
   const norm = /^o\d+$/.test(uin) ? uin : `o${uin.replace(/^o/, '')}`;
   return `uin=${norm}; qqmusic_key=${key}`;
+}
+
+/** 会员 Cookie：storage 续期值 > 面板整条 cookie > 面板 uin + qqmusic_key。 */
+function cookieOf(c) {
+  const stored = storedCookie() || sessionCookie;
+  // 续期值只在「面板还是当初那串」时才认：手改过面板就立刻作废，避免旧票据压住新填的
+  if (stored) {
+    const base = storedCookie() ? (storedBase() || sessionBase) : sessionBase;
+    if (!base || base === panelCookieOf(c)) return stored.replace(/;$/, '');
+  }
+  return panelCookieOf(c);
+}
+
+/** 生效凭据里的 uin：Cookie 是权威来源，面板 qqUin 只兜底（续期后两者可能不一致）。 */
+function uinOf(c) {
+  const fields = cookieFields(cookieOf(c));
+  const raw = String(fields.uin || fields.p_uin || fields.o_cookie || c?.qqUin || '')
+    .replace(/^o/, '')
+    .trim();
+  return /^\d+$/.test(raw) ? raw : '0';
+}
+
+function hasRefreshToken(c) {
+  return Boolean(String(cookieFields(cookieOf(c))[REFRESH_FIELD] || '').trim());
+}
+
+/** 账号侧诊断：只报长度和有无，票据本身绝不出日志。 */
+function diagOf(c) {
+  const fields = cookieFields(cookieOf(c));
+  const keyLen = String(fields.qqmusic_key || fields.qm_keyst || '').length;
+  const uin = uinOf(c);
+  const ago = (ts) => (ts ? `${Math.round((Date.now() - ts) / 60000)} 分钟前` : '');
+  return [
+    `key长=${keyLen}`,
+    `uin=${uin !== '0' ? `${uin.slice(0, 2)}***${uin.slice(-2)}` : '空'}`,
+    `续期令牌=${hasRefreshToken(c) ? '有' : '无'}`,
+    `上次320k=${lastMp3OkAt ? ago(lastMp3OkAt) : '从未成功'}`,
+    `上次续期=${lastRefreshAt ? `${ago(lastRefreshAt)}（${lastRefreshResult || '未知'}）` : '无'}`,
+  ].join(' ');
+}
+
+/** 能不能续期：开关开 + 真有令牌 + 不在刷新中 + 冷却已过。 */
+function canRefresh(c) {
+  if (c?.autoRefresh === false) return false;
+  if (!hasRefreshToken(c)) return false;
+  if (refreshInFlight) return false;
+  return Date.now() - lastRefreshAt >= REFRESH_COOLDOWN_MS;
+}
+
+/** 不能续期的原因，写日志用——别让"没令牌"和"真过期"混成一句话。 */
+function whyNoRefresh(c) {
+  if (c?.autoRefresh === false) return '设置里关了自动续期';
+  if (!hasRefreshToken(c)) return `Cookie 里没有 ${REFRESH_FIELD}`;
+  if (refreshInFlight) return '已在刷新中';
+  const left = REFRESH_COOLDOWN_MS - (Date.now() - lastRefreshAt);
+  return left > 0 ? `冷却中，还差 ${Math.ceil(left / 60000)} 分钟` : '可刷';
+}
+
+/** 响应结构摘要：只留字段名与长度，票据/密钥一律不进日志。 */
+function shapeOf(value, depth = 0) {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value === 'string') return `str(${value.length})`;
+  if (typeof value === 'number' || typeof value === 'boolean') return `${typeof value}:${value}`;
+  if (Array.isArray(value)) {
+    return `[${value.length}]${depth < 2 && value.length ? shapeOf(value[0], depth + 1) : ''}`;
+  }
+  if (typeof value === 'object') {
+    if (depth >= 3) return '{…}';
+    const keys = Object.keys(value).slice(0, 12);
+    return `{${keys.map((k) => `${k}:${shapeOf(value[k], depth + 1)}`).join(', ')}}`;
+  }
+  return typeof value;
+}
+
+/** 返回字段名还没联调过，多路径掏新 key；掏不到就返回空，交给日志兜底。 */
+function renewedKeys(json) {
+  const nodes = [json?.req?.data, json?.req?.data?.body, json?.req?.data?.data]
+    .filter((x) => x && typeof x === 'object');
+  let musickey = '';
+  let refreshToken = '';
+  for (const node of nodes) {
+    if (!musickey && typeof node.musickey === 'string' && node.musickey.length >= 20) musickey = node.musickey;
+    if (!musickey && typeof node.music_key === 'string' && node.music_key.length >= 20) musickey = node.music_key;
+    if (!refreshToken && typeof node.refresh_token === 'string' && node.refresh_token.length >= 20) refreshToken = node.refresh_token;
+  }
+  return { musickey, refreshToken };
+}
+
+/** 换掉整条 Cookie 里的票据字段（缺的字段补在尾部）。 */
+function withRenewedCookie(cookie, musickey, refreshToken) {
+  let next = String(cookie || '');
+  const put = (name, value) => {
+    if (!value) return;
+    const re = new RegExp(`(^|;\\s*)${name}=[^;]*`);
+    if (re.test(next)) next = next.replace(re, (_m, lead) => `${lead}${name}=${value}`);
+    else next = `${next.replace(/;?\s*$/, '')}; ${name}=${value}`;
+  };
+  put('qqmusic_key', musickey);
+  put('qm_keyst', musickey);
+  put(REFRESH_FIELD, refreshToken);
+  return next;
+}
+
+function saveRenewedCookie(cookie, base) {
+  sessionCookie = cookie; // 先落内存：storage 万一写不进去，本次运行仍然用新票据
+  sessionBase = base;
+  try {
+    ctxRef?.storage?.set?.(STORE_COOKIE, cookie);
+    ctxRef?.storage?.set?.(STORE_BASE, base);
+    ctxRef?.storage?.set?.(STORE_RENEWED_AT, new Date().toISOString());
+    return true;
+  } catch (error) {
+    warn(`续期 Cookie 落盘失败（本次运行用内存兜底）：${error?.message ?? error}`);
+    return false;
+  }
+}
+
+/**
+ * 被动续期：拿 Cookie 里的 psrf_qqrefresh_token 去 LoginServer 换新 musickey。
+ * 全流程只在 canRefresh() 通过时才被调用；失败一律静默返回空串，不影响点歌主流程。
+ */
+function renewCookieOnce(c) {
+  if (refreshInFlight) return refreshInFlight;
+  lastRefreshAt = Date.now();
+  refreshInFlight = (async () => {
+    const cookie = cookieOf(c);
+    const fields = cookieFields(cookie);
+    const body = {
+      comm: { ct: 24, cv: 0 },
+      req: {
+        module: 'music.login.LoginServer',
+        method: 'Login',
+        param: {
+          code: '',
+          openid: String(fields[OPENID_FIELD] || ''),
+          refresh_token: String(fields[REFRESH_FIELD] || ''),
+          str_musicid: uinOf(c),
+          musickey: String(fields.qqmusic_key || fields.qm_keyst || ''),
+          platform: 'yqq',
+        },
+      },
+    };
+    let status = 0;
+    let json = null;
+    try {
+      const resp = await httpFetch(REFRESH_ENDPOINT, c, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Referer: 'https://y.qq.com/', Cookie: cookie },
+        body: JSON.stringify(body),
+        expectJson: true,
+      });
+      status = Number(resp.status || 0);
+      const text = await resp.text();
+      try {
+        json = JSON.parse(text);
+      } catch {
+        lastRefreshResult = `HTTP ${status}，返回不是 JSON`;
+        warn(`续期失败：${lastRefreshResult}；原文 ${String(text).replace(/\s+/g, ' ').slice(0, 120)}`);
+        return '';
+      }
+    } catch (error) {
+      lastRefreshResult = `请求异常：${String(error?.message ?? error).slice(0, 60)}`;
+      warn(`续期失败：${lastRefreshResult}；诊断 ${diagOf(c)}`);
+      return '';
+    }
+    const picked = renewedKeys(json);
+    if (!picked.musickey) {
+      lastRefreshResult = `HTTP ${status}，没解析到 musickey`;
+      warn(`续期失败：${lastRefreshResult}；响应结构 ${shapeOf(json)}；诊断 ${diagOf(c)}`);
+      return '';
+    }
+    const next = withRenewedCookie(cookie, picked.musickey, picked.refreshToken);
+    saveRenewedCookie(next, panelCookieOf(c));
+    lastRefreshResult = `成功（HTTP ${status}，新 key 长 ${picked.musickey.length}${picked.refreshToken ? '，令牌已更新' : ''}）`;
+    log(`会员 Cookie 已被动续期：${lastRefreshResult}`);
+    return next;
+  })().catch((error) => {
+    lastRefreshResult = `未捕获异常：${String(error?.message ?? error).slice(0, 60)}`;
+    warn(`续期失败：${lastRefreshResult}`);
+    return '';
+  }).finally(() => {
+    refreshInFlight = null;
+  });
+  return refreshInFlight;
+}
+
+/** 给群里看的撞墙文案：说人话，令牌细节只留在诊断日志里。 */
+function wallText(c) {
+  if (!cookieOf(c)) return '配会员 Cookie 才能发整首。';
+  return hasRefreshToken(c)
+    ? '会员 Cookie 疑似过期，自动续期也没换成新票据，回头让主人重扫一次码。'
+    : '会员 Cookie 疑似过期（这串没有续期令牌，自动续不了），回头让主人重扫一次码。';
 }
 
 // ── HTTP ──────────────────────────────────────────────────────────────────
@@ -832,7 +1077,7 @@ function parseLooseJson(text) {
   try { return JSON.parse(raw.slice(start, end + 1)); } catch { return null; }
 }
 
-async function thinkSong(desc, c) {
+async function thinkSong(desc, c, ctxHint = '') {
   const api = await hostApi();
   if (!api) { warn('没读到宿主模型配置，跳过认歌，直接按关键词搜'); return null; }
   const plans = [...(api.plans || [])];
@@ -840,11 +1085,14 @@ async function thinkSong(desc, c) {
   if (override) plans.unshift({ ...plans[0], model: override, label: override });
   if (!plans.length) return null;
   const userText = `用户的描述：「${String(desc).slice(0, 80)}」\n\n`
+    + (ctxHint ? `这个群刚放过：${String(ctxHint).slice(0, 120)}。用户只打一个碎片或拼错的词时，先想"他是不是接着刚放的那位点歌"——在这些歌手的作品里找与原话最接近的那首，这层上下文比纯拼写距离更可靠；最后仍要跟原话的字母对得上，别硬套。\n` : '')
     + '按可能性从高到低给出最多 3 首歌，并为第一首写一句 20 字左右的中文短评（口语、具体，别用"经典""好听"这种空话）。\n'
     + 'name 只写歌本的官方原名，不要带版本后缀（DJ版/福音版/现场/伴奏这些都不写进 name）：日文/英文/韩文/粤语原名照抄，绝对不要翻译成中文标题；'
     + '中文歌就写中文原名。同一首歌有多个叫法时，name 放原名，另起一个别名放括号里，例如「愛にできることはまだあるかい（爱能做到的还有什么）」。\n'
     + 'version 写用户额外指定的演绎版本。用户原话里已经说了版本词（例如「司风版」「DJ版」「福音版」）时，必须一字不改地照抄那个词，不要替换成「翻唱」「现场」这类笼统说法；用户没说版本才填空字符串。\n'
     + 'artist 只在有把握时填，不确定就填空字符串，宁可空着也别猜。\n'
+    + '用户手打的歌名经常拼错（少字母、多字母、字母顺序错、i/h/l 混淆）。原话和某首知名曲目只差一两个字母、读音也几乎一样时，就认定是那首，别因为拼错当成没这首歌；'
+    + '这种情况在 review 里点一句「你打的是 xx，我按 yy 放的」。只认拼写高度接近的，别借机换成名字不沾边的歌。\n'
     + '如果描述是风格/情绪类（如“安静点的粤语老歌”“适合下雨天听的”），就给三首最符合这个味道的具体歌。\n'
     + '输出格式：{"songs":[{"name":"歌名","artist":"歌手","version":""}],"review":"一句短评"}';
 
@@ -858,7 +1106,8 @@ async function thinkSong(desc, c) {
           role: 'system',
           content: round === 1
             ? '你是点歌台的值班编辑。用户用一句口语说想听什么，你负责判断他具体指的是哪一首歌。只输出 JSON，不要解释、不要客套。'
-              + ' 铁律：只给真正对得上号的歌。用户报的歌名或歌词你没把握、曲库里也可能没有时，songs 必须返回空数组 []，绝对不许拿意境相近、名字沾个边的别的歌凑数。'
+              + ' 铁律：只给真正对得上号的歌。用户报的歌名或歌词你没把握、曲库里也可能没有时，songs 必须返回空数组 []，绝对不许拿意境相近、名字沾个边别的歌凑数。'
+              + ' 例外：明显是手打拼错的（少或多一两个字母、字母顺序颠倒、i/h/l 混淆、读音一致），按拼写最接近的那首知名曲目纠回来，这不算凑数。'
             : '只输出一个 JSON 对象，不要任何分析、英文、前后缀。格式固定为 {"songs":[{"name":"歌名","artist":"歌手","version":""}],"review":"短评"}，name 不带版本后缀，不确定就把 artist、version 留空；想不起来是哪首就返回 {"songs":[]}。',
         },
         { role: 'user', content: userText },
@@ -1172,7 +1421,7 @@ async function pointByDescriptionJob(chatKey, desc, c = cfg()) {
   }
 
   // 1) 先「想」：把口语描述翻成具体歌名歌手（模型只说歌名，不参与播放）
-  const think = !picks.length && c.atSongThink !== false ? await thinkSong(text, c) : null;
+  const think = !picks.length && c.atSongThink !== false ? await thinkSong(text, c, recentSongsOf(chatKey).join(' / ')) : null;
   if (think) {
     let missing = null;
     // 用户点名了版本就只认这个版本（别拿同歌别的版本、也别拿别的歌冒充）；
@@ -1195,8 +1444,13 @@ async function pointByDescriptionJob(chatKey, desc, c = cfg()) {
       if (!list.length && want.artist) {
         // 认歌的歌手可能认错（「雨爱 司风版 古岛斐」被认成卓义峰）。pool 不回退是为了
         // 不拿别人的同名歌凑数，但如果这首歌确实存在、只是歌手不叫这个名，这里要再给一次机会。
-        list = await candidatesOf(want.name, '', c, wantVersion || want.version || '');
+        // 例外：这歌手正好是群里刚放过的那位，说明上下文已经把歌锁死了，同名歌只有别人的
+        // 版本时不能拿别人的顶上——点 MJ 会收到一首别人的《Triller》，比没搜到更糟。
+        const locked = recentSongsOf(chatKey).some((t) => t.includes(want.artist));
+        const loose = await candidatesOf(want.name, '', c, wantVersion || want.version || '');
+        list = locked ? loose.filter((s) => (s.singers || []).some((x) => singerLike([x], want.artist))) : loose;
         if (list.length) log(`认歌给的歌手「${want.artist}」在 Q音 没有《${want.name}》，去掉歌手再搜，找到 ${list.length} 个同名候选`);
+        else if (loose.length) log(`《${want.name}》Q音 只有别人的版本，和刚放的 ${want.artist} 对不上，不拿别人的顶上`);
       }
       if (!list.length) {
         log(`认歌给的《${want.name}》在 Q音 没搜到，跳过`);
@@ -1330,6 +1584,7 @@ async function pointByDescriptionJob(chatKey, desc, c = cfg()) {
       if (c.atSongIntro !== false) await sendSegments(chatKey, [{ type: 'text', text: intro }]);
       const attempt = await sendVoice(chatKey, audio, c);
       recordSong(chatKey, song.name || label); // 发成功了才记账，失败不记
+      rememberPlayed(chatKey, song); // 认歌上下文要多带歌手，账本里只有歌名
       log(`点歌已发：${label}（${attempt.label}，${audio.ext}）`);
       return { song, label, attempt };
     } catch (error) {
@@ -1363,7 +1618,7 @@ function guid() {
 }
 
 async function vkey(mid, mediaMid, filename, c) {
-  const uin = String(c.qqUin || '').replace(/^o/, '');
+  const uin = uinOf(c); // 续期后 Cookie 里的 uin 才是权威，面板 qqUin 只兜底
   const body = {
     req_0: {
       module: 'vkey.GetVkeyServer',
@@ -1395,7 +1650,7 @@ async function vkey(mid, mediaMid, filename, c) {
   return sip.replace(/\/$/, '') + '/' + purl.replace(/^\//, '');
 }
 
-async function audioOf(song, c) {
+async function audioOf(song, c, retried = false) {
   const mediaMid = song.mediaMid || song.songmid;
   const wants = String(c.quality) === '128'
     ? [`C400${mediaMid}.m4a`, `M500${mediaMid}.mp3`]
@@ -1407,7 +1662,10 @@ async function audioOf(song, c) {
       if (!url) continue;
       const ext = /\.mp3$/i.test(filename) ? 'mp3' : 'm4a';
       const buf = await download(url, c);
-      if (buf && buf.length > 4096) return { buffer: buf, ext };
+      if (buf && buf.length > 4096) {
+        if (ext === 'mp3') lastMp3OkAt = Date.now(); // 320k 真走通了才记，缓存里 30/30 是 m4a 说明它从没成过
+        return { buffer: buf, ext };
+      }
     } catch (error) {
       lastErr = String(error?.message ?? error);
       warn(`取音频失败（${filename}）：${lastErr}`);
@@ -1415,6 +1673,20 @@ async function audioOf(song, c) {
   }
   const err = new Error(lastErr || 'NO_VKEY');
   err.code = song.payplay > 0 && !cookieOf(c) ? 'PAYWALL' : 'NO_VKEY';
+  // 撞墙先试一次被动续期：只有 Cookie 里真有 psrf_qqrefresh_token 才出网，
+  // 没令牌/冷却未到/已在刷 → 一个包都不发，直接按原错误码往上抛（零无效请求）。
+  if (!retried && REFRESH_CODES.has(err.code)) {
+    if (canRefresh(c)) {
+      warn(`《${song.name}》取音频撞墙（${err.code}），试一次被动续期；诊断 ${diagOf(c)}`);
+      const renewed = await renewCookieOnce(c);
+      if (renewed) {
+        warn(`续期完成，重试一次《${song.name}》`);
+        return audioOf(song, c, true);
+      }
+    } else {
+      log(`取音频诊断（不续期：${whyNoRefresh(c)}）${err.code} ${diagOf(c)}`);
+    }
+  }
   throw err;
 }
 
@@ -1675,9 +1947,11 @@ async function handleLinkJob(chatKey, link, c = cfg()) {
   } catch (error) {
     const title = want.name || song.name || '这首歌';
     if (error?.code === 'PAYWALL') {
-      await sendSegments(chatKey, [{ type: 'text', text: `《${title}》只有会员版能播，也没搜到同名的免费版本（翻唱/现场）。配会员 Cookie 才能发整首。` }]);
+      await sendSegments(chatKey, [{ type: 'text', text: `《${title}》只有会员版能播，也没搜到同名的免费版本（翻唱/现场）。${wallText(c)}` }]);
     } else if (error?.code === 'NO_VKEY') {
-      const hint = cookieOf(c) ? '会员 Cookie 可能过期了，或这首在 Q音没版权。' : '这首 Q音不给匿名音频（多半是会员歌），插件还没配会员 Cookie。';
+      const hint = cookieOf(c)
+        ? `${hasRefreshToken(c) ? '会员 Cookie 可能过期了（自动续期没换成新票据）' : '会员 Cookie 可能过期了（这串没续期令牌）'}，或这首在 Q音没版权。`
+        : '这首 Q音不给匿名音频（多半是会员歌），插件还没配会员 Cookie。';
       await sendSegments(chatKey, [{ type: 'text', text: `《${title}》没取到音频：${hint}` }]);
     } else {
       await sendSegments(chatKey, [{ type: 'text', text: `《${title}》没取到音频（${String(error?.message ?? error).slice(0, 40)}），原链接：${link}` }]);
@@ -1743,6 +2017,20 @@ function onIncoming(payload = {}) {
 
 const playCooldowns = new Map();
 
+// 一次点歌要走 认歌 → 取链 → 下载 → 转码，慢的时候 40 秒以上；宿主 30 秒就判工具超时，
+// 模型收到「超时」会重试，第二遍就把同一首发两回（2026-12-09 01:22 Billie Jean 实测）。
+// 两道闸：同群同一首还在途，第二次直接拒；刚发完 90 秒内点同一首，也算重复。
+const playInFlight = new Map(); // chatKey -> { key, at }
+const recentPlayed = new Map(); // chatKey -> { key, at, label }
+const RECENT_PLAY_MS = 90 * 1000;
+
+function sameSongKey(a, b) {
+  const x = normSong(a);
+  const y = normSong(b);
+  if (!x || !y) return false;
+  return x.includes(y) || y.includes(x);
+}
+
 function cooldownLeft(chatKey) {
   const cd = Math.max(0, Number(cfg().atSongCooldownSec) || 0) * 1000;
   if (!cd) return 0;
@@ -1764,6 +2052,41 @@ function normSong(s) {
 
 function ledgerKey(chatKey, song) {
   return `${chatKey}|${normSong(song)}`;
+}
+
+// 这个群最近放过哪几首：认歌时当上下文喂给模型。用户只丢一个拼错的词时（trillier），
+// 靠"刚才在听谁"才猜得到是 Thriller——所以这里要带歌手，光有歌名不够。
+const playHistory = new Map(); // chatKey -> [{ name, singers, at }]
+
+function rememberPlayed(chatKey, song) {
+  const key = String(chatKey);
+  const list = playHistory.get(key) || [];
+  const sg = Array.isArray(song?.singers) ? song.singers.join('、')
+    : Array.isArray(song?.singer) ? song.singer.join('、')
+      : String(song?.singers || song?.singer || '');
+  list.unshift({
+    name: String(song?.name || '').replace(/[（(][^）)]*[）)]/g, '').trim(),
+    singers: sg,
+    at: Date.now(),
+  });
+  playHistory.set(key, list.slice(0, 5));
+}
+
+function recentSongsOf(chatKey, n = 3) {
+  const list = playHistory.get(String(chatKey)) || [];
+  const out = list
+    .filter((x) => x.name)
+    .slice(0, n)
+    .map((x) => `《${x.name}》${x.singers ? ` ${x.singers}` : ''}`);
+  if (out.length) return out;
+  // 进程刚重启时内存里没有，退回账本（只有歌名，不带歌手）
+  const prefix = `${chatKey}|`;
+  const rows = [];
+  for (const [k, rec] of songLedger) {
+    if (!k.startsWith(prefix)) continue;
+    rows.push({ name: rec.name || k.slice(prefix.length), at: rec.lastAt || 0 });
+  }
+  return rows.sort((a, b) => b.at - a.at).slice(0, n).map((x) => `《${x.name}》`);
 }
 
 // 用 query 找账本里那首歌：先精确，再按归一化串互相包含匹配（容忍带/不带歌手）。
@@ -1824,9 +2147,58 @@ function annoyMoodText(annoy, label) {
   return label;
 }
 
-async function playByQuery(chatKey, desc) {
+// 发送段：认歌 → 取音频 → 报是哪首 → 发语音 → 记账。/点歌 走同步，工具走后台，
+// 都落到这里。失败文案也由这里自己发到群里——模型拿不到异常，就不会再多补一句。
+async function runPoint(chatKey, desc, c, mood) {
+  try {
+    const r = await pointByDescription(chatKey, desc, c);
+    const label = r?.label || '';
+    recentPlayed.set(String(chatKey), { key: normSong(label || desc), at: Date.now(), label });
+    if (recentPlayed.size > 500) recentPlayed.delete(recentPlayed.keys().next().value);
+    return { ok: true, label, attempt: r?.attempt, mood: mood };
+  } catch (error) {
+    const title = String(desc).slice(0, 30);
+    // 四种情况，四种话，别混着说：
+    //   NO_CANDIDATE  → 曲库里压根没有这首歌
+    //   ONLY_PAID     → 有这首，但只有会员版，取不到音频
+    //   VERSION_MISS  → 这首歌有，但你要的那个版本没有
+    //   NO_VKEY       → 兜底：音频接口没给
+    if (error?.code === 'NO_CANDIDATE') {
+      await sendSegments(chatKey, [{ type: 'text', text: `QQ音乐曲库里没搜到《${title}》，可能是歌名或歌手写得不一样，换个说法？` }]);
+    } else if (error?.code === 'ONLY_PAID') {
+      const nm = error.songName || title;
+      await sendSegments(chatKey, [{ type: 'text', text: `《${nm}》在 Q音 只有会员版，取不到音频。${wallText(c)}` }]);
+    } else if (error?.code === 'VERSION_MISS') {
+      await sendSegments(chatKey, [{ type: 'text', text: `《${error.base || title}》有，但没找到「${error.want || ''}」这个版本：现有 ${error.tags || '其它版本'}。` }]);
+    } else if (error?.code === 'PAYWALL') {
+      await sendSegments(chatKey, [{ type: 'text', text: `《${title}》只有会员版能播，也没搜到同名的免费版本。${wallText(c)}` }]);
+    } else if (error?.code === 'NO_VKEY') {
+      await sendSegments(chatKey, [{ type: 'text', text: `《${title}》取不到音频（Q音 没给直链），换个歌名或歌手试试。` }]);
+    } else {
+      await sendSegments(chatKey, [{ type: 'text', text: `点歌失败（${String(error?.message ?? error).slice(0, 40)}），换个说法再试。` }]);
+    }
+    warn(`点歌失败：${error?.message ?? error}`);
+    // replied：上面已经替模型把话说给群里了，工具回执就别再让它补一句，否则同一件事说两遍
+    return { ok: false, replied: true, error: String(error?.message ?? error) };
+  } finally {
+    playInFlight.delete(String(chatKey));
+  }
+}
+
+async function playByQuery(chatKey, desc, opts = {}) {
   const c = cfg();
   if (c.atSong === false) return { disabled: true };
+  // 在途闸 / 刚发过闸：宿主超时重试是双发的直接来源，必须在入口就拦掉
+  const flying = playInFlight.get(String(chatKey));
+  if (flying && sameSongKey(flying.key, desc)) {
+    warn(`同一首还在发（${flying.key}），本次不重复执行：${desc}`);
+    return { busy: true, label: String(desc || '').slice(0, 40) };
+  }
+  const recent = recentPlayed.get(String(chatKey));
+  if (recent && Date.now() - recent.at < RECENT_PLAY_MS && sameSongKey(recent.key, desc)) {
+    warn(`刚发过 ${Math.round((Date.now() - recent.at) / 1000)}s，本次不重复：${desc}`);
+    return { justSent: true, label: recent.label || desc };
+  }
   const wait = cooldownLeft(chatKey);
   if (wait) {
     warn(`点歌冷却中（${Math.ceil(wait / 1000)}s）：${desc}`);
@@ -1845,33 +2217,14 @@ async function playByQuery(chatKey, desc) {
   c._annoy = { mood, count: priorCount };
   playCooldowns.set(String(chatKey), Date.now());
   if (playCooldowns.size > 500) playCooldowns.delete(playCooldowns.keys().next().value);
-  try {
-    const r = await pointByDescription(chatKey, desc, c);
-    return { ok: true, label: r?.label || '', attempt: r?.attempt, mood: mood };
-  } catch (error) {
-    const title = String(desc).slice(0, 30);
-    // 四种情况，四种话，别混着说：
-    //   NO_CANDIDATE  → 曲库里压根没有这首歌
-    //   ONLY_PAID     → 有这首，但只有会员版，取不到音频
-    //   VERSION_MISS  → 这首歌有，但你要的那个版本没有
-    //   NO_VKEY       → 兜底：音频接口没给
-    if (error?.code === 'NO_CANDIDATE') {
-      await sendSegments(chatKey, [{ type: 'text', text: `QQ音乐曲库里没搜到《${title}》，可能是歌名或歌手写得不一样，换个说法？` }]);
-    } else if (error?.code === 'ONLY_PAID') {
-      const nm = error.songName || title;
-      await sendSegments(chatKey, [{ type: 'text', text: `《${nm}》在 Q音 只有会员版，取不到音频${cookieOf(c) ? '，会员 Cookie 现在是失效状态' : '，插件也没配会员 Cookie'}。` }]);
-    } else if (error?.code === 'VERSION_MISS') {
-      await sendSegments(chatKey, [{ type: 'text', text: `《${error.base || title}》有，但没找到「${error.want || ''}」这个版本：现有 ${error.tags || '其它版本'}。` }]);
-    } else if (error?.code === 'PAYWALL') {
-      await sendSegments(chatKey, [{ type: 'text', text: `《${title}》只有会员版能播，也没搜到同名的免费版本。配会员 Cookie 才能发整首。` }]);
-    } else if (error?.code === 'NO_VKEY') {
-      await sendSegments(chatKey, [{ type: 'text', text: `《${title}》取不到音频（Q音 没给直链），换个歌名或歌手试试。` }]);
-    } else {
-      await sendSegments(chatKey, [{ type: 'text', text: `点歌失败（${String(error?.message ?? error).slice(0, 40)}），换个说法再试。` }]);
-    }
-    warn(`点歌失败：${error?.message ?? error}`);
-    return { ok: false, error: String(error?.message ?? error) };
+  playInFlight.set(String(chatKey), { key: normSong(desc) || String(desc), at: Date.now() });
+  // 后台模式：宿主只给工具 30 秒，一次点歌要 40 秒往上。立刻把「已开始」回给模型，
+  // 真正发送放到后台跑，成功失败都由插件自己往群里说，模型不用等、也不会误判失败再点一遍。
+  if (opts.background) {
+    void runPoint(chatKey, desc, c, mood).catch((e) => warn(`后台点歌未捕获异常：${e?.message ?? e}`));
+    return { started: true, label: String(desc || '').slice(0, 40) };
   }
+  return runPoint(chatKey, desc, c, mood);
 }
 
 // ── 插件入口 ──────────────────────────────────────────────────────────────
@@ -1931,18 +2284,22 @@ export function setup(ctx) {
     const query = String(input.args ?? '').trim();
     if (!query) {
       const c = cfg();
-      const ready = cookieOf(c) ? '会员 Cookie 已配置' : '未配置会员 Cookie（只能点免费歌）';
+      const ready = !cookieOf(c)
+        ? '未配置会员 Cookie（只能点免费歌）'
+        : (hasRefreshToken(c) ? '会员 Cookie 已配置（带续期令牌，撞墙会自动续）' : '会员 Cookie 已配置（无续期令牌，过期只能手换）');
       return `用法：/点歌 歌名 [歌手]。当前：${ready}`;
     }
     try {
       const r = await playByQuery(input.chatKey, query);
       if (r?.disabled) return '点歌功能在设置里被关掉了。';
+      if (r?.busy) return '这首正在发，等它出来就行，不重复发。';
+      if (r?.justSent) return `《${r.label}》刚放完，不重复发了。`;
       if (r?.cooldown) return `刚点过一首，${r.seconds} 秒后再试。`;
       if (r?.refused) return `《${r.label}》今天已经发过 ${r.count} 遍了，这首我放腻了，换一首吧。`;
       if (!r?.ok) return `点歌失败：${r?.error || '未知原因'}`;
       return `已发语音：${r.label}`;
     } catch (error) {
-      if (error?.code === 'PAYWALL') return `《${query}》在 Q音需要会员音频，插件还没配会员 Cookie。`;
+      if (error?.code === 'PAYWALL') return `《${query}》在 Q音需要会员音频。${wallText(cfg())}`;
       return `点歌失败：${String(error?.message ?? error).slice(0, 60)}`;
     }
   });
@@ -1986,7 +2343,15 @@ export function setup(ctx) {
         }
         const query = String(input?.query || '').trim();
         if (!query) return { content: '缺少 link 或 query。', isError: true };
-        const r = await playByQuery(chatKey, query);
+        const r = await playByQuery(chatKey, query, { background: true });
+        // 后台模式：工具立刻返回，不等 40 秒的点歌流程。介绍句和语音条由插件自己发，
+        // 失败也会自己说，所以这里必须让模型闭嘴，否则它会再补一句「这就放」。
+        if (r?.started) {
+          markAutoDone(chatKey);
+          return { content: '已经接手，后台在放了，发完插件自己会把介绍和语音条发到群里。不要输出任何文字，不要调用 send_message。' };
+        }
+        if (r?.busy) return { content: '这首正在发，别重复发，也不用说话。', isError: true };
+        if (r?.justSent) return { content: `《${r.label}》刚放完，不要重复发；要提就提一句已经放过了。`, isError: true };
         if (r?.cooldown) return { content: `刚点过一首，还有 ${r.seconds} 秒冷却。跟对方说等一会儿，别重复发。`, isError: true };
         if (r?.refused) {
           // 厌烦计数器：到阈值了，机器人傲娇拒发，用口语把「我记着呢」说给对方听。
@@ -1995,13 +2360,14 @@ export function setup(ctx) {
         }
         if (!r?.ok) {
           if (r?.disabled) return { content: '点歌功能在设置里被关掉了（atSong=false）。', isError: true };
+          if (r?.replied) return { content: '插件已经自己把原因发到群里了。不要再输出任何文字，不要再调用 send_message。', isError: true };
           return { content: `没发成：${r?.error || '未知原因'}。跟对方说明一下。`, isError: true };
         }
         markAutoDone(chatKey);
         const moodTail = r?.mood === 'mild' ? '这首刚发过，带点印象地说。' : (r?.mood === 'annoyed' ? '这首今天发好几遍了，语气不耐烦点。' : '');
         return { content: `已全自动发送：${r.label}。${moodTail}不要输出任何文字，不要调用 send_message。` };
       } catch (error) {
-        if (error?.code === 'PAYWALL') return { content: '这首歌 Q音要会员音频，插件还没配会员 Cookie。', isError: true };
+        if (error?.code === 'PAYWALL') return { content: `这首歌 Q音要会员音频。${wallText(cfg())}`, isError: true };
         if (error?.code === 'NO_VKEY') return { content: '这首没取到音频（会员 Cookie 可能过期，或 Q音没版权）。', isError: true };
         return { content: `失败：${String(error?.message ?? error).slice(0, 80)}`, isError: true };
       }
@@ -2017,4 +2383,4 @@ export function setup(ctx) {
 
 export function available() { return true; }
 
-export const internals = { singerLike, flatName, splitSingers, tooShort, tooLong, isShortish, candidatesOf, nameCovers, handleLink, resolveSong, findOnQQ, audioOf, sendVoice, sendRecord, parseLink, splitTitle, scoreSong, pickBest, scanMp3, trimMp3, mp3Duration, pickLink, cookieOf, cfg, descTokens, scoreByDesc, rankByDescription, searchByDescription, pointByDescription, playByQuery, relatedTo, pickByVersion, versionOf, reviewOf, captionOf, onIncoming, normSong, ledgerKey, findLedgerEntry, recordSong, annoyOf, annoyMoodText, songLedger };
+export const internals = { singerLike, flatName, splitSingers, tooShort, tooLong, isShortish, candidatesOf, nameCovers, handleLink, resolveSong, findOnQQ, audioOf, sendVoice, sendRecord, parseLink, splitTitle, scoreSong, pickBest, scanMp3, trimMp3, mp3Duration, pickLink, cookieOf, panelCookieOf, cookieFields, uinOf, hasRefreshToken, diagOf, canRefresh, whyNoRefresh, renewedKeys, withRenewedCookie, wallText, cfg, descTokens, scoreByDesc, rankByDescription, searchByDescription, pointByDescription, playByQuery, relatedTo, pickByVersion, versionOf, reviewOf, captionOf, onIncoming, normSong, ledgerKey, findLedgerEntry, recordSong, annoyOf, annoyMoodText, songLedger };

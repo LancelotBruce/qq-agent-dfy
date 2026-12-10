@@ -1,10 +1,10 @@
 {
   "id": "music-link-voice",
   "name": "音乐链接转语音",
-  "version": "2.7.0",
+  "version": "2.7.4",
   "apiVersion": 1,
   "category": "media",
-  "description": "两条路径：① 群里出现音乐链接，钩子直接转成 QQ 语音条（不花 token）；② 是否在点歌由系统提示词交给模型判断，模型判断后调 music_voice，插件负责认歌 → 认版本 → 没版权直说 → 取音频 → 发语音条，绝不拿近似歌凑数。插件不再用关键词猜意图，也不改写模型输出。付费歌需在设置里填会员 uin 与 key。",
+  "description": "两条路径：① 群里出现音乐链接，钩子直接转成 QQ 语音条（不花 token）；② 是否在点歌由系统提示词交给模型判断，模型判断后调 music_voice，插件负责认歌 → 认版本 → 没版权直说 → 取音频 → 发语音条，绝不拿近似歌凑数。插件不再用关键词猜意图，也不改写模型输出。付费/会员歌要在设置里操作凭据：优先粘**一整行 Cookie**（含 uin、qqmusic_key，最好带 psrf_qqrefresh_token），或用 uin+key 兜底；quality 默认 320，会员票据才拉得到 320k mp3（128 档取到的多是 m4a，超长歌无法按帧裁剪）。撞付费墙时用 Cookie 里的 psrf_qqrefresh_token 被动续一次期（autoRefresh，默认开，10 分钟冷却），续期结果存插件 storage，并记下面板那串 Cookie 的指纹——在面板手动换新 Cookie，旧缓存立刻作废，不会拿旧票据硬试。更新记录：2.7.4（2026-12-10）新增被动自动续期（撞付费墙才续一次、10 分钟冷却、默认开但可关），续期值存 storage 且以面板 Cookie 指纹做防幽灵覆写；日志只打字段名与长度、不出票据明文；Cookie 换成整行粘贴后，旧备份清理掉即可。",
   "author": "本地自建",
   "enabledByDefault": true,
   "permissions": [
@@ -19,6 +19,7 @@
     "qqUin": "",
     "qqKey": "",
     "cookie": "",
+    "autoRefresh": true,
     "quality": "320",
     "maxSeconds": 0,
     "caption": false,
@@ -50,12 +51,17 @@
     "qqKey": {
       "type": "string",
       "label": "QQ音乐会员 qqmusic_key",
-      "description": "网页版 y.qq.com 登录后的 qqmusic_key Cookie 值。和 uin 成对使用；过期就换一条（一般在浏览器里重新登录即可拿到）。"
+      "description": "网页版 y.qq.com 登录后的 qqmusic_key Cookie 值。和 uin 成对使用；过期就换一条（一般在浏览器里重新登录即可拿到）。这条只是手拼票据，不含 psrf_qqrefresh_token，所以配它无法自动续期——想要撞墙自动续，请改用下面「整条 Cookie」。"
     },
     "cookie": {
       "type": "string",
-      "label": "整条 Cookie（可选）",
-      "description": "填了就忽略上面两项，直接整条带上。适合一次贴 uin=o...; qqmusic_key=...; qm_keyst=... 这种完整串。"
+      "label": "整条 Cookie（可选，推荐）",
+      "description": "填了就忽略上面两项，直接整条带上。推荐用 QQ 扫码登录 y.qq.com 后 F12 复制整行 Cookie，里面带 psrf_qqrefresh_token；带着它插件才具备「撞墙自动续期」的前提。生效优先级：storage 里续期过的整条 Cookie > 这里手填的 > 上面 uin+key。也就是说面板可能显示旧串，而实际生效的是插件写进 storage 的新票据，属正常现象。"
+    },
+    "autoRefresh": {
+      "type": "boolean",
+      "label": "撞墙自动续期（被动）",
+      "description": "默认开启。只在取音频撞墙（会员歌只给会员版 / 一条直链都没拿到）且 Cookie 里确实有 psrf_qqrefresh_token 时才出网换新票据，单次最多试一次、10 分钟内不重复；没有令牌时一个请求都不发，只打诊断日志。"
     },
     "quality": {
       "type": "enum",
@@ -64,7 +70,7 @@
         "128"
       ],
       "label": "音质",
-      "description": "320=优先 M500 320k mp3（会员才给付费歌）；128=优先 C400 128k m4a。语音条最终会被转成 silk，320k 主要影响听感与体积。"
+      "description": "320=优先 M500 320k mp3（会员才给付费歌）；128=优先 C400 128k m4a。拿不到 mp3 会自动回落 m4a，而 m4a 只能整首发、不能按帧裁剪，所以正常情况下应尽量让 320 走得通。语音条最终会被转成 silk，320k 主要影响听感与体积。"
     },
     "maxSeconds": {
       "type": "number",

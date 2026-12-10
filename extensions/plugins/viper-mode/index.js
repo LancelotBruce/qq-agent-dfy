@@ -13,8 +13,9 @@
  *   3. 有刹车。任何人对它说「停」「别怼了」就单独对他收火；到期自动关闭；
  *      主人可配「不主动开火」。
  *
- * 钩子里不发消息、不发网络请求（宿主硬约束）：确认语由模型自己说，
- * 我们只负责改状态和改提示词。
+ * 钩子里不发网络请求。1.2.2 起关闭确认可以直发（钩子上下文的 send + qq.send 权限），
+ * 但有去重条件：关闭后 3 秒内如果模型被叫醒并注入了指令，说明它会自己说，就不补发。
+ * 越权开启的拒绝语仍然借模型嘴说 —— 那条要解释「只有主人能开」，硬编码不如模型说得自然。
  */
 
 import fs from 'node:fs';
@@ -28,7 +29,13 @@ const PLUGIN_ID = 'viper-mode';
 const MARK = '【毒蛇模式】';
 const DENY_MARK = '【毒蛇模式·非主人】';
 const CLOSE_MARK = '【毒蛇模式·收火】';
+const CALM_MARK = '【毒蛇模式·本轮收火】';
 const RECENT_KEEP = 40;
+// 关闭后多久判断「模型没接这轮」。注入发生在调模型之前，所以 3 秒足够分辨。
+const ACK_DELAY_MS = 3000;
+// 本轮标记的有效期：before-context 写完，到 before-llm-messages 消费，中间只隔一次组装。
+const ROUND_KEEP_MS = 60 * 1000;
+const ACK_LINES = ['行，收工了。', '好，收了。', '行，正常说话。', '收工。'];
 
 // 跨插件进度约定：插件写 <DATA_DIR>/plugin-progress/<id>.json，进度条面板扫这个目录聚合。
 // 这里只为让面板左栏看得见毒蛇此刻的状态，写失败不影响主体。
@@ -91,6 +98,10 @@ function getState() {
     close: base.close && typeof base.close === 'object' ? base.close : {},
     recent: Array.isArray(base.recent) ? base.recent : [],
     stats: base.stats && typeof base.stats === 'object' && !Array.isArray(base.stats) ? base.stats : {},
+    // 本轮桥接标记：before-context 写、before-llm-messages 读，一轮一个。
+    round: base.round && typeof base.round === 'object' && !Array.isArray(base.round) ? base.round : {},
+    // 注入序号：关闭后 3 秒拿它判断模型有没有被叫醒（变了＝这轮有人接）。
+    tick: Math.max(0, Number(base.tick) || 0),
   };
   return cache;
 }
@@ -113,10 +124,12 @@ function statsOf(now = Date.now()) {
   const s = getState();
   const day = dayKey(now);
   const row = s.stats && typeof s.stats === 'object' ? s.stats : {};
-  if (row.day !== day) return { day, inject: 0, blocked: 0, open: 0, close: 0 };
+  if (row.day !== day) return { day, inject: 0, calm: 0, blocked: 0, open: 0, close: 0 };
   return {
     day,
     inject: Math.max(0, Number(row.inject) || 0),
+    // 降级轮数：本轮注入了反向指令（收火保护），不算毒舌注入。
+    calm: Math.max(0, Number(row.calm) || 0),
     blocked: Math.max(0, Number(row.blocked) || 0),
     open: Math.max(0, Number(row.open) || 0),
     close: Math.max(0, Number(row.close) || 0),
@@ -345,6 +358,46 @@ function closeMode(chatKey, senderId) {
   return true;
 }
 
+/**
+ * 关闭确认的直发兜底（1.2.2）。
+ * 「关闭毒蛇模式」常常没 @ 机器人，模型不会被叫醒，close 标记就白挂 60 秒、群里没人知道已经关了。
+ * 判据是「3 秒内这一轮有没有发生注入」：注入发生在调模型之前，
+ * 模型只要接了这轮，tick 必然已经变了 —— 此时交给模型自己说，避免两条确认语撞车。
+ */
+function scheduleCloseAck(context, chatKey, baseTick) {
+  const timer = setTimeout(() => {
+    try {
+      const s = getState();
+      if (s.tick !== baseTick) return; // 模型被叫醒了，它会自己回
+      // close 标记被消费掉，说明这轮已经注入过确认语（模型会说），也不补发。
+      if (!s.close?.[chatKey]) return;
+      if (modeOf(chatKey)) return; // 3 秒内又被开回来，别多嘴
+      const line = ACK_LINES[Math.floor(Math.random() * ACK_LINES.length)];
+      // 必须走 ctx.send（插件级通道，只受插件自身生命周期约束）。
+      // 钩子上下文里的 send.sendTextBatch 绑的是这一轮钩子的 AbortSignal，
+      // 钩子一返回宿主就 abort，3 秒后调用必抛「插件回调已结束」。
+      const pluginSend = ctxRef?.send;
+      if (typeof pluginSend === 'function') {
+        Promise.resolve(pluginSend(chatKey, [{ type: 'text', text: line }])).catch((error) => {
+          logWarn(`关闭确认直发失败：${error?.message ?? error}`);
+        });
+        logInfo(`${chatKey} 关闭确认已直发`);
+        return;
+      }
+      const send = context?.send;
+      if (!send || typeof send.sendTextBatch !== 'function') return;
+      Promise.resolve(send.sendTextBatch(chatKey, [line])).catch((error) => {
+        logWarn(`关闭确认直发失败：${error?.message ?? error}`);
+      });
+      logInfo(`${chatKey} 关闭确认已直发（钩子通道）`);
+    } catch (error) {
+      logWarn(`关闭确认直发异常：${error?.message ?? error}`);
+    }
+  }, ACK_DELAY_MS);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  return timer;
+}
+
 // ---------- 语料抽样 ----------
 
 function pickSamples(count, cfg) {
@@ -412,6 +465,20 @@ function buildCloseDirective() {
   return [
     `${CLOSE_MARK} 毒蛇模式刚刚关闭。`,
     '用正常语气回一句确认，别延续刚才的刻薄腔，也别提"模式"这个词。',
+  ].join('\n');
+}
+
+/**
+ * 整轮降级：本轮说话的人已经按过刹车。
+ * 这里必须给一条**反向**指令，不能什么都不注入 —— 历史里全是毒舌示范，
+ * 没有新指令覆盖时模型会顺着惯性继续刺（2026-12-10 判定）。
+ */
+function buildCalmDirective(mutedIds = []) {
+  const who = mutedIds.length ? `（${mutedIds.map((id) => `QQ:${id}`).join('、')}）` : '';
+  return [
+    `${CALM_MARK} 这一轮说话的人${who}已经按过刹车，本轮不许毒舌。`,
+    '用平常语气正常回，正常回答、正常接话，一句刺都不要，也别提模式。',
+    '模式对别人还开着，但这一轮不是他。',
   ].join('\n');
 }
 
@@ -522,7 +589,9 @@ function onIncoming(payload = {}) {
       closeMode(chatKey, senderId);
       const s = getState();
       s.close[chatKey] = { at: Date.now(), by: senderId };
+      const baseTick = s.tick;
       saveState();
+      scheduleCloseAck(payload, chatKey, baseTick);
     }
   } catch (error) {
     logWarn(`入站判定失败：${error?.message ?? error}`);
@@ -553,6 +622,49 @@ function validateFlags(payload = {}) {
   }
 }
 
+/**
+ * 本轮桥接（1.2.2）。
+ * before-llm-messages 的载荷里没有 triggerEntries（plugin-loader.js:1157 只放行 messages），
+ * 所以「这一轮是谁说的话」只能在这一步定下来，写成一次性标记，交给下一阶段消费。
+ * 规则：本轮 batch 里全是收火的人 → 整轮降级；只要有一个没被收火的人 → 维持毒舌。
+ */
+function bridgeRound(payload = {}) {
+  try {
+    const cfg = settings();
+    if (cfg.enabled === false) return;
+    const chatKey = String(payload.chatKey ?? '');
+    const entries = Array.isArray(payload.triggerEntries) ? payload.triggerEntries : null;
+    if (!chatKey || !entries || !entries.length) return;
+    const s = getState();
+    if (!modeOf(chatKey)) {
+      if (s.round[chatKey]) { delete s.round[chatKey]; saveState(); }
+      return;
+    }
+    const senders = [...new Set(entries.map((entry) => String(entry?.senderId ?? '')).filter(Boolean))];
+    if (!senders.length) return;
+    const muted = senders.filter((id) => isMuted(chatKey, id));
+    if (!muted.length) {
+      if (s.round[chatKey]) { delete s.round[chatKey]; saveState(); }
+      return;
+    }
+    s.round[chatKey] = {
+      sid: String(payload.session?.id ?? ''),
+      calm: muted.length === senders.length,
+      muted,
+      at: Date.now(),
+    };
+    saveState();
+  } catch (error) {
+    logWarn(`本轮桥接失败：${error?.message ?? error}`);
+  }
+}
+
+/** before-context 只有一个入口：先校验一次性标记，再做本轮桥接。 */
+function onContext(payload = {}) {
+  validateFlags(payload);
+  bridgeRound(payload);
+}
+
 /** 每轮注入：模式开着就挂指令，非主人尝试开启就挂拒绝语。 */
 function onLlmMessages(payload = {}) {
   try {
@@ -563,10 +675,31 @@ function onLlmMessages(payload = {}) {
     if (!Array.isArray(messages) || !messages.length || !chatKey) return;
 
     if (modeOf(chatKey)) {
+      const s = getState();
+      const round = s.round?.[chatKey];
+      const fresh = Boolean(round) && Date.now() - Number(round.at ?? 0) <= ROUND_KEEP_MS;
+      const sameSession = !round?.sid || !payload.session?.id || String(payload.session.id) === String(round.sid);
+      // 本轮说话的人已经按过刹车 → 不注入毒舌指令，改注入反向指令。
+      // 不能「什么都不注入」：历史里全是毒舌示范，没有新指令覆盖就会顺着惯性继续刺。
+      if (fresh && round.calm === true && sameSession) {
+        delete s.round[chatKey];
+        const ok = appendToLastUser(messages, buildCalmDirective(round.muted ?? []), CALM_MARK);
+        dropFlag('close', chatKey);
+        if (ok) {
+          s.tick += 1;
+          bumpStat('calm');
+        }
+        saveState();
+        writeProgress();
+        if (ok && cfg.verbose === true) logInfo(`${chatKey} 本轮降级（${(round.muted ?? []).join(',')} 已收火）`);
+        return;
+      }
+      if (round) { delete s.round[chatKey]; saveState(); }
       const directive = buildDirective(chatKey, cfg);
       const ok = appendToLastUser(messages, directive, MARK);
       dropFlag('close', chatKey);
       if (ok) {
+        s.tick += 1;
         bumpStat('inject');
         saveState();
         writeProgress();
@@ -648,21 +781,14 @@ function hitAttacks(text) {
   return HUMAN_ATTACK_PATTERNS.filter((re) => re.test(masked));
 }
 
-/** 命中红线的句子整句删掉；全删光就用中性收尾顶上。 */
+/**
+ * 命中红线就整条替换成中性收尾，不再按句删。
+ * 1.2.1 是删掉命中的那一句、剩下的拼起来，实测会硬接：第 1 句和第 3 句直接贴在一起，
+ * 代词失去指代、列表序号跳号。护栏该做的是「宁短勿碎」，不是尽量保内容。
+ */
 function scrub(text, hits, attacks = []) {
-  if (!hits.length && !attacks.length) return String(text ?? '');
-  const sentences = String(text ?? '').split(/(?<=[。！？!?\n~～])/u);
-  const kept = [];
-  for (const sentence of sentences) {
-    if (!sentence.trim()) continue;
-    const masked = maskQuotes(sentence);
-    const lower = masked.toLowerCase();
-    if (hits.some((w) => lower.includes(String(w).toLowerCase()))) continue;
-    if (attacks.some((re) => (re instanceof RegExp ? re : new RegExp(re)).test(masked))) continue;
-    kept.push(sentence);
-  }
-  const out = kept.join('').trim();
-  if (out) return out;
+  const body = String(text ?? '');
+  if (!hits.length && !attacks.length) return body;
   return FALLBACK_LINES[Math.floor(Math.random() * FALLBACK_LINES.length)];
 }
 
@@ -756,7 +882,7 @@ function registerConsoleTools(ctx) {
 
 export const hooks = {
   'before-incoming': onIncoming,
-  'before-context': validateFlags,
+  'before-context': onContext,
   'before-llm-messages': onLlmMessages,
   'after-response': onResponse,
 };
@@ -776,7 +902,8 @@ export function setup(ctx) {
 /** 自测用：不启插件也能把三段逻辑单独跑一遍。 */
 export const internals = {
   compact, stripName, detectAction, isStop, modeOf, openMode, closeMode, muteFor, mutedIds,
-  buildDirective, buildDenyDirective, buildCloseDirective, pickSamples, validateFlags,
+  buildDirective, buildDenyDirective, buildCloseDirective, buildCalmDirective, pickSamples,
+  validateFlags, bridgeRound, onContext, scheduleCloseAck,
   hitWords, hitAttacks, scrub, onIncoming, onLlmMessages, onResponse, getState, settings,
   snapshot, writeProgress, control, statsOf, dayKey,
 };

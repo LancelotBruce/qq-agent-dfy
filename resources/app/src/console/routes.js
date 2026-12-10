@@ -12,7 +12,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { serializeChat, serializeSessionDetail, serializeSessionSummary, serializeSkill, serializeStatus } from './serializers.js';
 import { deepMerge, sanitizeConfigForApi } from '../kernel/config.js';
-import { buildSystemPrompt, ownerIdsOf } from '../kernel/prompt.js';
+import { buildSystemPrompt, ownerIdsOf, systemPromptAudit } from '../kernel/prompt.js';
+import { promptUsageSnapshot } from '../kernel/prompt-usage.js';
+import { clipSnapshot as toolClipSnapshot } from '../kernel/agent-runner.js';
 import { createCompositionLifecycle } from '../kernel/composition-lifecycle.js';
 import { createModelNameResolver, providerDisplayName } from '../kernel/model-names.js';
 import { safeFetch } from '../kernel/safe-fetch.js';
@@ -595,7 +597,13 @@ export function registerConsoleRoutes(http, deps) {
     const replyStats = safe(() => deps.replyStats?.snapshot?.() ?? null, null);
     // 未完成清单第 6 项（2026-12-08）：SDK live() 指纹失效计数（进程级，重启归零，与 uptimeMs 同语义）。
     const sdkFingerprintStale = safe(() => deps.sdk?.fingerprintStaleSnapshot?.() ?? null, null);
-    return { ok: true, version, dataDir, uptimeMs: Date.now() - startedAt, onebot: ob, orchestrator: { paused: !!orch.paused, running: orch.running ?? [], waiting: orch.waiting ?? [], consolidating: orch.consolidating ?? false, proactive: orch.proactive ?? null }, usage: { tokens: usage.totalTokens ?? 0, runs: usage.runs ?? 0, search: usage.webSearchCount ?? 0, ...usage }, cost, cacheHitRate: todayPrompt ? Math.min(1, todayCached / todayPrompt) : 0, plugins, ...(replyStats ? { replyStats } : {}), ...(sdkFingerprintStale ? { sdkFingerprintStale } : {}), ...(reset ? { reset } : {}) };
+    // 未完成清单第 10.3 项（2026-12-09）：钩子降级可见化（进程级计数，重启归零，与 uptimeMs 同语义）。
+    const hookDegradeStats = safe(() => deps.hookDegradeSnapshot?.() ?? null, null);
+    // 第十章 10.2 ④（2026-12-09）：上下文用量分布（进程级，重启归零，与 uptimeMs 同语义）。
+    const promptUsage = safe(() => promptUsageSnapshot(), null);
+  // 12-04 P0-2 配套（2026-12-10）：工具结果裁剪计数（进程级，重启归零）。
+  const toolClip = safe(() => toolClipSnapshot(), null);
+    return { ok: true, version, dataDir, uptimeMs: Date.now() - startedAt, onebot: ob, orchestrator: { paused: !!orch.paused, running: orch.running ?? [], waiting: orch.waiting ?? [], consolidating: orch.consolidating ?? false, proactive: orch.proactive ?? null }, usage: { tokens: usage.totalTokens ?? 0, runs: usage.runs ?? 0, search: usage.webSearchCount ?? 0, ...usage }, cost, cacheHitRate: todayPrompt ? Math.min(1, todayCached / todayPrompt) : 0, plugins, ...(replyStats ? { replyStats } : {}), ...(sdkFingerprintStale ? { sdkFingerprintStale } : {}), ...(hookDegradeStats ? { hookDegradeStats } : {}), ...(promptUsage ? { promptUsage } : {}), ...(toolClip ? { toolClip } : {}), ...(reset ? { reset } : {}) };
   });
   http.route('GET', '/api/usage/stats', async ({ query }) => { const range = query.range ?? query.days ?? '7'; const {stats}=await withUsageChatNames(usageRows(sessions, range, dataDir, cfg(), routeDeps)); return { ok: true, range: String(range), ...stats }; });
   http.route('GET', '/api/usage/breakdown', async ({ query }) => {
@@ -904,7 +912,10 @@ export function registerConsoleRoutes(http, deps) {
     const skillSections = await loader?.promptSections?.() ?? [];
     const systemPromptFor = deps.components?.['core.prompt.system'] ?? buildSystemPrompt;
     const systemPrompt = await systemPromptFor({ lifecycle: deps.lifecycle, cfg: current, skillSections, extraSections: [], ownerIds: ownerIdsOf(current) });
-    return { systemPrompt, tools };
+    // 分块审计（2026-12-09 P1-①）：观测用，调用后立即取，不参与任何判定。
+    let systemPromptSections = null;
+    try { systemPromptSections = systemPromptAudit?.() ?? null; } catch { systemPromptSections = null; }
+    return { systemPrompt, systemPromptSections, tools };
   });
   function applyConfigPatch(body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) bad('配置必须是对象');

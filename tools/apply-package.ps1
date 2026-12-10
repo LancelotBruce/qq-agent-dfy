@@ -11,7 +11,7 @@
   默认只做 dry-run；加 -Apply 才真正复制和移动。
 
 .EXAMPLE
-  pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-dfy-0.5.4-extensions-20261204.zip -Target D:\QQAgent
+  pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-dfy-0.5.5-beta-extensions-20261210.zip -Target D:\QQAgent
 
 .EXAMPLE
   pwsh tools/apply-package.ps1 -Package .\release-split\plugins\QQAgent-dfy-plugin-ai-flavor-1.0.4-20261203.zip -Target D:\QQAgent -Apply

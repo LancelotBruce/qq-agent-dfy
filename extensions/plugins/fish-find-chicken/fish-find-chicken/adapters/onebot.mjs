@@ -31,7 +31,16 @@ import {
   // 以及丢掉「相似度不够」的画作号（dropWeakArtwork）。这里把它们接回来。
   createSearchFn,
   inferAccounts,
-  dropWeakArtwork
+  dropWeakArtwork,
+  // 缓存三件：源码里早就写好，但适配层一次都没调用过（2026-12-10 核对：全仓库 0 处调用）。
+  // 同一张图（字节哈希一致）30 天内直接复用上次的文案，不再打外网。
+  cacheKeyFor,
+  cacheGet,
+  cachePut,
+  // 配额两件：源码里同样是写好但零调用。接上之后才有「每人每天 / 全站每天」的天花板，
+  // 光靠 30 秒冷却挡不住脚本循环刷爆代理流量。
+  quotaOk,
+  chargeQuota
 } from '../src/fish-find-chicken.js';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -61,6 +70,36 @@ async function publicImageUrl(bytes, mimeType) {
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+// 缓存放数据目录（宿主会传 cacheFile 过来）；没传就落在插件目录，保证 CLI 单独跑也能用。
+// 只存最终文案，一条约 600 字节，500 条封顶 —— 不要把整个候选池写进去。
+function readCache(file) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch { return {}; }
+}
+function writeCache(file, entries) {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(entries));
+  } catch { /* 缓存写不进去不影响发结果 */ }
+}
+
+// 配额状态：{ last: { "group:123|456": ts }, day: { user: { "456": {day,count} }, global: {day,count} } }
+// 按北京时间分天（quotaOk 内部处理），跨重启要留着，所以落盘而不是放内存。
+function readQuota(file) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch { return {}; }
+}
+function writeQuota(file, state) {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(state));
+  } catch { /* 写不进去就当这轮不计数，别因为写盘失败把查询挡了 */ }
+}
+
 const DEFAULTS = {
   enabled: true,
   engines: ['lens', 'saucenao', 'tracemoe'],
@@ -76,7 +115,12 @@ const DEFAULTS = {
   // 原版允许「/鱼鱼找鸡 <任意本地路径>」——群成员可借此把机器人所在机器的任意文件
   // 上传到搜索引擎（任意文件读取+外传、文件存在性探针），故默认关闭，仅管理员
   // 可自行在 config.json 里指定一个白名单目录放开。
-  localPathRoot: ''
+  localPathRoot: '',
+  // 每天的天花板。30 秒冷却挡得住手点，挡不住脚本循环 —— 反查要吃代理流量，
+  // 谷歌风控也是按 IP 记的，打爆了整台机器都用不了。50 / 500 对正常群聊宽松得离谱，
+  // 只有真被刷的时候才会碰到。设 0 表示不限。
+  perUserDay: 50,
+  globalDay: 500
 };
 
 function loadConfig(overrides = {}) {
@@ -146,7 +190,7 @@ const lastUse = new Map();
  * 处理一条消息里的 /鱼鱼找鸡。
  * @returns {Promise<{handled: boolean}>} handled=false 表示不归我管。
  */
-export async function handleFishCommand({ text, key, event = null, onebot, config = {}, onLog = null }) {
+export async function handleFishCommand({ text, key, event = null, onebot, config = {}, onLog = null, cacheFile = null, quotaFile = null }) {
   const cfg = loadConfig(config);
   const raw = String(text ?? '').trim();
   // 命令可能带「[引用 xx：…]」前缀（QQ 引用渲染），所以不锚定开头；
@@ -193,27 +237,51 @@ export async function handleFishCommand({ text, key, event = null, onebot, confi
     return { handled: true };
   }
 
-  if (cfg.ackText !== false) await sendText(onebot, key, typeof cfg.ackText === 'string' && cfg.ackText.trim() ? cfg.ackText : '收到，开始找鸡');
-
-  // yandex 这类「按 URL 搜」的引擎要先拿到公网直链；上传失败不影响直连引擎。
-  // 只有拿公网地址去搜的引擎需要它 —— baidu 是自己上传本地文件，不吃 URL。
-  let publicUrl = '';
-  const NEEDS_URL = ['yandex', 'bing', 'google'];
-  if (Array.isArray(cfg.engines) && cfg.engines.some((id) => NEEDS_URL.includes(id))) {
-    try {
-      publicUrl = await publicImageUrl(image.bytes, image.mimeType);
-    } catch (error) {
-      console.warn('[鱼鱼找鸡] 图床上传失败，按 URL 的引擎本次跳过：', error?.message ?? error);
+  // 缓存命中就不打外网了：同一张图被群里反复引用很常见，命中后直接复用上次的整段文案。
+  // 放在 ack 之前 —— 命中的轮次连「收到，开始找鸡」都不用发，直接出结果。
+  const cachePath = cacheFile || path.join(PLUGIN_ROOT, 'cache.json');
+  let cacheKey = '';
+  let cache = {};
+  try {
+    cache = readCache(cachePath);
+    cacheKey = cacheKeyFor(image.bytes);
+    const hit = cacheGet(cache, cacheKey);
+    if (typeof hit === 'string' && hit.trim()) {
+      if (onLog) onLog('[鱼鱼找鸡] 缓存命中，本次不打外网');
+      await sendText(onebot, key, hit.replace('🎯 鱼鱼找鸡结果', '🎯 鱼鱼找鸡结果（缓存）'));
+      return { handled: true };
     }
+  } catch { /* 缓存出错就当没开 */ }
+
+  // 日配额：缓存命中已经先 return 了，这里管的是「真要打外网」的那一批。
+  // 冷却（cdMs）交给上面的 lastUse 管，这里不再叠一层，免得提示文案互相打架。
+  const quotaPath = quotaFile || path.join(PLUGIN_ROOT, 'quota.json');
+  const quotaState = readQuota(quotaPath);
+  const quotaSubject = { key: who, userId: event?.user_id ?? '' };
+  const gate = quotaOk(quotaState, quotaSubject, {
+    perUserDay: Number(cfg.perUserDay ?? 50),
+    globalDay: Number(cfg.globalDay ?? 500),
+    cdMs: 0
+  });
+  if (!gate.ok) {
+    await sendText(onebot, key, gate.reason);
+    return { handled: true };
   }
-  // 传不上去就别让 Yandex 去开一个空的 ?url= 页面 —— 实测那样会卡在
-  // Page.navigate 上直到 25 秒 CDP 超时，把整轮拖死（2026-12-02 litterbox 500）。
-  const runEngines = publicUrl
-    ? cfg.engines
-    : (Array.isArray(cfg.engines) ? cfg.engines.filter((id) => !NEEDS_URL.includes(id)) : cfg.engines);
-  if (Array.isArray(cfg.engines) && Array.isArray(runEngines) && cfg.engines.length !== runEngines.length) {
-    console.warn('[鱼鱼找鸡] 没有公网直链，yandex/bing/google 本次跳过');
-  }
+
+  if (cfg.ackText !== false) await sendText(onebot, key, typeof cfg.ackText === 'string' && cfg.ackText.trim() ? cfg.ackText : '收到，开始找鸡');
+  // 真要出网了才记账：查完失败也算用掉一次（外网额度已经消耗掉了）
+  writeQuota(quotaPath, chargeQuota(quotaState, quotaSubject));
+
+  // 图床改成「要用时再传」：lens 吃的是本地字节，而 lens 一旦认出账号，yandex/bing/google
+  // 会被引擎层那条短路直接跳过 —— 提前上传等于白付 1–2 秒网络和一次失败风险（实测 1.5–2s）。
+  // 这里只交一个懒加载函数，由引擎层在真要跑 URL 类引擎时回调一次；失败就当没有直链。
+  let uploadTried = false;
+  const publicUrlProvider = async () => {
+    if (uploadTried) return '';
+    uploadTried = true;
+    return publicImageUrl(image.bytes, image.mimeType);
+  };
+  const runEngines = cfg.engines;
 
   const log = (line) => {
     try { console.warn(String(line)); } catch { /* 控制台不可用就算了 */ }
@@ -224,10 +292,19 @@ export async function handleFishCommand({ text, key, event = null, onebot, confi
     timeoutMs: cfg.timeoutMs,
     proxy: cfg.proxy || '',
     browserExe: cfg.browserExe || '',
-    publicUrl,
+    publicUrlProvider,
     onLog: log
   });
-  const accounts = extractAccounts(result.candidates, { max: cfg.maxAccounts, strictNames: cfg.strictConsensus !== false });
+  // Lens 是唯一稳定认出「谁发的」的引擎。它没跑成（风控熔断 / 谷歌不通）时只剩兜底引擎，
+  // 而兜底引擎会把「同角色另一个 coser」的帖子一并交回来 —— 判据层这时要切严格降级。
+  const lensWanted = Array.isArray(runEngines) && runEngines.includes('lens');
+  const lensOk = !lensWanted || result.enginesUsed.includes('lens');
+  const accounts = extractAccounts(result.candidates, {
+    max: cfg.maxAccounts,
+    strictNames: cfg.strictConsensus !== false,
+    lensOk
+  });
+  if (!lensOk) log('[鱼鱼找鸡] 主引擎本轮没成功，判据切严格降级：只认原图命中或直达证据');
 
   // 第二层（原作者的思路）：已经认出这个人了，就拿名字去站内搜索，把推特/微博/B站 的号补齐。
   // 反查图只能命中「这张图被谁发过」，找不到「这个人还有哪些号」，这一层补的就是这个缺口。
@@ -255,6 +332,11 @@ export async function handleFishCommand({ text, key, event = null, onebot, confi
     failures: result.failures,
     artworkDropped: artwork.dropped
   });
+
+  // 只存成品文案：候选池有多达 90 条，整包写进去一条就可能几十 KB。
+  try {
+    if (cacheKey) writeCache(cachePath, cachePut(cache, cacheKey, text2));
+  } catch { /* 写缓存失败不影响发结果 */ }
 
   // 有账号、又有「已找到」图：图+文一条发出去（一条比两条稳）。
   if (artwork.accounts.length && cfg.foundImage && fs.existsSync(cfg.foundImage)) {

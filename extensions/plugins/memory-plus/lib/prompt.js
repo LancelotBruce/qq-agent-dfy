@@ -25,6 +25,73 @@ const HEADER = '【记忆】';
 const NOOP_APPT = () => false;
 const NOOP_META = () => null;
 
+// ── 旧话自称归一（2026-12-10）────────────────────────────────────────
+// 2026-12-04 事故：蓝澜照抄另一台机器人的句式，一条一条开始用「孤」自称。写盘侧（玩梗降级 /
+// 自称归属 / 整句丢弃）只能挡住新料，**历史里自己说过的「孤」仍会当 few-shot 示范**，
+// 上下文示范的权重远比人设里的一句禁令高。所以在渲染层做一次瞬时归一转写：
+//   · 只改机器人自己历史发言里的自称 → 「我」
+//   · 群友的「孤」原样保留（那是另一台机器人或别人自己的词，改了就是把别人的话改坏）
+//   · 只改内存里的本轮提示词，磁盘存档一个字节不动
+// 千分注意：替换必须**确定性**（同一句话每轮渲染出同样文本），否则前缀缓存每轮都miss。
+// 负向断言保护正常词汇：孤独/孤儿/孤军/孤岛/孤僻/孤勇/孤胆/孤芳/孤零零…
+const SELF_NORM_RE = /孤(?![独立儿军岛僻苦高陋傲注身影品单寂胆芳勇零鸿])|朕|本王/g;
+// 自己发言在提示词里的长相：[行12] [12-10 05:13] #900002 我(蓝澜,QQ:1000000000)：正文
+const SELF_SPEAKER_RE = /^(?:\[行[^\]\n]*\]\s*)?(?:\[[^\]\n]*\]\s*)?(?:#-?\d+\s*)?我(?:\([^)）]*\))?：/;
+// 自己的发言也可能出现在别人的引用块里：[引用 我(蓝澜,QQ:...)：正文 #900002]
+const SELF_QUOTE_RE = /(\[引用\s*我(?:\([^)）]*\))?：)([^\]\n]*?)(\s*(?:#-?\d+)?\])/g;
+// 本轮对象定位里的自引：我（旧话，里面的自称别沿用）「正文」
+const LOCATE_QUOTE_RE = /(我（旧话，里面的自称别沿用）「)([^」\n]*)」/g;
+// 记忆段里若真出现「- 我：/ - 蓝澜：」这种本人段，也一并归一（别人的段一个字不碰）
+const MEM_SELF_LINE_RE = /^((?:\s*[-·•]\s*)?(?:我|蓝澜|望潮)[：:])/;
+const NORM_NOTE_ANCHOR = '回复正文里不要输出 # 和那串数字。';
+const NORM_NOTE = '\n自称归一：你自己历史发言里的其他自称已统一显示为「我」，照「我」说，不要顺着旧句式学。';
+
+function normText(text, counter) {
+  const s = String(text ?? '');
+  if (!s) return s;
+  SELF_NORM_RE.lastIndex = 0;
+  if (!SELF_NORM_RE.test(s)) { SELF_NORM_RE.lastIndex = 0; return s; }
+  SELF_NORM_RE.lastIndex = 0;
+  counter.hits += 1;
+  return s.replace(SELF_NORM_RE, '我');
+}
+
+/** 把本轮提示词里"机器人自己"的历史自称改写成「我」。返回 {text, hits}。 */
+export function normalizeSelfSpeech(input) {
+  const counter = { hits: 0 };
+  let text = String(input ?? '');
+  if (!text) return { text, hits: 0 };
+
+  // ① 别人引用我的旧话
+  text = text.replace(SELF_QUOTE_RE, (whole, head, body, tail) => `${head}${normText(body, counter)}${tail}`);
+  // ② 对象定位里的自引
+  text = text.replace(LOCATE_QUOTE_RE, (whole, head, body) => `${head}${normText(body, counter)}」`);
+
+  // ③ 逐行：说话人是我 → 归一正文（行首的引用块已在 ① 处理过，这里跳过它）
+  const lines = text.split('\n').map((line) => {
+    const m = SELF_SPEAKER_RE.exec(line);
+    if (!m) {
+      const mm = MEM_SELF_LINE_RE.exec(line);
+      if (!mm) return line;
+      return mm[1] + normText(line.slice(mm[1].length), counter);
+    }
+    const head = m[0];
+    let body = line.slice(head.length);
+    if (body.startsWith('[引用 ')) {
+      const end = body.indexOf('] ');
+      if (end > 0) return head + body.slice(0, end + 2) + normText(body.slice(end + 2), counter);
+    }
+    return head + normText(body, counter);
+  });
+  text = lines.join('\n');
+
+  // ④ 加一句固定说明（幂等；每轮文本一致，不会打穿前缀缓存）
+  if (text.includes(NORM_NOTE_ANCHOR) && !text.includes('自称归一：')) {
+    text = text.replace(NORM_NOTE_ANCHOR, NORM_NOTE_ANCHOR + NORM_NOTE);
+  }
+  return { text, hits: counter.hits };
+}
+
 // ── 同人短期条目的近义合并（MMR 的无向量近似）────────────────────────
 // 目的：一个人只有 4 个名额，如果两条在讲同一件事（"答应辰时唤某用户起身" / "约定辰时唤某用户起身"），
 //      等于白丢一个名额。用 4-gram 重合度判断是否同一件事，重合 ≥0.5 只保留信息更全的一条。

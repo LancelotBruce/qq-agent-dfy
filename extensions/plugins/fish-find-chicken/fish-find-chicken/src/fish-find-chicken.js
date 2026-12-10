@@ -194,9 +194,38 @@ const BROWSER_ENGINES = new Set(['yandex', 'bing', 'baidu', 'google']);
 let lensBlockedUntil = 0;
 const LENS_COOLDOWN_MS = 10 * 60 * 1000;
 
+/** Lens 是否正处在风控冷却里。给回话层用：冷却期只剩兜底引擎时得提前跟群友讲一声。 */
+export function lensCoolingDown(now = Date.now()) {
+  return now < lensBlockedUntil;
+}
+
+// 浏览器只有一台（模块级单例：一个 Edge 进程、一个 page）。
+// 插件自己的冷却按「群 + 用户」算，挡不住两个群同时发指令；真并发进来时两轮搜索
+// 会抢同一个 page —— A 刚 Page.navigate，B 又把它导走，两边读到的都是对方的 DOM。
+// 所以浏览器引擎排一条全局队列严格串行：多花几秒排队，好过整轮结果串味或 CDP 崩溃。
+let browserQueue = Promise.resolve();
+let browserPending = 0;
+
+function withBrowserLock(task, onLog) {
+  browserPending += 1;
+  if (browserPending > 1 && typeof onLog === 'function') {
+    onLog(`[鱼鱼找鸡] 浏览器被占用，本轮排队（前面还有 ${browserPending - 1} 个）`);
+  }
+  const run = browserQueue.then(task, task);
+  browserQueue = run.then(
+    () => { browserPending -= 1; },
+    () => { browserPending -= 1; }
+  );
+  return run;
+}
+
 // 3：新增 Google Lens 渠道。缓存 key 里带版本号，升版本等于让旧缓存（只查 SauceNAO 的结果）
 // 全部失效 —— 否则同一张图会一直吃老结果，看起来「改了跟没改一样」。
-export const ENGINES_VERSION = 3;
+// 4：判据改成「无强证据时报相邻两条候选」、补 threads / tiktok / 小红书账号识别。
+//    规则变了，旧缓存里的成品文案是按老规则算的（只报一条），必须一并作废。
+// 5：Lens 失败时严格降级（lensOk）、超大图先压再查。这两项都会改变同一张图的产出，
+//    且第一次真实链路回归要看到新逻辑真的跑到，不能吃 1.4.4 时代的老文案，故再作废一次。
+export const ENGINES_VERSION = 5;
 
 // ── 小工具 ────────────────────────────────────────────────────────────────
 // 计时器不 unref：unref 后独自跑脚本时会「事件循环空了」直接退出（exit 13）。
@@ -415,6 +444,52 @@ export async function closeBrowser() {
 
 export function browserRunning() {
   return Boolean(browserState);
+}
+
+// 超过这个体积就先压一遍再查。实测同一张 cos 图：8.11MB 交给谷歌 Lens 要 28.5 秒，
+// 缩到 212KB 只要 10.4 秒，召回并没有掉（70 条 vs 77 条）。4K 长截图正好落在这个区间。
+const MAX_UPLOAD_BYTES = Math.round(4.5 * 1024 * 1024);
+const SHRINK_MAX_EDGE = 1600;
+
+/**
+ * 图太大时借已经开着的无头 Edge 的 canvas 压一遍（零新增依赖）。
+ * 只缩长边到 1600 并转 JPEG 85，不做裁剪 —— 认人靠的是整张图的构图。
+ */
+async function shrinkImage(bytes, mimeType, { exe, timeoutMs = 30000, onLog } = {}) {
+  if (!bytes || bytes.length <= MAX_UPLOAD_BYTES) return { bytes, mimeType, shrunk: false };
+  const state = await ensureBrowser({ timeoutMs, exe });
+  await state.send('Page.enable');
+  await state.send('Page.navigate', { url: 'about:blank' });
+  await sleep(200);
+  const b64 = Buffer.from(bytes).toString('base64');
+  const mime = mimeType || 'image/jpeg';
+  // data: URL 不会被判定成跨域污染画布，toDataURL 能正常取回来
+  const expression = `(async () => {
+    const img = new Image();
+    img.src = 'data:${mime};base64,${b64}';
+    await img.decode();
+    const edge = Math.max(img.width, img.height);
+    const scale = edge > ${SHRINK_MAX_EDGE} ? ${SHRINK_MAX_EDGE} / edge : 1;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    const ctx = canvas.getContext('2d');
+    // 透明 PNG 转 JPEG 会变黑底，先铺白再画
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.85);
+  })()`;
+  const result = await state.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  const dataUrl = String(result?.result?.value ?? '');
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0) throw new Error('canvas 没有返回图像');
+  const out = new Uint8Array(Buffer.from(dataUrl.slice(comma + 1), 'base64'));
+  if (!out.length) throw new Error('canvas 压缩结果为空');
+  if (typeof onLog === 'function') {
+    onLog(`[鱼鱼找鸡] 图太大（${(bytes.length / 1024 / 1024).toFixed(1)}MB），先压到 ${Math.round(out.length / 1024)}KB 再查`);
+  }
+  return { bytes: out, mimeType: 'image/jpeg', shrunk: true };
 }
 
 // 用浏览器打开一个页面并取回 DOM。串行（一个 page，一次一个引擎）。
@@ -785,6 +860,39 @@ async function resolveLensGoto(state, wrapperUrl, { timeoutMs = 12000 } = {}) {
 const LENS_SOCIAL_RE = /^(x|twitter|推特|instagram|ig|ins|微博|weibo|bilibili|哔哩|tiktok|抖音|facebook|fb|threads|xiaohongshu|小红书)/i;
 // 已经解出真实域名时用它判断「这条是不是社交站点」，比看标题更可靠
 const LENS_SOCIAL_HOST_RE = /^https?:\/\/(?:www\.|m\.)?(?:x|twitter|instagram|weibo|bilibili|tiktok|facebook|threads|xiaohongshu)\.(?:com|net)\//i;
+
+/**
+ * Lens 预检（2026-12-10）：启动浏览器前先探一次谷歌主域，3 秒拿不到响应就本轮跳过 Lens，
+ * 别让 Edge 去撞墙干等 22.7 秒。
+ *   · 探 www.google.com 而不是 lens.google.com：2026-12-10 实测断网时 lens 子域反而 302 可达，
+ *     真正 SSL 握不上的是 www.google.com —— 而它正是浏览器 Lens 的 startUrl。
+ *   · 只在走系统链路（proxy 为空）时用 Node fetch 探测：此时它与浏览器同走 TUN/系统代理，
+ *     实测可达性一致。走显式 --proxy-server 时内置 fetch 无法精确复现该链路，保守返回 true，
+ *     交给原流程自己判断，绝不因预检误判把主力引擎关掉。
+ *   · 预检失败不写 lensBlockedUntil：网络断不等于风控/验证码，不该拉黑十分钟。
+ */
+async function lensReachable(proxy, onLog) {
+  if (String(proxy ?? '')) {
+    // 走显式 --proxy-server 时，内置 fetch 复现不了浏览器那条链路，不能拿它的结果去否掉主力引擎。
+    // 但也不能一声不吭地放行：代理节点挂掉时，日志里只会看到 Edge 干等几十秒，查不出原因。
+    if (onLog) onLog('[鱼鱼找鸡] lens 预检跳过：配置了显式代理，可达性交给浏览器自己判断');
+    return true;
+  }
+  const t0 = Date.now();
+  try {
+    const res = await fetch('https://www.google.com/generate_204', {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(3000)
+    });
+    // 只要链路通就算过：204/200/3xx 都行，预检只判断「能不能连到谷歌」
+    const ok = res.status >= 200 && res.status < 400;
+    if (onLog) onLog(`[鱼鱼找鸡] lens 预检${ok ? '通过' : '异常'}：www.google.com ${res.status}，${Date.now() - t0}ms`);
+    return ok;
+  } catch (err) {
+    if (onLog) onLog(`[鱼鱼找鸡] lens 预检失败：${String(err?.name ?? '')}:${String(err?.message ?? err)}，${Date.now() - t0}ms`);
+    return false;
+  }
+}
 
 export async function googleLensSearch(bytes, mimeType, { hl = 'zh-CN', timeoutMs = 45000, exe, tempDir, debug = false, exactPass = true } = {}) {
   if (!bytes || !bytes.length) throw new Error('没有图片');
@@ -1292,14 +1400,37 @@ async function browserEngineSearch(engine, bytes, mimeType, { timeoutMs, onLog, 
  * 反查一张图。引擎选择由调用方从 state/fish-find-engines.json 读出后传进来。
  * 单个引擎失败不影响其它引擎；全失败返回 failures 说明原因。
  */
-export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 25000, onLog, publicUrl, browserExe, tempDir, proxy = '' } = {}) {
+export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 25000, onLog, publicUrl, publicUrlProvider, browserExe, tempDir, proxy = '' } = {}) {
   // 浏览器是单例、代理是启动参数：本次要走的通道先摆好（空串 = 直连）
   setBrowserProxy(proxy);
+  // 超大图先压一遍：4000px 上下的长截图交给 Lens 要多花十几秒，压完体积掉一个数量级。
+  // 浏览器反正这一轮也要开（lens 就在同一个浏览器里跑），所以压缩几乎不额外付冷启动。
+  if (bytes && bytes.length > MAX_UPLOAD_BYTES) {
+    try {
+      const shrunk = await withBrowserLock(
+        () => shrinkImage(bytes, mimeType, { exe: browserExe, timeoutMs, onLog }),
+        onLog
+      );
+      if (shrunk?.shrunk) {
+        bytes = shrunk.bytes;
+        mimeType = shrunk.mimeType;
+      }
+    } catch (error) {
+      // 压不了就按原图继续：大不了慢一点，不能因为压缩失败把整轮查询废掉
+      if (typeof onLog === 'function') {
+        onLog(`[鱼鱼找鸡] 压图失败，按原图继续：${String(error?.message ?? error).slice(0, 60)}`);
+      }
+    }
+  }
   const list = (Array.isArray(engines) && engines.length ? engines : ['saucenao'])
     .filter((id) => ENGINE_IDS.includes(id));
   const candidates = [];
   const failures = [];
   const enginesUsed = [];
+  // 「按 URL 搜」的引擎：只有它们要公网直链，lens 与百度都是本地文件上传
+  const NEEDS_PUBLIC_URL = new Set(['yandex', 'bing', 'google']);
+  // 调用方直接给了 publicUrl 就当已经传过，不再问 provider
+  let publicUrlTried = Boolean(publicUrl);
 
   const runEngine = async (engine) => {
     if (engine === 'saucenao') return saucenaoSearch(bytes, mimeType, { timeoutMs, onLog });
@@ -1405,13 +1536,43 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
       if (onLog) onLog('[鱼鱼找鸡] lens 跳过（风控熔断中）');
       continue;
     }
-    // 百度是「备选」：Lens 已经认出账号，就不必再花二十秒去问「这图是什么」——
-    // 它更擅长回答「图里是什么、还在哪些站出现」，不擅长认人。
-    if (engine === 'baidu' && candidates.some((item) => item.engine === 'lens' && (!item.kind || item.kind === 'account'))) {
-      if (onLog) onLog('[鱼鱼找鸡] lens 已经认出账号，百度识图这次不用跑');
+    // 浏览器开跑前先探谷歌链路：断网时直接跳过，省掉 Edge 撞墙的 22.7 秒。
+    // 预检失败不进熔断——下轮网络恢复后还能立刻重试 Lens。
+    if (engine === 'lens' && !(await lensReachable(proxy, onLog))) {
+      failures.push({ engine, reason: '预检：谷歌连不上，本轮跳过' });
+      if (onLog) onLog('[鱼鱼找鸡] lens 预检未通过，本轮跳过');
       continue;
     }
-    await record(engine, () => runEngine(engine));
+    // 百度是「备选」：Lens 已经认出账号，就不必再花二十秒去问「这图是什么」——
+    // 它更擅长回答「图里是什么、还在哪些站出现」，不擅长认人。
+    // 2026-12-10：这条短路只挡了百度，yandex 仍然每轮跟着跑 8–12 秒（含 3 秒冷启动），
+    // 五次实测只回商品和图站、extractAccounts 一条账号都抽不出来。也没必要为它上传图床。
+    if ((engine === 'baidu' || engine === 'yandex')
+      && candidates.some((item) => item.engine === 'lens' && (!item.kind || item.kind === 'account'))) {
+      if (onLog) onLog(`[鱼鱼找鸡] lens 已经认出账号，${engine === 'baidu' ? '百度识图' : 'Yandex'} 这次不用跑`);
+      continue;
+    }
+    // 图床惰性化：lens 吃的是本地文件字节，只有 yandex / bing / google 这一拨要公网直链。
+    // 而 lens 一旦认出账号，它们在上面那条短路里就不跑了 —— 提前上传等于白付 1–2 秒网络和一次失败风险。
+    // 所以挪到「真要跑 URL 类引擎」这一刻才上传，且一次任务只试一次。
+    if (NEEDS_PUBLIC_URL.has(engine)) {
+      if (!publicUrlTried) {
+        publicUrlTried = true;
+        try {
+          publicUrl = String(await (typeof publicUrlProvider === 'function' ? publicUrlProvider() : publicUrl) || '');
+        } catch (error) {
+          if (onLog) onLog(`[鱼鱼找鸡] 图床上传失败：${String(error?.message ?? error).slice(0, 60)}`);
+          publicUrl = '';
+        }
+      }
+      // 没有直链就别让 yandex 去开一个空的 ?url= 页面 —— 实测会卡到 CDP 25 秒超时，把整轮拖死
+      if (!publicUrl) {
+        failures.push({ engine, reason: '没有公网直链，跳过' });
+        if (onLog) onLog(`[鱼鱼找鸡] 没有公网直链，${engine} 本次跳过`);
+        continue;
+      }
+    }
+    await record(engine, () => withBrowserLock(() => runEngine(engine), onLog));
     if (failures.some((item) => item.engine === engine && /RATE_LIMITED|403/i.test(item.reason))) await sleep(1200);
   }
   // 任务结束就把浏览器收掉。跨任务留着复用看起来省了 3~4 秒冷启动，实际上很容易
@@ -1458,6 +1619,38 @@ const PLATFORM_RULES = [
       const id = m[1] ?? m[2];
       return { handle: id, handleKey: id, url: `https://www.pixiv.net/users/${id}` };
     }
+  },
+  {
+    // Threads 的路径里自带 @，而且官方正在从 threads.net 往 threads.com 迁，
+    // 两个域名都得认；否则 Lens 给的 `threads.com/@xxx/post/...` 会被整条丢掉。
+    platform: 'threads',
+    re: /^https?:\/\/(?:www\.)?threads\.(?:net|com)\/@([A-Za-z0-9_.]{2,30})(?:\/|$|\?)/i,
+    clean: (m) => ({
+      handle: '@' + m[1],
+      handleKey: m[1].toLowerCase(),
+      url: `https://www.threads.com/@${m[1]}`
+    })
+  },
+  {
+    // TikTok 同样是 @handle 形态，但 /discover/、/tag/、/music/ 这类页面没有 handle，靠 deny 挡。
+    platform: 'tiktok',
+    re: /^https?:\/\/(?:www\.)?tiktok\.com\/@([A-Za-z0-9_.]{2,30})(?:\/|$|\?)/i,
+    clean: (m) => ({
+      handle: '@' + m[1],
+      handleKey: m[1].toLowerCase(),
+      url: `https://www.tiktok.com/@${m[1]}`
+    })
+  },
+  {
+    // 小红书只认博主主页 /user/profile/<24位十六进制>。笔记详情页的 URL 里没有作者 ID，
+    // 硬抽会把 note_id 当成账号报出去，所以那种形态干脆不认（宁可少报）。
+    platform: 'xiaohongshu',
+    re: /^https?:\/\/(?:www\.)?xiaohongshu\.com\/user\/profile\/([a-f0-9]{24})/i,
+    clean: (m) => ({
+      handle: m[1],
+      handleKey: m[1],
+      url: `https://www.xiaohongshu.com/user/profile/${m[1]}`
+    })
   }
 ];
 
@@ -1467,7 +1660,16 @@ const BILIBILI_AUTHOR_RE = /\/(?:opus|video|read)\/.*?(?:mid=|space\.bilibili\.c
 // 同分时的平台顺序：Twitter → Instagram → B站 → 微博 → Pixiv。
 // 真人 coser 的主号基本在推特和 IG，回话里前两条就该是它们；
 // 国内平台排在后面当补充；Pixiv 是画作平台（画师的作品页），不是这个人自己的号，所以垫底。
-const PLATFORM_WEIGHT = { twitter: 1, instagram: 2, bilibili: 3, weibo: 4, pixiv: 9 };
+const PLATFORM_WEIGHT = {
+  twitter: 1,
+  instagram: 2,
+  threads: 2,
+  bilibili: 3,
+  tiktok: 3,
+  weibo: 4,
+  xiaohongshu: 4,
+  pixiv: 9
+};
 
 // 画作平台：pixiv 上的是画师的作品/会员号，不是 coser 的主页。
 const ARTWORK_PLATFORMS = new Set(['pixiv']);
@@ -1479,7 +1681,10 @@ const PATH_DENY = {
   twitter: ['i', 'intent', 'share', 'home', 'search', 'hashtag', 'status', 'explore', 'notifications', 'messages', 'settings', 'login', 'signup', 'tos', 'privacy', 'account'],
   instagram: ['p', 'reel', 'reels', 'explore', 'accounts', 'stories', 'tv', 'about', 'legal', 'directory'],
   bilibili: ['video', 'read', 'opus', 'bangumi', 'search', 'account'],
-  pixiv: ['artworks', 'i', 'en', 'tags', 'search', 'ranking', 'novel', 'ajax']
+  pixiv: ['artworks', 'i', 'en', 'tags', 'search', 'ranking', 'novel', 'ajax'],
+  threads: ['search', 'explore', 'login', 'accounts', 'about', 'tos', 'privacy', 'intent', 'activity', 'settings'],
+  tiktok: ['discover', 'tag', 'music', 'search', 'login', 'about', 'legal', 'foryou', 'explore', 'embed'],
+  xiaohongshu: ['explore', 'discovery', 'search_result', 'user']
 };
 
 function matchPlatform(url) {
@@ -1563,7 +1768,7 @@ export function dominantPersonName(candidates, { minHits = 1, minPrefix = 4 } = 
 }
 
 /** 从候选结果里抽社媒账号。只认 URL 证据 —— 没有证据的 handle 一律不写。 */
-export function extractAccounts(candidates, { max = 3, onDrop = null, strictNames = true } = {}) {
+export function extractAccounts(candidates, { max = 3, onDrop = null, strictNames = true, lensOk = true } = {}) {
   const out = [];
   const seen = new Set();
   // label / source 是百度给的「这图是什么、从哪来的」说明条目，不是账号，不能参与认人
@@ -1597,7 +1802,10 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
       || ARTWORK_PLATFORMS.has(platform);
     return weak ? 'weak' : 'direct';
   };
-  for (const candidate of list) {
+  // 候选在列表里的原始位次要留下来：Lens 的排序本身有方差，同一条结果
+  // 有时第 3 名有时第 5 名，后面「无强证据时报几条」要靠位次判断是不是同一档竞争者。
+  for (let candIndex = 0; candIndex < list.length; candIndex += 1) {
+    const candidate = list[candIndex];
     if (tooWeak(candidate)) continue;
     const authorHit = candidate?.authorUrl ? matchPlatform(candidate.authorUrl) : null;
     const authorKey = authorHit ? authorHit.platform + '|' + authorHit.handleKey : '';
@@ -1645,6 +1853,7 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
         platform: hit.platform,
         handle: hit.handle,
         url: hit.url,
+        pos: candIndex,
         // 作者行带出来的名字（`Member: ... <a>名字</a>`）比作品标题更像「这个人叫什么」
         authorName: ownName,
         confidence: confidenceOf(candidate, hit.platform),
@@ -1667,6 +1876,7 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
           platform: 'bilibili',
           handle: bili[1],
           url: `https://space.bilibili.com/${bili[1]}`,
+          pos: candIndex,
           confidence: confidenceOf(candidate, 'bilibili'),
           engines: new Set([String(candidate.engine ?? '')].filter(Boolean)),
           evidence: {
@@ -1744,6 +1954,27 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
     }
   }
 
+  // 标题里的 @handle 佐证：真实网页标题多为「某coser (@abc) • Instagram photos and videos」，
+  // 这个 @abc 如果也出现在别的候选标题里，说明整批结果反复指向同一个人 —— 拿它当平局决胜器。
+  // 只做「提权」，绝不靠它凭空造账号：账号仍然只认 URL 证据。
+  const looseHandleOf = (title) => {
+    const m = String(title ?? '').match(/[（(]\s*@([A-Za-z0-9_.\-]{2,30})\s*[)）]/);
+    return m ? m[1].toLowerCase() : '';
+  };
+  const handleSeen = new Map();
+  for (let i = 0; i < list.length; i += 1) {
+    const handle = looseHandleOf(list[i]?.title);
+    if (!handle) continue;
+    if (!handleSeen.has(handle)) handleSeen.set(handle, new Set());
+    handleSeen.get(handle).add(i);
+  }
+  for (const account of keptList) {
+    const key = String(account?.handle ?? '').replace(/^@/, '').toLowerCase();
+    const seen = handleSeen.get(key);
+    // 出现在自己那条标题里是自证，不算数；必须出现在别的候选里才算印证。
+    account.titleCorroborated = Boolean(seen && [...seen].some((i) => i !== account.pos));
+  }
+
   // 排序：direct → weak（相似图）→ inferred；同级优先按平台（推特 → IG → B站 → 微博 → Pixiv），
   // 但相似度差距拉到 15 个百分点以上时，仍让更像的那个先 —— 免得一条低分推特挤掉一条高分微博。
   keptList.sort((a, b) => {
@@ -1756,14 +1987,34 @@ export function extractAccounts(candidates, { max = 3, onDrop = null, strictName
     const wa = PLATFORM_WEIGHT[a.platform] ?? 9;
     const wb = PLATFORM_WEIGHT[b.platform] ?? 9;
     if (wa !== wb) return wa - wb;
+    // 平台也一样时，谁的 handle 在别的候选标题里也被提到，谁先
+    const ca = a.titleCorroborated ? 0 : 1;
+    const cb = b.titleCorroborated ? 0 : 1;
+    if (ca !== cb) return ca - cb;
     return sb - sa;
   });
-  // 一条「原图命中」或「多引擎互证」都没有时，只报最强的那一条：
-  // 浏览器引擎吐的是视觉相似清单，除第一条之外大多是「同一类衣服的别人」，
-  // 三条一起报等于把别人的号塞给群友。只报一条并标「视觉匹配，未核实」，
-  // 既不会漏（真答案通常在 Lens 排序第一位），也不会把别人认成这个人。
-  const hasStrong = keptList.some((account) => account.confidence === 'direct' || account.confidence === 'exact');
-  const finalList = hasStrong || keptList.length <= 1 ? keptList : keptList.slice(0, 1);
+  // Lens 是唯一能稳定交出「直达社交账号」的引擎：指纹/画作引擎回答的是「这图在哪出现过」，
+// Yandex、百度回答的是「这图还出现在哪些站」。Lens 挂掉（风控熔断、谷歌不通）时，
+// 兜底引擎会照常吐回「同角色另一个 coser」的帖子 —— 实测 Yandex 单跑 8 条里全是
+// Pinterest 和图床，一条直达社交链接都没有。所以明确知道 Lens 本轮没成功时，
+  // 只认「原图命中 / 多引擎互证」这一档，其余全部丢掉：宁可回「没查到」，
+  // 也别把别人的号顶着这个人的名字报出去。
+  const lensDowngraded = lensOk === false;
+  const usableList = lensDowngraded
+    ? keptList.filter((account) => account.confidence === 'direct' || account.confidence === 'exact')
+    : keptList;
+  // 一条「原图命中」或「多引擎互证」都没有时，过去只报最强的那一条。但 Lens 自己的排序有方差
+  // （同一张图跑两次，同角色不同 coser 的位次会上下浮动），只报第一条会把这点浮动放大成误报：
+  // 实测真身排第 3、另一个同角色 coser 排第 4，谁在前只看那一次抓取。所以改成
+  // 「并列同档 + 位次相邻报前两条」，让群友点开源图自己认；位次拉开或不同档，仍然只报第一条。
+  const hasStrong = usableList.some((account) => account.confidence === 'direct' || account.confidence === 'exact');
+  let finalList = usableList;
+  if (!hasStrong && usableList.length > 1) {
+    const [first, second] = usableList;
+    const sameTier = rank(first) === rank(second);
+    const adjacent = Math.abs(Number(second.pos ?? 99) - Number(first.pos ?? -99)) <= 4;
+    finalList = sameTier && adjacent ? [first, second] : [first];
+  }
   return finalList.slice(0, Math.max(1, Number(max) || 3));
 }
 
@@ -1783,7 +2034,16 @@ export function dropWeakArtwork(accounts, minSimilarity = 0.8) {
 }
 
 function platformLabel(platform) {
-  const name = ({ twitter: 'Twitter', weibo: '微博', bilibili: 'B站', instagram: 'Instagram', pixiv: 'Pixiv' })[platform] ?? platform;
+  const name = ({
+    twitter: 'Twitter',
+    weibo: '微博',
+    bilibili: 'B站',
+    instagram: 'Instagram',
+    threads: 'Threads',
+    tiktok: 'TikTok',
+    xiaohongshu: '小红书',
+    pixiv: 'Pixiv'
+  })[platform] ?? platform;
   return ARTWORK_PLATFORMS.has(platform) ? `${name}（画作平台）` : name;
 }
 
@@ -1959,7 +2219,7 @@ function displayHandle(account) {
 
 /**
  * 拼回话。账号回复按用户指定的固定版式：
- *   🎯 **鱼鱼找鸡结果**
+ *   🎯 鱼鱼找鸡结果
  *   🌐 平台：…
  *   👤 名字：…
  *   🆔 账号：…（主页链接跟在账号后面，方便点开核对）
@@ -2025,14 +2285,25 @@ export function formatReply({ accounts = [], candidates = [], enginesUsed = [], 
         `🏷 可信度：${level}${via}${sourceLine}`
       ].join('\n');
     });
-    const head = `🎯 **鱼鱼找鸡结果**${cached ? '（缓存）' : ''}`;
-    let text = [head, '', blocks.join('\n\n')].join('\n');
+    const head = `🎯 鱼鱼找鸡结果${cached ? '（缓存）' : ''}`;
+    // 主引擎在风控冷却里，本轮只剩兜底引擎 —— 先讲清楚，免得群友以为插件坏了
+    const coolNote = lensCoolingDown()
+      ? '⚠️ 主引擎（谷歌 Lens）风控冷却中，本次只用备用引擎，结果可能不完整'
+      : '';
+    let text = [head, ...(coolNote ? ['', coolNote] : []), '', blocks.join('\n\n')].join('\n');
+    // 报了两个以上、且都只是视觉匹配时，必须说清楚「这是候选不是结论」：
+    // 同角色常有好几个 coser，机器人列出来是让群友自己点开认，不是替人拍板。
+    const allWeak = list.every((account) => account?.confidence !== 'direct' && account?.confidence !== 'exact');
+    if (list.length > 1 && allWeak) {
+      text += '\n\n· 同一角色常有好几个 coser，这里按可信度列了前几条候选，点图源确认哪个是本人才准';
+    }
     // 只有画作平台的结果时，得说清楚这不是 coser 本人的号
     if (list.every((account) => ARTWORK_PLATFORMS.has(account?.platform))) {
       text += '\n\n· Pixiv 是画作平台（画师的作品页），不是 coser 本人的账号；真人号一般在推特或 Instagram';
     }
     if (list.some((account) => account?.confidence !== 'direct' && account?.confidence !== 'exact')) {
-      text += '\n\n· 标「未核实」的只是长得像，点图源核对过再认人';
+      // 已经写明「列了几条候选」时不再重复这一句，免得群聊里占屏
+      if (!(list.length > 1 && allWeak)) text += '\n\n· 标「未核实」的只是长得像，点图源核对过再认人';
     }
     if (labelCand) text += `\n\n🔍 百度识图：图中可能是${labelCand.title}`;
     text += sourceLineOf();
@@ -2051,7 +2322,9 @@ export function formatReply({ accounts = [], candidates = [], enginesUsed = [], 
     : String(candidates?.length ?? 0) > 0
       ? `❌ 没查到账号。${tried}${cacheTag}翻到 ${candidates.length} 条相似图，但没有能确认的账号${why ? ' ' + why : ''}`
       : `❌ 没查到账号。${tried}${cacheTag}，都空——这种一般是私图、新图，或者裁过${why ? ' ' + why : ''}`;
-  const lines = [`🎯 **鱼鱼找鸡结果**`, '', head];
+  const lines = [`🎯 鱼鱼找鸡结果`, '', head];
+  // 冷却期连「没查到」这两个字都要打折听：不是真没有，是主力引擎这轮被关着
+  if (lensCoolingDown()) lines.push('⚠️ 主引擎（谷歌 Lens）风控冷却中，本次只用备用引擎，结果可能不完整');
   if (Number(artworkDropped) > 0) {
     lines.push(`只翻到 ${Number(artworkDropped)} 张相似画作（相似度不够，没当成图源）；真人 coser 的号一般在推特或 Instagram`);
   }

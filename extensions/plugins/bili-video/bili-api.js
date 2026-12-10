@@ -219,6 +219,8 @@ export async function fetchVideoInfo(link, { timeoutMs = 15000 } = {}) {
       // duration 是**毫秒**（598000 = 598 秒），其它接口都是秒
       duration: Number(ep.duration) ? Number(ep.duration) / 1000 : 0,
       cover: String(ep.cover || r.data?.cover || ''),
+      // 番剧没有 video 接口那种 desc，ep 的 desc 或整季 evaluate 都能当简介用
+      desc: String(ep.desc || ep.desc_v2 || r.data?.evaluate || ''),
       bvid: ep.bvid || '', aid: Number(ep.aid) || 0, cid: Number(ep.cid) || 0,
       page: 1, pageTotal: 1, pageTitle: epLabel
     };
@@ -443,7 +445,7 @@ export function formatPlay(n) {
  *   limit       排序后返回几条
  *   sortBy      'play'（播放量降序）| 'up-first'（UP 本人的优先，默认）|
  *               'up-only'（只要 UP 本人的）| 'default'（保持接口原序）
- *   maxDurationSec  时长上限，超过的不进候选（默认 1800 秒，见下方注释）
+ *   maxDurationSec  时长上限，超过的不进候选（默认 900 秒，与 manifest 一致；填 0 = 不限）
  *   minDurationSec  时长下限（默认 0）
  */
 export async function searchVideos(keyword, {
@@ -451,7 +453,7 @@ export async function searchVideos(keyword, {
   limit = 5,
   fetchLimit = 20,
   sortBy = 'up-first',
-  maxDurationSec = 1800,
+  maxDurationSec = 900,
   minDurationSec = 0,
   fuzzy = true,
   excludeBvids = null,
@@ -993,6 +995,33 @@ export function safeFileName(info) {
   return `${id}${title ? '_' + title : ''}.mp4`;
 }
 
+/** 简介在文案里的长度上限（按字符算，不是字节）。 */
+const DESC_LIMIT = 80;
+/** 纯推广/求三连的短句，留着只会把真正的内容挤掉。 */
+const DESC_CTA = /三连|求关注|关注一下|点个赞|投个币|收藏一下|多多支持|一键三连|充电|打赏|商务合作|合作请|加群|公众号/;
+
+/**
+ * 简介洗干净再上文案：B 站 desc 里常混着推广链接、#话题# 标签、@某人和一串空行，
+ * 原样贴进群聊既吵又占长度；这里去掉噪音、压成一行，再截到约 80 字。
+ */
+export function cleanDesc(raw = '') {
+  const text = String(raw || '')
+    .replace(/\r/g, '')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\bb23\.tv\/\S+/gi, ' ')
+    .replace(/[#＃]\S+/g, ' ')
+    .replace(/@[\w\u4e00-\u9fa5·-]{1,20}/g, ' ');
+  const lines = text
+    .split('\n')
+    .map((s) => s.replace(/[ \t\u3000]+/g, ' ').trim())
+    .filter((s) => s && !/^[·\-—~～|:：,，.。!！?？…]+$/.test(s))
+    .filter((s) => !(DESC_CTA.test(s) && s.length <= 20));
+  const joined = lines.join(' ').replace(/\s+/g, ' ').trim();
+  const chars = Array.from(joined);
+  if (!chars.length) return '';
+  return chars.length > DESC_LIMIT ? `${chars.slice(0, DESC_LIMIT).join('')}…` : joined;
+}
+
 /** 拼一条人类可读的分享文案。 */
 export function shareCaption(info, { link = '' } = {}) {
   const bits = [];
@@ -1002,6 +1031,9 @@ export function shareCaption(info, { link = '' } = {}) {
   if (info?.duration) meta.push(formatDuration(info.duration));
   if (info?.pageTotal > 1 && info?.page) meta.push(`P${info.page}/${info.pageTotal}`);
   if (meta.length) bits.push(meta.join(' · '));
+  // 简介进文案：群友不用点开就知道视频在讲什么，机器人自己也能顺着这条话往下接。
+  const desc = cleanDesc(info?.desc);
+  if (desc) bits.push(`简介：${desc}`);
   const url = link || (info?.bvid ? `https://www.bilibili.com/video/${info.bvid}` : '');
   if (url) bits.push(url);
   return bits.join('\n');

@@ -29,7 +29,7 @@ import { DATA_DIR } from '../../src/config.js';
 import {
   isBiliLink, pickBiliLink, pickBareVideoToken, resolveLink, fetchVideoInfo,
   getPlayUrl, downloadVideo, safeFileName, shareCaption, qualityLabel,
-  searchVideos
+  formatDuration, searchVideos
 } from './bili-api.js';
 
 // ── 配置与依赖注入 ────────────────────────────────────────────────────────
@@ -222,6 +222,24 @@ function resolveMediaDir() {
   return path.join(appRoot, 'data', 'bili-media');
 }
 
+/**
+ * 时长闸：元信息阶段就已经拿到 duration（秒），这时候拦比下完再删便宜得多。
+ * 典型目标是 1~2 小时的低码率相声/电台合集——360P 体积可能只有 30~38MB，刚好钻过
+ * 40MB 体积上限，但一条 2 小时的视频条会把协议端上传线程占很久。
+ * maxDurationSec = 0（或取不到时长）时不做判断，保持旧行为。
+ */
+function longDuration(info) {
+  const maxSec = Number(cfg().maxDurationSec) || 0;
+  const dur = Number(info?.duration) || 0;
+  if (maxSec <= 0 || !dur || dur <= maxSec) return null;
+  const limitText = maxSec >= 60 ? `${Math.round(maxSec / 60)} 分钟` : `${maxSec} 秒`;
+  log(`《${info?.title || '未知标题'}》时长 ${formatDuration(dur)} 超过 ${limitText}上限，跳过下载直接回链接`);
+  return {
+    dur,
+    text: `视频 ${formatDuration(dur)}，超过我设的 ${limitText}上限，直接给你链接`
+  };
+}
+
 /** 清理过期媒体文件：下载下来的视频发完就没用了，留着只会撑爆磁盘。 */
 function pruneOldFiles(dir, maxAgeMs = 2 * 60 * 60 * 1000) {
   try {
@@ -407,6 +425,17 @@ export async function shareBiliVideo({ url, chatKey, sender = null, onebot = nul
 
   const pageUrl = info.bvid ? `https://www.bilibili.com/video/${info.bvid}${info.page > 1 ? `?p=${info.page}` : ''}` : link;
   const caption = shareCaption(info, { link: pageUrl });
+  const long = longDuration(info);
+  if (long) {
+    await sendVideoWithCaption({
+      sender: sender || onebotFallback, chatKey, filePath: null,
+      caption: `${caption}\n（${long.text}）`
+    });
+    return {
+      ok: true, degraded: true, reason: 'too-long', platform: 'bilibili',
+      title: info.title, url: pageUrl, duration: long.dur
+    };
+  }
   const dir = resolveMediaDir();
   pruneOldFiles(dir);
 
@@ -418,7 +447,7 @@ export async function shareBiliVideo({ url, chatKey, sender = null, onebot = nul
     return { ok: true, degraded: true, platform: 'bilibili', title: info.title, url: pageUrl, error: reason };
   }
 
-  const maxMB = Math.max(1, Math.min(600, Number(cfg().maxMB) || 100));
+  const maxMB = Math.max(1, Math.min(600, Number(cfg().maxMB) || 40));
   const maxBytes = maxMB * 1024 * 1024;
   if (play.sizeBytes && play.sizeBytes > maxBytes) {
     await sendVideoWithCaption({
@@ -494,6 +523,11 @@ async function prepareVideo(rawUrl) {
 
   const pageUrl = info.bvid ? `https://www.bilibili.com/video/${info.bvid}${info.page > 1 ? `?p=${info.page}` : ''}` : link;
   const caption = shareCaption(info, { link: pageUrl });
+  const long = longDuration(info);
+  if (long) {
+    return { ok: true, degraded: true, reason: 'too-long', title: info.title, url: pageUrl,
+      duration: long.dur, text: `${caption}\n（${long.text}）` };
+  }
 
   const play = await getPlayUrl(info.bvid, info.cid, { qn: Number(cfg().qn) || 16 });
   if (!play.ok) {
@@ -501,7 +535,7 @@ async function prepareVideo(rawUrl) {
       text: `${caption}\n（这个视频我拉不到视频流，可能仅限登录/大会员观看）` };
   }
 
-  const maxMB = Math.max(1, Math.min(600, Number(cfg().maxMB) || 100));
+  const maxMB = Math.max(1, Math.min(600, Number(cfg().maxMB) || 40));
   const maxBytes = maxMB * 1024 * 1024;
   if (play.sizeBytes && play.sizeBytes > maxBytes) {
     return { ok: true, degraded: true, title: info.title, url: pageUrl,
@@ -546,7 +580,9 @@ async function prepareVideo(rawUrl) {
 /**
  * 发送者白名单：只转发这些 QQ 号贴出来的 B 站链接。
  *
- * allowSenders 支持逗号 / 空格分隔；留空或未配置 = 不限（保持默认行为）。
+ * allowSenders 支持逗号 / 分号 / 顿号 / 斜杠 / 空格分隔；留空或未配置 = 不限（保持默认行为）。
+ * 分隔符必须认全中文标点：面板里手填时常写成「123；456」，只按逗号切会把两个号粘成一个
+ * 19 位数字，结果白名单里的人全被当成"白名单外"跳过（2026-12-09 实测）。
  * 0.5 的 entry 一定带 senderId，严格判定；0.4 各版本 sender 形态不一，
  * 拿不到 id 时按"不限"放行，避免把 0.4 那台整条链路掐死。
  */
@@ -558,9 +594,21 @@ function senderIdOf(payload = {}) {
     ?? payload?.senderId ?? payload?.userId ?? '').replace(/\D/g, '');
 }
 
+let allowTip = '';
 function allowedSenders() {
   const list = String(cfg().allowSenders ?? '')
-    .split(/[,，\s]+/).map((x) => x.replace(/\D/g, '')).filter(Boolean);
+    .split(/[,，;；、/\\\s]+/).map((x) => x.replace(/\D/g, '')).filter(Boolean);
+  // QQ 号最长 11 位。这里出现 12 位以上，基本都是两个号被粘成了一串（分隔符写错）。
+  // 一旦这样，白名单对所有人失效，而群里和日志都只有一句「白名单外」，很难自己发现，
+  // 所以配置一变就主动喊一声，别让人再踩一次。
+  const bad = list.filter((x) => x.length > 12);
+  const tipKey = bad.join('/');
+  if (bad.length && tipKey !== allowTip) {
+    allowTip = tipKey;
+    log(`[配置] allowSenders 里出现 ${bad[0].length} 位的号码（${bad[0]}），多半是两个号粘在一起了；白名单会对所有人失效，请用逗号或分号隔开`);
+  } else if (!bad.length) {
+    allowTip = '';
+  }
   return list.length ? new Set(list) : null;
 }
 
@@ -758,6 +806,7 @@ export const internals = {
   senderIdOf,
   prepareVideo,
   resolveMediaDir,
+  longDuration,
   pruneOldFiles,
   replyIdFromText
 };

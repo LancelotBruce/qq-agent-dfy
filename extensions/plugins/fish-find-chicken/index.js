@@ -101,7 +101,8 @@ async function onFishCommand({ chatKey } = {}) {
   // 指令路径的即时回执由宿主 ctx.send 发出（会入档，模型也知道），
   // 所以关掉适配器那句「收到，开始找鸡」，避免两条重复。
   void runFishForEntry(entry, chatKey, chatKind(chatKey), { ack: false });
-  return '在找了，出结果直接发群里。';
+  // 回执按会话类型分文案：私聊里说「发群里」会显得错位。
+  return chatKind(chatKey) === 'group' ? '在找了，出结果直接发群里。' : '在找了，出结果直接发你。';
 }
 
 /** 宿主控制台里的开关（skills['fish-find-chicken'].settings），留空就用文件默认值。 */
@@ -515,10 +516,16 @@ async function runFishForEntry(entry, chatKey, kind, opts = {}) {
   let outcome = '';
   try {
     log('[run] 开始', chatKey, `mid=${mid}`);
-    // 慢速提示：30 秒还没出结果就先在群里补一句，免得群友以为机器人没反应。
-    if (cfg.slowNotice !== false && kind === 'group' && chatId) {
+    // 慢速提示：30 秒还没出结果就先补一句，免得对方以为机器人没反应。
+    // 私聊同样要提示：lens 单跑就 9 秒上下，私聊里干等十几秒什么都没发生，很像插件挂了。
+    if (cfg.slowNotice !== false && chatId) {
       slowTimer = setTimeout(() => {
-        void onebot('send_group_msg', { group_id: chatId, message: '⏳ 还在跑图搜（Lens 偏慢），出结果直接发。' });
+        const text = kind === 'group'
+          ? '⏳ 还在跑图搜（Lens 偏慢），出结果直接发。'
+          : '⏳ 还在跑图搜（Lens 偏慢），出结果就发你。';
+        const action = kind === 'group' ? 'send_group_msg' : 'send_private_msg';
+        const params = kind === 'group' ? { group_id: chatId, message: text } : { user_id: chatId, message: text };
+        void onebot(action, params);
       }, 30000);
     }
     // 用 store 里的 mid 回拉 OneBot 原始消息：还原 reply 段和 image 段，
@@ -537,7 +544,7 @@ async function runFishForEntry(entry, chatKey, kind, opts = {}) {
     };
     log('[run] 调用适配器', `raw=${String(event.raw_message).slice(0, 80)}`);
     job.stage = '引擎搜索中';
-    const done = await handleFishCommand({ text: event.raw_message, key: chatKey, event, onebot, config: opts.ack === false ? { ackText: false } : {}, onLog: (line) => {
+    const done = await handleFishCommand({ text: event.raw_message, key: chatKey, event, onebot, config: opts.ack === false ? { ackText: false } : {}, cacheFile: path.join(DATA_DIR, 'fish-find-cache.json'), quotaFile: path.join(DATA_DIR, 'fish-find-quota.json'), onLog: (line) => {
       log('[engine]', String(line ?? '').replace(/^\[鱼鱼找鸡\]\s*/, ''));
       try { onJobLog(job, line); } catch { /* 面板进度只是展示用，出错不能连累日志 */ }
     } });

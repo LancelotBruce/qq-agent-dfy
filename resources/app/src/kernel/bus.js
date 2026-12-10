@@ -25,7 +25,7 @@ const NAMES = new Set([
 const PLUGIN_SUBSCRIBABLE = new Set([
   'log', 'server.ready', 'plugin.loaded', 'plugin.unloaded',
   'message.in', 'session.start', 'session.update', 'session.end', 'chat.update',
-  'onebot.status', 'transport.status', 'reminder.fire', 'feedback',
+  'message.sent', 'onebot.status', 'transport.status', 'reminder.fire', 'feedback',
 ]);
 
 export class Bus {

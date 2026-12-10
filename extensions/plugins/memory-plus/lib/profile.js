@@ -817,10 +817,16 @@ function bucketOf(text) {
 /**
  * 生成给模型的记忆块：只有三段 —— 人物画像 / 个性标签 / 长期记忆。
  * 敏感项、机器人本体、过期短期一律不出现。
+ * 2026-12-10：其他机器人（botUins）的档案也不进提示词——它的「孤/太子/父皇」
+ * 是被双 Bot 互怼写出来的扮演记录，塞进【记忆】段等于给模型当范本学。
  */
+let botProfileFilter = () => false;
+export function setProfileBotFilter(fn) { botProfileFilter = typeof fn === 'function' ? fn : () => false; }
+
 export function buildProfileBlock({ dir, chatKey = '', userIds = null, limits = {} } = {}) {
   const people = [];
   for (const uid of (userIds || [])) {
+    if (botProfileFilter(String(uid ?? ''))) continue;
     const data = readProfile(dir, uid);
     if (!data || data.self) continue;
     people.push(data);

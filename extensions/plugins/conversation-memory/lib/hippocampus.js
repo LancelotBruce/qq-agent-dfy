@@ -115,6 +115,22 @@ export class Hippocampus {
     const hitToks = new Map();
     const seenTok = new Set();
 
+    // 文档频次权重：df 直接取倒排链长度，N 为全量块数。
+    // 目的：压掉「什么/可以/就是」这类高频词——它们在群里几乎每块都出现，
+    // 旧公式里和高信息量罕词同权，会把无关块顶上排名。
+    // 平滑式 log(1 + N/(1+df))：df=0 也不会出现负分，整体只改变相对次序，不引入绝对阈值。
+    const N = Math.max(1, Object.keys(this.data.chunks || {}).length);
+    const idfCache = new Map();
+    const idfOf = (tok) => {
+      let v = idfCache.get(tok);
+      if (v === undefined) {
+        const df = this.data.postings[tok]?.length || 0;
+        v = Math.log(1 + N / (1 + df));
+        idfCache.set(tok, v);
+      }
+      return v;
+    };
+
     const applyToken = (tok, w) => {
       if (!tok || seenTok.has(tok + '|' + w)) return;
       seenTok.add(tok + '|' + w);
@@ -125,7 +141,7 @@ export class Hippocampus {
         if (chatKey && meta.chatKey !== chatKey) continue;
         if (dayFrom && String(meta.dayKey) < String(dayFrom)) continue;
         if (dayTo && String(meta.dayKey) > String(dayTo)) continue;
-        const add = w * (1 + Math.log(1 + p.tf)) * (meta.score || 1);
+        const add = w * idfOf(tok) * (1 + Math.log(1 + p.tf)) * (meta.score || 1);
         scores.set(p.chunkId, (scores.get(p.chunkId) || 0) + add);
         if (!hitToks.has(p.chunkId)) hitToks.set(p.chunkId, new Set());
         hitToks.get(p.chunkId).add(tok);

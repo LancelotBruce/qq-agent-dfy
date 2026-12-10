@@ -13,6 +13,66 @@ export { parseInlineToolCalls } from './inline-tools.js';
 
 const HOOK_TIMEOUT_MS = 5000; // SPEC §17.1：Skill hook 超时（定时器不可 unref——否则进程静默退出）
 
+// 未完成清单第 10.3 项（2026-12-09）：钩子降级可见化计数。
+// 第29条有意降级（发送类工具在指纹失效时剥离钩子后放行）此前只写 warn 日志，
+// 没有任何可查询的累计计数，值班台无法观测。这里照 sdk-services.js 的
+// fingerprintStale 范式加纯内存计数器：只在原有剥离分支 +1，不改任何控制流。
+// 刻意不用 bus.emit（未注册事件会被 bus.js:56 丢弃、零订阅空转）。
+// 进程级计数，重启归零，与 /api/status 的 uptimeMs 同语义。
+const hookDegradeStats = { eventCount: 0, byTool: Object.create(null) };
+// 10.3 ① 面板状态位/一次性提示 + ② 30 分钟后自动重建钩子。
+// notice 供值班台展示（文本一次性，重建成功后清空）；rebuild 相关字段与计数同走
+// hookDegradeSnapshot() → /api/status.hookDegradeStats，不新增 API 字段（console/routes.js 不动）。
+let hookDegradeNotice = null;             // { firstDegradedAt, text }；null = 无待处理降级
+let hookDegradeRebuild = null;            // 由 kernel.js 注入：() => Promise<boolean>|boolean
+let hookDegradeTimer = null;              // 30 分钟重建定时器（unref，不拖住进程退出）
+let hookDegradeRebuilding = false;        // 重建期间防重入
+let hookDegradeRebuildAt = null;          // 已排定时器计划重建时刻（ISO），供面板显示
+let hookDegradeLastRebuildAt = null;      // 最近一次重建完成时刻（ISO）
+const HOOK_REBUILD_DELAY_MS = 30 * 60 * 1000;
+const HOOK_REBUILD_TAG = '[runner] 钩子降级自动重建';
+/** kernel 装配好插件加载器后注入重建回调；函数本身不属于运行行为，仅登记能力。 */
+export function setHookDegradeRebuilder(fn) {
+  hookDegradeRebuild = typeof fn === 'function' ? fn : null;
+}
+function scheduleHookDegradeRebuild(log) {
+  if (hookDegradeTimer || typeof hookDegradeRebuild !== 'function') return;
+  try {
+    hookDegradeRebuildAt = new Date(Date.now() + HOOK_REBUILD_DELAY_MS).toISOString();
+    hookDegradeTimer = setTimeout(async () => {
+      hookDegradeTimer = null;
+      hookDegradeRebuildAt = null;
+      if (hookDegradeRebuilding) return;
+      hookDegradeRebuilding = true;
+      try {
+        const ok = await hookDegradeRebuild();
+        hookDegradeLastRebuildAt = new Date().toISOString();
+        if (ok === false) {
+          log.warn?.(`${HOOK_REBUILD_TAG} 重建失败，等待下一次降级事件再触发`);
+          hookDegradeNotice = null; // 允许下一次降级事件重新排定时器
+          return;
+        }
+        hookDegradeNotice = null;
+        log.warn?.(`${HOOK_REBUILD_TAG} 完成，降级提示已清除`);
+      } catch (error) {
+        log.error?.(`${HOOK_REBUILD_TAG} 异常：${error?.message ?? error}`);
+        hookDegradeNotice = null;
+      } finally {
+        hookDegradeRebuilding = false;
+      }
+    }, HOOK_REBUILD_DELAY_MS);
+    hookDegradeTimer.unref?.();
+  } catch (error) {
+    log.error?.(`${HOOK_REBUILD_TAG} 无法设置定时器：${error?.message ?? error}`);
+  }
+}
+export function hookDegradeSnapshot() {
+  return { eventCount: hookDegradeStats.eventCount, byTool: { ...hookDegradeStats.byTool },
+    notice: hookDegradeNotice ? { ...hookDegradeNotice } : null,
+    rebuildAt: hookDegradeRebuildAt,
+    lastRebuildAt: hookDegradeLastRebuildAt };
+}
+
 function inlineDefinition(call) {
   const value=call?.function??call;
   if(typeof value?.name!=='string'||!value.name.trim())return null;
@@ -46,6 +106,56 @@ async function runHooks(hooks, payload, log) {
 }
 
 let generationSequence=0;
+
+// 12-04 方案 P0-2（2026-12-10）：工具结果进上下文前裁剪。
+// 只裁「回灌给模型」的 tool 消息正文；metadata（:600）与 hooks（:602）仍用全文，
+// batchResults 也保留全文（:680 的错误熔断靠逐字比对，截断会把不同错误判成同一个）。
+// 不落盘：v1 只做裁剪，避免把 dataDir 贯穿进 runAgent；模型需要全文可重新调用工具。
+const TOOL_RESULT_MAX_CHARS = 200;
+const TOOL_RESULT_MAX_CHARS_WIDE = 500;
+// 这些工具的结果截断后模型会重调，反而更贵，放宽到 500 字。
+const TOOL_RESULT_WIDE_TOOLS = new Set(['web_search', 'read_file', 'read_video', 'get_message_detail']);
+// 观测计数（2026-12-10）：裁剪是否真的发生过、省了多少，此前无从判断。
+// 进程级、重启归零，与 hookDegradeStats 同语义；calls 计所有进入函数的结果条数，
+// clipped 只计真的超过上限的；savedChars 是「原文长度 − 回灌正文长度」的毛值，
+// 未扣除尾部标记本身的约 40–50 字，故只用于看量级，不作精确账。
+const clipStats = { calls: 0, clipped: 0, savedChars: 0, byTool: Object.create(null), lastClippedAt: 0 };
+export function clipToolResult(text, toolName) {
+  const s = typeof text === 'string' ? text : String(text ?? '');
+  const max = TOOL_RESULT_WIDE_TOOLS.has(toolName) ? TOOL_RESULT_MAX_CHARS_WIDE : TOOL_RESULT_MAX_CHARS;
+  clipStats.calls += 1;
+  if (s.length <= max) return s;
+  let head = s.slice(0, max);
+  // 不切半个代理对（emoji / 生僻字），否则 JSON 里会出现半个字符
+  const last = head.charCodeAt(head.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) head = head.slice(0, -1);
+  const body = `${head}\n…（已截断：原文 ${s.length} 字，仅前 ${head.length} 字回灌。需要全文请缩小参数或重新调用 ${toolName}）`;
+  clipStats.clipped += 1;
+  clipStats.savedChars += s.length - body.length;
+  clipStats.lastClippedAt = Date.now();
+  const key = String(toolName ?? '-');
+  const row = clipStats.byTool[key] ?? (clipStats.byTool[key] = { clipped: 0, savedChars: 0 });
+  row.clipped += 1;
+  row.savedChars += s.length - body.length;
+  return body;
+}
+/** 面板用快照。进程级，重启归零。 */
+export function clipSnapshot() {
+  const byTool = {};
+  for (const [k, v] of Object.entries(clipStats.byTool)) byTool[k] = { ...v };
+  return {
+    schema: 1,
+    calls: clipStats.calls,
+    clipped: clipStats.clipped,
+    savedChars: clipStats.savedChars,
+    lastClippedAt: clipStats.lastClippedAt,
+    byTool,
+    maxChars: TOOL_RESULT_MAX_CHARS,
+    maxCharsWide: TOOL_RESULT_MAX_CHARS_WIDE,
+    wideTools: [...TOOL_RESULT_WIDE_TOOLS],
+  };
+}
+
 /**
  * 跑一次 agent 循环。
  * @returns { sent, rounds, usage, finishReason, messages, error }
@@ -448,7 +558,19 @@ const metadata = new Map();
             // 第29条：发送类工具不依赖插件钩子的结论，钩子失效时放行比全拦更安全——
             // 全拦的后果是机器人一句话都说不出去，且没有任何自愈路径（沿用旧实例永久失效）。
             if (SEND_TOOLS.has(name)) {
+              hookDegradeStats.eventCount += 1;
+              hookDegradeStats.byTool[name] = (hookDegradeStats.byTool[name] ?? 0) + 1;
               degradedHooks.push(String(hookMsg).slice(0, 120));
+              // 10.3 ① 一次性提示：仅在第一次降级时生成，重建成功后清空；后续降级不重复刷提示。
+              if (!hookDegradeNotice) {
+                hookDegradeNotice = {
+                  firstDegradedAt: new Date().toISOString(),
+                  text: '检测到插件钩子指纹失效，发送类工具已剥离钩子放行；系统将在约30分钟后自动重建插件钩子，期间请勿关闭宿主。',
+                };
+                log.warn?.(`${HOOK_REBUILD_TAG} 降级提示已置位（${name}）`);
+              }
+              // 10.3 ② 30 分钟后自动重建；同一降级窗口只排一次定时器。
+              scheduleHookDegradeRebuild(log);
               log.warn?.(`[runner] before-tool hook 指纹失效，${name} 剥离该钩子后放行（插件降级，建议重启）：${hookMsg}`);
               continue;
             }
@@ -518,9 +640,9 @@ const metadata = new Map();
           resultText = `错误：${err?.message ?? err}`;
         }
       }
-      const entry = { role: 'tool', tool_call_id: tc.id, content: resultText };
+      const entry = { role: 'tool', tool_call_id: tc.id, content: clipToolResult(resultText, name) };
       messages.push(entry);
-      batchResults.push({...entry,name,isError:!toolOk});
+      batchResults.push({...entry,content:resultText,name,isError:!toolOk});
       const timing = toolOperation.finish(toolOk ? 'completed' : 'error');
       const toolSent = allSent().filter(item => !sentBeforeTool.some(old => old === item || (old.msgId != null && item.msgId != null && old.msgId === item.msgId && old.text === item.text)));
       if (!toolOk) batchOk = false;
