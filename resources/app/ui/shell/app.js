@@ -225,6 +225,8 @@ function renderRuntime(){
     setText(cacheHitLabel,`今日缓存命中 ${(Math.max(0,Math.min(1,rate))*100).toFixed(1)}%`);
     setAttribute(cacheHitLabel,'title',usage?`今日缓存输入 ${Number(usage.cachedTokens)||0} / 总输入 ${Number(usage.promptTokens)||0} Tokens`:'今日输入 Tokens 的缓存命中比例');
   }else{setText(cacheHitLabel,'今日缓存命中 —');setAttribute(cacheHitLabel,'title','等待今日用量统计');}
+  const versionLabel=document.querySelector('#rail-version'),runtimeVersion=typeof runtimeStatus.version==='string'?runtimeStatus.version.trim():'';
+  if(versionLabel&&runtimeVersion)setText(versionLabel,'V / '+runtimeVersion);
   const onebot=runtimeStatus.onebot;
   if(onebot){
     const stage=String(onebot.stage||'');
