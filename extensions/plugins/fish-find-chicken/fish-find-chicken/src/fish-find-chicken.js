@@ -1,8 +1,9 @@
 // 鱼鱼找鸡：被引图片 → 反查来源 → 抽 coser 社媒账号 → 回一句话（有账号时顺带「已找到鸡」图）。
 //
 // 设计要点（都是踩过才知道的）：
-//   · 引擎能力差别极大：SauceNAO 是唯一「无 key、纯 HTTP、直连可达」的，其余三家
-//     （yandex/bing/baidu）的直连接口全是空壳或被拒，必须真浏览器跑 DOM。
+//   · 引擎能力差别极大：SauceNAO / trace.moe 是「无 key、纯 HTTP、直连可达」的；
+//     yandex 走 HTTP 直传（2026-12-21 实测 yandex.ru：上传接口 + 结果页直抓，不开浏览器）；
+//     只有 bing / baidu 的直连接口是空壳或被拒，必须真浏览器跑 DOM。
 //     所以：业务只读 state/fish-find-engines.json 决定用谁，探针没跑过就只开 saucenao。
 //   · 浏览器是**单例**：headless Edge 起来一次、复用一个 page、一次只跑一个引擎。
 //     每次命令新开浏览器既慢又会漏进程（验收第 7 条就是查这个）。
@@ -185,7 +186,7 @@ const UPLOAD_HOSTS = [
 ];
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0';
-const BROWSER_ENGINES = new Set(['yandex', 'bing', 'baidu', 'google']);
+const BROWSER_ENGINES = new Set(['bing', 'baidu', 'google']); // yandex 已改 HTTP 直传，见 yandexHttpSearch
 
 // Lens 撞谷歌风控（/sorry 人机验证页）时会稳定失败：插件每次起的都是匿名无头 profile，
 // 谷歌按出口 IP 判「异常流量」，页面永远等不到结果。原设计里这件事本来是靠 vpnEnsure
@@ -448,48 +449,109 @@ export function browserRunning() {
 
 // 超过这个体积就先压一遍再查。实测同一张 cos 图：8.11MB 交给谷歌 Lens 要 28.5 秒，
 // 缩到 212KB 只要 10.4 秒，召回并没有掉（70 条 vs 77 条）。4K 长截图正好落在这个区间。
+// 这条是「lens 提速线」，只在 lens 位于本轮引擎列表里时生效；其它引擎按下面各自的上限算。
 const MAX_UPLOAD_BYTES = Math.round(4.5 * 1024 * 1024);
 const SHRINK_MAX_EDGE = 1600;
+const SHRINK_MIN_EDGE = 480;
+const SHRINK_QUALITY = 0.85;
+
+// 各引擎对「上传图片字节」的体积上限（字节）。数值取自 search-by-image 8.5.4
+// src/utils/data.js 的 maxImageUploadSize：googleLens api 20MB、yandex api 5MB、
+// saucenao ui 15MB、iqdb ui 8MB；trace.moe（表里的 whatanime）与百度 ui 为 Infinity，不设闸。
+// 只管「真的把字节传上去」的引擎；bing/google 走公网 URL（imgurl / uploadbyurl），不在这张表里。
+export const ENGINE_SIZE_LIMITS = {
+  lens: 20 * 1024 * 1024,
+  yandex: 5 * 1024 * 1024,
+  saucenao: 15 * 1024 * 1024,
+  iqdb: 8 * 1024 * 1024,
+  tracemoe: Infinity,
+  baidu: Infinity
+};
+
+// 「失败降级压缩循环」的参数：引擎回「图太大 / 413」这类错时，先压到 1.5MB 再试一次；
+// 原图本来就小（< 350KB）就不折腾了，直接算失败。
+const SIZE_RETRY_TARGET_BYTES = Math.round(1.5 * 1024 * 1024);
+const SIZE_RETRY_MIN_BYTES = 350 * 1024;
+const SIZE_RETRY_ENGINES = new Set(['yandex', 'saucenao', 'iqdb', 'tracemoe']);
+
+/**
+ * 按本轮引擎的体积上限，算这一轮要不要先压图、压到多小。
+ * - lens 在列时沿用 4.5MB 提速线（压的是速度不是上限）；
+ * - 其余引擎只看各自上限：原图不超过任何需要的上限，就不为压图去开 Edge 白压一遍；
+ * - target 是「压到不超过它」；needsShrink=false 时保持原图。
+ */
+export function planImageBudget(engines, bytesLen) {
+  const list = Array.isArray(engines) ? engines : [];
+  const lensSpeed = list.includes('lens') ? MAX_UPLOAD_BYTES : Infinity;
+  const minLimit = Math.min(...list.map((id) => ENGINE_SIZE_LIMITS[id] ?? Infinity), Infinity);
+  const threshold = Math.min(lensSpeed, minLimit);
+  const size = Number(bytesLen) || 0;
+  const needsShrink = Number.isFinite(threshold) && size > threshold;
+  return { needsShrink, target: needsShrink ? threshold : Infinity, threshold, minLimit };
+}
+
+// 引擎报的错像不像「嫌图太大」：只认明确的 413 / too large / 超限类说法，宁可不重试也不误判。
+const SIZE_ERROR_RE = /(?:HTTP\s*413|payload too large|entity too large|file.{0,12}too (?:large|big)|image.{0,16}too (?:large|big)|too (?:large|big)|exceeds?.{0,24}(?:limit|size|maximum)|size limit|maximum (?:file|image) size|(?:超出|超过|过大|太大).{0,12}(?:大小|体积|上限|限制|MB))/i;
+export function isSizeLimitError(message) {
+  return SIZE_ERROR_RE.test(String(message ?? ''));
+}
 
 /**
  * 图太大时借已经开着的无头 Edge 的 canvas 压一遍（零新增依赖）。
- * 只缩长边到 1600 并转 JPEG 85，不做裁剪 —— 认人靠的是整张图的构图。
+ * 先缩长边到 1600 并转 JPEG 85；压完还超过 targetBytes 就把长边每次减 200 重来，
+ * 直到压进目标或退到 480 地板（照 search-by-image 的降级循环）。
+ * 不做裁剪 —— 认人靠的是整张图的构图。
  */
-async function shrinkImage(bytes, mimeType, { exe, timeoutMs = 30000, onLog } = {}) {
-  if (!bytes || bytes.length <= MAX_UPLOAD_BYTES) return { bytes, mimeType, shrunk: false };
+async function shrinkImage(bytes, mimeType, { exe, timeoutMs = 30000, onLog, targetBytes = MAX_UPLOAD_BYTES } = {}) {
+  if (!bytes || bytes.length <= targetBytes) return { bytes, mimeType, shrunk: false };
   const state = await ensureBrowser({ timeoutMs, exe });
   await state.send('Page.enable');
   await state.send('Page.navigate', { url: 'about:blank' });
   await sleep(200);
   const b64 = Buffer.from(bytes).toString('base64');
   const mime = mimeType || 'image/jpeg';
+  const target = Math.max(1, Math.round(Number(targetBytes) || MAX_UPLOAD_BYTES));
   // data: URL 不会被判定成跨域污染画布，toDataURL 能正常取回来
   const expression = `(async () => {
     const img = new Image();
     img.src = 'data:${mime};base64,${b64}';
     await img.decode();
-    const edge = Math.max(img.width, img.height);
-    const scale = edge > ${SHRINK_MAX_EDGE} ? ${SHRINK_MAX_EDGE} / edge : 1;
+    const side = Math.max(img.width, img.height);
+    let edge = Math.min(${SHRINK_MAX_EDGE}, side);
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(img.width * scale));
-    canvas.height = Math.max(1, Math.round(img.height * scale));
     const ctx = canvas.getContext('2d');
-    // 透明 PNG 转 JPEG 会变黑底，先铺白再画
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL('image/jpeg', 0.85);
+    let out = '';
+    let rounds = 0;
+    while (true) {
+      const scale = side > edge ? edge / side : 1;
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
+      // 透明 PNG 转 JPEG 会变黑底，先铺白再画
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      out = canvas.toDataURL('image/jpeg', ${SHRINK_QUALITY});
+      rounds += 1;
+      const approx = Math.floor((out.length - out.indexOf(',') - 1) * 0.75);
+      if (approx <= ${target} || edge <= ${SHRINK_MIN_EDGE}) break;
+      edge = Math.max(${SHRINK_MIN_EDGE}, edge - 200);
+    }
+    return JSON.stringify({ dataUrl: out, edge, rounds });
   })()`;
   const result = await state.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-  const dataUrl = String(result?.result?.value ?? '');
+  const raw = String(result?.result?.value ?? '');
+  let parsed = null;
+  try { parsed = JSON.parse(raw); } catch { parsed = { dataUrl: raw }; }
+  const dataUrl = String(parsed?.dataUrl ?? '');
   const comma = dataUrl.indexOf(',');
   if (comma < 0) throw new Error('canvas 没有返回图像');
   const out = new Uint8Array(Buffer.from(dataUrl.slice(comma + 1), 'base64'));
   if (!out.length) throw new Error('canvas 压缩结果为空');
   if (typeof onLog === 'function') {
-    onLog(`[鱼鱼找鸡] 图太大（${(bytes.length / 1024 / 1024).toFixed(1)}MB），先压到 ${Math.round(out.length / 1024)}KB 再查`);
+    const over = out.length > target ? `（仍超目标 ${(target / 1024 / 1024).toFixed(1)}MB）` : '';
+    onLog(`[鱼鱼找鸡] 图太大（${(bytes.length / 1024 / 1024).toFixed(1)}MB），压到 ${Math.round(out.length / 1024)}KB 再查${over}（长边 ${parsed?.edge ?? '?'}，重压 ${parsed?.rounds ?? 1} 次）`);
   }
-  return { bytes: out, mimeType: 'image/jpeg', shrunk: true };
+  return { bytes: out, mimeType: 'image/jpeg', shrunk: true, edge: parsed?.edge ?? null, rounds: parsed?.rounds ?? 1 };
 }
 
 // 用浏览器打开一个页面并取回 DOM。串行（一个 page，一次一个引擎）。
@@ -1370,8 +1432,68 @@ export function parseBaiduDom(html) {
   });
 }
 
+// ── Yandex HTTP 直传（优化清单 N20，思路来自 search-by-image 8.5.4 的 yandex.js）──
+// 老路：图床传公网 → 无头 Edge 开 `?url=` 结果页读 DOM（9–13 秒，还要付图床和浏览器冷启动）。
+// 新路：POST /images/touch/search?rpt=imageview&format=json 直传图片字节 → 拿 cbirId →
+//       GET /images/search?cbir_id=… 结果页 HTML → 同一套 parseYandexDom 抽外链。
+// 2026-12-21 实测：yandex.com 在本机只剩「service is under construction」维护页（浏览器那条路
+// 因此跑了 11.3 秒、交回 0 条）；yandex.ru 正常：上传 3.4s + 结果页 1.6s ≈ 5s、10 条候选。
+// 整条链路不需要公网图床，也不需要开浏览器。结果页要整页读（外链在 300KB 之后），不能走 safeFetch 的 50k 截断。
+const YANDEX_HTTP_HOSTS = ['yandex.ru', 'yandex.com'];
+
+export async function yandexHttpSearch(bytes, mimeType, { timeoutMs = 25000, onLog } = {}) {
+  const errors = [];
+  // 总预算对齐 record 的 30 秒硬超时：两个域名共用一份 deadline，别让第一个域名超时后第二个还在跑
+  const deadline = Date.now() + Math.max(8000, Math.min(Number(timeoutMs) || 25000, 26000));
+  const remain = () => deadline - Date.now();
+  for (const host of YANDEX_HTTP_HOSTS) {
+    if (remain() < 2500) break;
+    const started = Date.now();
+    try {
+      const uploadUrl = `https://${host}/images/touch/search?rpt=imageview&format=json&request=` +
+        encodeURIComponent(JSON.stringify({ blocks: [{ block: 'cbir-uploader__get-cbir-id' }] }));
+      if (!hostAllowed(uploadUrl)) throw new Error('域名不在白名单');
+      const form = new FormData();
+      form.append('upfile', new Blob([bytes], { type: mimeType || 'image/jpeg' }), mimeType === 'image/png' ? 'blob.png' : 'blob.jpg');
+      const res = await fetch(uploadUrl, {
+        method: 'POST',
+        body: form,
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'X-Requested-With': 'XMLHttpRequest',
+          Accept: 'application/json, text/javascript, */*; q=0.01',
+          'Accept-Language': 'en-US,en;q=0.9'
+        },
+        signal: AbortSignal.timeout(Math.min(15000, remain()))
+      });
+      const text = await res.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch { /* 非 JSON 在下面按失败处理 */ }
+      const params = json?.blocks?.[0]?.params;
+      if (!res.ok || !params?.cbirId) {
+        const hint = /under construction/i.test(text) ? '（该域名当前只回维护页）' : '';
+        throw new Error(`${host} 没给 cbirId：HTTP ${res.status}${hint}`);
+      }
+      const pageUrl = `https://${host}/images/search?cbir_id=${encodeURIComponent(params.cbirId)}&rpt=imageview&tabInt=1&url=${encodeURIComponent(params.originalImageUrl || '')}`;
+      const page = await fetch(pageUrl, {
+        headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html,application/xhtml+xml', 'Accept-Language': 'en-US,en;q=0.9' },
+        signal: AbortSignal.timeout(Math.min(12000, Math.max(2000, remain())))
+      });
+      const html = await page.text();
+      if (!page.ok || !html) throw new Error(`${host} 结果页 HTTP ${page.status}`);
+      const found = parseYandexDom(html);
+      if (!found.length) throw new Error(`${host} 结果页里没有外链`);
+      if (typeof onLog === 'function') onLog(`[鱼鱼找鸡] yandex 直连接口 ${host} 用时 ${Date.now() - started}ms`);
+      return found;
+    } catch (error) {
+      errors.push(`${host}：${String(error?.message ?? error).slice(0, 80)}`);
+    }
+  }
+  throw new Error(`HTTP 直传失败（${errors.join('；') || '预算不足'}）`);
+}
+
 // 浏览器引擎：把图片先传到一个「能收图」的临时宿主是不行的（要公网），
-// 所以 Yandex/Bing/百度都只能靠「已上传到公网」的图片 URL —— 这里明确拒绝，
+// 所以 Bing/百度/谷歌都只能靠「已上传到公网」的图片 URL —— 这里明确拒绝，
 // 由调用方决定是否降级（当前实现：跳过并在 failures 里说明）。
 async function browserEngineSearch(engine, bytes, mimeType, { timeoutMs, onLog, publicUrl }) {
   if (!publicUrl) {
@@ -1380,10 +1502,6 @@ async function browserEngineSearch(engine, bytes, mimeType, { timeoutMs, onLog, 
   if (engine === 'bing') {
     const html = await browserHtml(`https://www.bing.com/images/search?q=${encodeURIComponent(`imgurl:${publicUrl}`)}&view=detailv2&iss=sbi`, { timeoutMs });
     return parseBingDom(html);
-  }
-  if (engine === 'yandex') {
-    const html = await browserHtml(`https://yandex.com/images/search?rpt=imageview&url=${encodeURIComponent(publicUrl)}`, { timeoutMs });
-    return parseYandexDom(html);
   }
   if (engine === 'baidu') {
     const html = await browserHtml(`https://graph.baidu.com/details?isfromtusoupc=1&tn=pc&carousel=0&image=${encodeURIComponent(publicUrl)}`, { timeoutMs });
@@ -1403,12 +1521,17 @@ async function browserEngineSearch(engine, bytes, mimeType, { timeoutMs, onLog, 
 export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 25000, onLog, publicUrl, publicUrlProvider, browserExe, tempDir, proxy = '' } = {}) {
   // 浏览器是单例、代理是启动参数：本次要走的通道先摆好（空串 = 直连）
   setBrowserProxy(proxy);
-  // 超大图先压一遍：4000px 上下的长截图交给 Lens 要多花十几秒，压完体积掉一个数量级。
+  const list = (Array.isArray(engines) && engines.length ? engines : ['saucenao'])
+    .filter((id) => ENGINE_IDS.includes(id));
+  // 超大图先压一遍（N21：按本轮引擎的体积上限表算，不再一律 4.5MB）：
+  // - lens 在列时照旧走 4.5MB 提速线（4000px 上下的长截图交给 Lens 要多花十几秒）；
+  // - 只跑 yandex / saucenao 等 HTTP 引擎时，原图没过它自己的上限，就不为压图去开 Edge。
   // 浏览器反正这一轮也要开（lens 就在同一个浏览器里跑），所以压缩几乎不额外付冷启动。
-  if (bytes && bytes.length > MAX_UPLOAD_BYTES) {
+  const budget = planImageBudget(list, bytes ? bytes.length : 0);
+  if (budget.needsShrink) {
     try {
       const shrunk = await withBrowserLock(
-        () => shrinkImage(bytes, mimeType, { exe: browserExe, timeoutMs, onLog }),
+        () => shrinkImage(bytes, mimeType, { exe: browserExe, timeoutMs, onLog, targetBytes: budget.target }),
         onLog
       );
       if (shrunk?.shrunk) {
@@ -1416,23 +1539,28 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
         mimeType = shrunk.mimeType;
       }
     } catch (error) {
-      // 压不了就按原图继续：大不了慢一点，不能因为压缩失败把整轮查询废掉
+      // 压不了就按原图继续：大不了慢一点，不能因为压缩失败把整轮查询废掉；
+      // 下面 runEngine 顶部还有一道按引擎上限的闸，超了只跳过那一个引擎。
       if (typeof onLog === 'function') {
         onLog(`[鱼鱼找鸡] 压图失败，按原图继续：${String(error?.message ?? error).slice(0, 60)}`);
       }
     }
   }
-  const list = (Array.isArray(engines) && engines.length ? engines : ['saucenao'])
-    .filter((id) => ENGINE_IDS.includes(id));
   const candidates = [];
   const failures = [];
   const enginesUsed = [];
-  // 「按 URL 搜」的引擎：只有它们要公网直链，lens 与百度都是本地文件上传
-  const NEEDS_PUBLIC_URL = new Set(['yandex', 'bing', 'google']);
+  // 「按 URL 搜」的引擎：只有它们要公网直链，lens 与百度都是本地文件上传；
+  // yandex 已改 HTTP 直传（自己上传字节），不再要公网图床。
+  const NEEDS_PUBLIC_URL = new Set(['bing', 'google']);
   // 调用方直接给了 publicUrl 就当已经传过，不再问 provider
   let publicUrlTried = Boolean(publicUrl);
 
   const runEngine = async (engine) => {
+    // 体积上限闸（N21）：压图失败或压到底仍超上限时，别把注定被拒的图传上去，直接给出人话原因。
+    const hardLimit = ENGINE_SIZE_LIMITS[engine];
+    if (Number.isFinite(hardLimit) && bytes && bytes.length > hardLimit) {
+      throw new Error(`图片 ${(bytes.length / 1024 / 1024).toFixed(1)}MB 超过 ${engine} 上限 ${Math.round(hardLimit / 1024 / 1024)}MB，未上传`);
+    }
     if (engine === 'saucenao') return saucenaoSearch(bytes, mimeType, { timeoutMs, onLog });
     if (engine === 'iqdb') return iqdbSearch(bytes, mimeType, { timeoutMs, onLog });
     if (engine === 'tracemoe') return tracemoeSearch(bytes, mimeType, { timeoutMs, onLog });
@@ -1467,10 +1595,13 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
         try { fs.rmSync(file, { force: true }); } catch {}
       }
     }
+    // yandex：HTTP 直传 + 结果页直抓（不碰浏览器、不要公网图床）
+    if (engine === 'yandex') return yandexHttpSearch(bytes, mimeType, { timeoutMs, onLog });
     if (BROWSER_ENGINES.has(engine)) return browserEngineSearch(engine, bytes, mimeType, { timeoutMs, onLog, publicUrl });
     throw new Error('未实现的引擎');
   };
 
+  const sizeRetried = new Set();
   const record = async (engine, task) => {
     const started = Date.now();
     // 每个引擎都带硬超时：浏览器那台最容易卡在 CDP 上，之前 Yandex 就是因为
@@ -1479,7 +1610,7 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
     // （早上只有 9 秒），22 秒那档会让主力引擎每次都白等 + 触发 10 分钟熔断，直接废掉整轮。
     const limit = engine === 'lens'
       ? 45000
-      : (engine === 'baidu' ? 45000 : (BROWSER_ENGINES.has(engine) ? 30000 : Math.max(timeoutMs, 15000)));
+      : (engine === 'baidu' ? 45000 : ((BROWSER_ENGINES.has(engine) || engine === 'yandex') ? 30000 : Math.max(timeoutMs, 15000)));
     let timer = null;
     try {
       const found = await Promise.race([
@@ -1496,7 +1627,35 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
       }
       if (onLog) onLog(`[鱼鱼找鸡] ${engine} 完成 ${Date.now() - started}ms，结果 ${Array.isArray(found) ? found.length : 0} 条`);
     } catch (error) {
-      const reason = String(error?.message ?? error);
+      let reason = String(error?.message ?? error);
+      // 失败降级压缩循环（N21）：引擎回「图太大 / 413」时，压一档到 1.5MB 再试一次；
+      // 重试成功后 `bytes` 也换成压过的，后面还没跑的引擎直接用小的那份。
+      if (isSizeLimitError(reason) && SIZE_RETRY_ENGINES.has(engine) && bytes && bytes.length > SIZE_RETRY_MIN_BYTES && !sizeRetried.has(engine)) {
+        sizeRetried.add(engine);
+        if (onLog) onLog(`[鱼鱼找鸡] ${engine} 报图太大类错误（${reason.slice(0, 60)}…），降级压缩后再试一次`);
+        try {
+          const smaller = await withBrowserLock(
+            () => shrinkImage(bytes, mimeType, { exe: browserExe, timeoutMs, onLog, targetBytes: SIZE_RETRY_TARGET_BYTES }),
+            onLog
+          );
+          if (smaller?.shrunk && smaller.bytes.length < bytes.length) {
+            bytes = smaller.bytes;
+            mimeType = smaller.mimeType;
+            const retried = await task();
+            enginesUsed.push(engine);
+            if (Array.isArray(retried) && retried.length) {
+              for (const item of retried) candidates.push({ ...item, engine });
+            } else {
+              failures.push({ engine, reason: '空结果（降级压缩重试）' });
+            }
+            if (onLog) onLog(`[鱼鱼找鸡] ${engine} 降级重试完成 ${Date.now() - started}ms，结果 ${Array.isArray(retried) ? retried.length : 0} 条`);
+            return;
+          }
+          reason = `${reason}；压图没把体积降下来`;
+        } catch (error2) {
+          reason = `${reason}；降级压缩失败：${String(error2?.message ?? error2).slice(0, 60)}`;
+        }
+      }
       failures.push({ engine, reason });
       if (onLog) onLog(`[鱼鱼找鸡] ${engine} 失败 ${Date.now() - started}ms：${reason}`);
       // 谷歌按 IP 判「异常流量」时会稳定跳 /sorry，换 profile 也没用 —— 失败一次就先歇一会儿。
@@ -1552,7 +1711,7 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
       if (onLog) onLog(`[鱼鱼找鸡] lens 已经认出账号，${engine === 'baidu' ? '百度识图' : 'Yandex'} 这次不用跑`);
       continue;
     }
-    // 图床惰性化：lens 吃的是本地文件字节，只有 yandex / bing / google 这一拨要公网直链。
+    // 图床惰性化：lens 吃的是本地文件字节，yandex 走 HTTP 直传，只有 bing / google 这一拨要公网直链。
     // 而 lens 一旦认出账号，它们在上面那条短路里就不跑了 —— 提前上传等于白付 1–2 秒网络和一次失败风险。
     // 所以挪到「真要跑 URL 类引擎」这一刻才上传，且一次任务只试一次。
     if (NEEDS_PUBLIC_URL.has(engine)) {
@@ -1565,19 +1724,21 @@ export async function reverseSearch(bytes, mimeType, { engines, timeoutMs = 2500
           publicUrl = '';
         }
       }
-      // 没有直链就别让 yandex 去开一个空的 ?url= 页面 —— 实测会卡到 CDP 25 秒超时，把整轮拖死
+      // 没有直链就别让 bing / google 去开一个空的 ?url= 页面 —— 实测会卡到 CDP 25 秒超时，把整轮拖死
       if (!publicUrl) {
         failures.push({ engine, reason: '没有公网直链，跳过' });
         if (onLog) onLog(`[鱼鱼找鸡] 没有公网直链，${engine} 本次跳过`);
         continue;
       }
     }
-    await record(engine, () => withBrowserLock(() => runEngine(engine), onLog));
+    // yandex 走 HTTP 直传、不开浏览器，不占浏览器锁：别的轮次正开着 Edge 跑 lens 时它照跑
+    await record(engine, () => (engine === 'yandex' ? runEngine(engine) : withBrowserLock(() => runEngine(engine), onLog)));
     if (failures.some((item) => item.engine === engine && /RATE_LIMITED|403/i.test(item.reason))) await sleep(1200);
   }
   // 任务结束就把浏览器收掉。跨任务留着复用看起来省了 3~4 秒冷启动，实际上很容易
   // 撞上「进程还在、CDP 全哑」，然后整轮查询每个引擎干等 45 秒 —— 宁可每次都重开。
-  if (serial.length) {
+  // N21：本轮没有串行引擎（只跑 saucenao 等纯网络引擎）但压图把 Edge 开起来了，也要收掉。
+  if (serial.length || browserRunning()) {
     try { await closeBrowser(); } catch { /* 关不掉不影响结果 */ }
   }
   return { candidates, failures, enginesUsed };

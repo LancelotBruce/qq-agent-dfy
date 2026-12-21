@@ -162,8 +162,68 @@ export function createMediaReader({ cfg, transport, capability, log = console, f
     } catch { _niCache = null; }
     return _niCache;
   }
-  function sliceOptions() {
-    const cfg = readCfg().media?.slice ?? {};
+  // ---------- 内联体积预算：主进程原生后端降采样兜底 ----------
+  // 本机没有 ffmpeg（`ffmpeg`/`ffprobe` 都不在 PATH 上），原来所有 >512 KB 的图和 GIF
+  // 都会走「ffmpeg 压不下来 → 原图直塞」这条回退，实测出现过单张 GIF 4.7 MB 全量内联、
+  // 整轮请求体 6.4 MB。这里用 Electron nativeImage 补一条降采样兜底，与 ffmpeg 无关。
+  const INLINE_PART_BUDGET = 1200 * 1024; // 单张 data URL 字符预算（≈875 KB 原始字节）
+  // 没有可用降采样后端时的硬天花板：只是「偏大」就维持原样（宁可费点 token 也别把图弄丢），
+  // 真的离谱（实测单张 GIF 内联后 6.4 MB）才退化成一句说明。
+  const INLINE_HARD_CEILING = 3 * 1024 * 1024;
+  async function shrinkViaNative(data, budgetChars, signal) {
+    const ni = await nativeImageBackend();
+    if (!ni || typeof ni.createFromBuffer !== 'function') return null;
+    if (signal?.aborted) throw signal.reason ?? new Error('媒体读取已中止');
+    let img;
+    try { img = ni.createFromBuffer(data.buffer); } catch { return null; }
+    const size = img?.getSize?.() ?? {};
+    if (!size.width || !size.height) return null;
+    const longSide = Math.max(size.width, size.height);
+    for (const maxSide of [1568, 1024, 768, 512]) {
+      if (signal?.aborted) throw signal.reason ?? new Error('媒体读取已中止');
+      const ratio = Math.min(1, maxSide / longSide);
+      let scaled = img;
+      if (ratio < 1) {
+        try {
+          scaled = img.resize({
+            width: Math.max(1, Math.round(size.width * ratio)),
+            height: Math.max(1, Math.round(size.height * ratio)),
+            quality: 'good',
+          });
+        } catch { continue; }
+      }
+      for (const quality of [80, 70, 60, 50]) {
+        let buf;
+        try { buf = scaled.toJPEG(quality); } catch { buf = null; }
+        if (!buf?.length) continue;
+        // data URL 里 base64 占 4/3，留 32 字符给前缀
+        if (buf.length * 4 / 3 + 32 <= budgetChars) {
+          try { return imageBytes(buf, Math.max(buf.length, 1)); } catch { return null; }
+        }
+      }
+    }
+    return null;
+  }
+  // 兜底闸门：超过单张预算就先降采样；降不下来就退化成一句说明，绝不把多 MB 原图塞进请求。
+  async function capInline(result, source, signal) {
+    const parts = Array.isArray(result?.parts) ? result.parts : [];
+    const inline = parts.filter((part) => part?.type === 'image_url' && typeof part.image_url?.url === 'string');
+    if (!inline.length) return result;
+    const total = inline.reduce((sum, part) => sum + part.image_url.url.length, 0);
+    if (total <= INLINE_PART_BUDGET) return result;
+    const shrunk = source ? await shrinkViaNative(source, INLINE_PART_BUDGET, signal) : null;
+    if (shrunk) {
+      return { ...result, ...shrunk, parts: [{ type: 'image_url', image_url: { url: shrunk.dataUrl } }], converted: 'native-downscale' };
+    }
+    const kb = Math.round(source?.bytes ? source.bytes / 1024 : total / 1024);
+    if (total <= INLINE_HARD_CEILING) return result; // 压不下来但不算离谱：保持原样，别丢图
+    return {
+      ...result,
+      parts: [{ type: 'text', text: `[图片过大：约 ${kb} KB，超过单张内联预算，且本机压不下来（没有 ffmpeg），本轮已略过这张]` }],
+      converted: 'skipped-too-large',
+    };
+  }
+  function sliceOptions() {    const cfg = readCfg().media?.slice ?? {};
     return { ...SLICE_DEFAULTS, ...cfg };
   }
   async function sliceLongImage(data, signal, opts, ni) {
@@ -321,7 +381,10 @@ export function createMediaReader({ cfg, transport, capability, log = console, f
       return { ...data, parts: [{ type: 'image_url', image_url: { url: data.dataUrl } }] };
     });
   }
-  const imageParts = (media, options = {}) => operation(options.signal, async (signal) => convertImage(await readImage(media, { ...options, signal }), signal));
+  const imageParts = (media, options = {}) => operation(options.signal, async (signal) => {
+    const data = await readImage(media, { ...options, signal });
+    return capInline(await convertImage(data, signal), data, signal);
+  });
 
   async function framesAvailable(signal) {
     if (readCfg().skills?.['video-frames']?.enabled === false) return false;

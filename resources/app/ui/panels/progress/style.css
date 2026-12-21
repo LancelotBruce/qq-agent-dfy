@@ -202,6 +202,28 @@ body[data-panel="progress"] > main {
 .viper-tip { font-size: 10.5px; color: var(--faint); }
 button.sm { min-height: 24px; padding: 2px 9px; font-size: 11px; border-radius: var(--r-sm); }
 
+/* ── 调试注入词 ── */
+.prev { margin-top: 10px; padding-top: 9px; border-top: 1px dashed var(--line); }
+.prev-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.prev-title { font-size: 11.5px; font-weight: 600; }
+.prev-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+.prev-tab {
+  font: inherit; font-size: 10.5px; color: var(--muted); background: transparent;
+  border: 1px solid var(--line-strong); border-radius: var(--r-pill); padding: 2px 9px; cursor: pointer;
+}
+.prev-tab.on { color: var(--text); border-color: var(--accent-line); background: var(--surface-2); }
+.prev-head button[data-prev-refresh] { margin-left: auto; }
+.prev-facts { font-size: 10.5px; color: var(--faint); margin-top: 6px; font-variant-numeric: tabular-nums; }
+.prev-text {
+  margin: 5px 0 0; padding: 8px 10px; max-height: 240px; overflow: auto;
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-sm);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11px; line-height: 1.65;
+  color: var(--text); white-space: pre-wrap; word-break: break-word;
+}
+.prev-text:focus { border-color: var(--accent-line); outline: none; }
+.prev-note { font-size: 10.5px; color: var(--faint); margin-top: 5px; line-height: 1.55; }
+.prev-empty { font-size: 11px; color: var(--faint); }
+
 /* ── 插件增减 ── */
 .plugs { padding: 9px 11px 8px; }
 .plug-add { display: flex; gap: 6px; align-items: center; }

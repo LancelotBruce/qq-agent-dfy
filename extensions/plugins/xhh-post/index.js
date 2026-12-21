@@ -471,6 +471,66 @@ async function fetchComments(id, { limit = 8, signal } = {}) {
 let apiCfgCache = null;
 let apiCfgAt = 0;
 const API_CFG_TTL_MS = 60 * 1000; // 控制台换渠道/改 Key，等一分钟自动生效，不用重启客户端
+
+// 模型健康状态：写进「插件工作进度」面板，出问题时不必翻日志
+let modelState = { ok: null, at: 0, keySource: '', provider: '', lastError: '' };
+
+/**
+ * 1.3.1：按 api.provider 去 providers[] / dshProviderKeys 取 Key。
+ * 为什么：config.api.apiKey 是历史字段，控制台换渠道只动 providers[]，两者会错配。
+ * 12-10 起 api.apiKey 一直是天翼那把 55 位 Key，而 baseUrl 是 api.deepseek.com，
+ * 插件每次调用都 401、静默降级成规则摘要，藏了一整天；宿主自身对话却正常，
+ * 因为宿主按 provider id 取 Key，只有读 api.apiKey 的插件会中招。
+ */
+function pickProvider(cfgJson, providerId) {
+  const providers = cfgJson?.providers;
+  const list = Array.isArray(providers)
+    ? providers
+    : (providers && typeof providers === 'object'
+      ? Object.entries(providers).map(([k, v]) => ({ id: k, ...(v || {}) }))
+      : []);
+  const id = String(providerId || '');
+  const p = id ? list.find((x) => String(x?.id || '') === id) : null;
+  const dsh = (cfgJson?.dshProviderKeys && typeof cfgJson.dshProviderKeys === 'object') ? cfgJson.dshProviderKeys : {};
+  const providerKey = p?.apiKey ? String(p.apiKey) : '';
+  const dshKey = id && dsh[id] ? String(dsh[id]) : '';
+  return {
+    id,
+    entry: p,
+    // providers[] 里两种写法都出现过：内置的 deepseek-cloud 用 baseURL，控制台新建的用 baseUrl
+    baseUrl: String(p?.baseUrl || p?.baseURL || p?.base_url || '').replace(/\/+$/, ''),
+    key: providerKey || dshKey,
+    keySource: providerKey ? 'providers' : (dshKey ? 'dshProviderKeys' : '')
+  };
+}
+
+/**
+ * 1.3.1：按 api.provider / api.visionProvider 分别去 providers[] / dshProviderKeys 取 Key。
+ * 为什么：config.api.apiKey 是历史字段，控制台换渠道只动 providers[]，两者会错配。
+ * 12-10 起 api.apiKey 一直是天翼那把 55 位 Key，配的却是 deepseek 的 baseUrl，
+ * 插件每次调用都 401、静默降级成规则摘要，藏了一整天；宿主自身对话却正常，
+ * 因为宿主按 provider id 取 Key，只有读 api.apiKey 的插件会中招。
+ * 视觉模型常常和主模型不同渠道（visionProvider 指向别家），也必须分开取，否则模型名对不上。
+ */
+function resolveApiEndpoint(cfgJson, a) {
+  const main = pickProvider(cfgJson, a?.provider);
+  const apiKey = main.key || (a?.apiKey ? String(a.apiKey) : '');
+  if (!apiKey) return null;
+  const baseUrl = String(main.baseUrl || a?.baseUrl || '').replace(/\/+$/, '');
+  if (!baseUrl) return null;
+  const vId = String(a?.visionProvider || a?.provider || '');
+  const vis = vId && vId !== main.id ? pickProvider(cfgJson, vId) : main;
+  return {
+    baseUrl,
+    apiKey,
+    keySource: main.key ? main.keySource : 'api.apiKey',
+    providerId: main.id,
+    visionBaseUrl: String(vis.baseUrl || baseUrl).replace(/\/+$/, ''),
+    visionApiKey: vis.key || apiKey,
+    visionKeySource: vis.key ? vis.keySource : (main.key ? main.keySource : 'api.apiKey'),
+    visionProviderId: vId || main.id
+  };
+}
 function readApiConfig() {
   if (apiCfgCache && Date.now() - apiCfgAt < API_CFG_TTL_MS) return apiCfgCache;
   apiCfgCache = null;
@@ -494,10 +554,17 @@ function readApiConfig() {
         continue;
       }
       const a = cfgJson?.api || {};
-      if (a.baseUrl && a.apiKey) {
+      const resolved = resolveApiEndpoint(cfgJson, a);
+      if (resolved) {
         apiCfgCache = {
-          baseUrl: String(a.baseUrl).replace(/\/+$/, ''),
-          apiKey: String(a.apiKey),
+          baseUrl: resolved.baseUrl,
+          apiKey: resolved.apiKey,
+          keySource: resolved.keySource,
+          providerId: resolved.providerId,
+          visionBaseUrl: resolved.visionBaseUrl,
+          visionApiKey: resolved.visionApiKey,
+          visionKeySource: resolved.visionKeySource,
+          visionProviderId: resolved.visionProviderId,
           model: String(a.model || ''),
           visionModel: String(a.visionModel || a.model || ''),
           visionEnabled: a.vision === true,
@@ -507,7 +574,7 @@ function readApiConfig() {
         apiCfgAt = Date.now();
         return apiCfgCache;
       }
-      scanned.push(`${name}:没有 baseUrl/apiKey`);
+      scanned.push(`${name}:没有可用的 baseUrl/apiKey`);
     }
   } catch (e) {
     warn(`读模型配置失败：${e?.message ?? e}`);
@@ -516,31 +583,44 @@ function readApiConfig() {
   return null;
 }
 
-async function chatJson(messages, { maxTokens = 900, temperature = 0.5, signal, model, thinking } = {}) {
+async function chatJson(messages, { maxTokens = 900, temperature = 0.5, signal, model, thinking, vision = false } = {}) {
   const a = readApiConfig();
   if (!a) throw new Error('没找到模型配置');
-  const res = await netFetch(`${a.baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${a.apiKey}`
-    },
-    body: JSON.stringify({
-      model: model || a.model,
-      messages,
-      max_tokens: maxTokens,
-      temperature,
-      stream: false,
-      ...(thinking ? { thinking } : {})
-    }),
-    signal: signal ?? AbortSignal.timeout(Math.min(a.timeoutMs, 90000))
-  });
+  const baseUrl = vision ? (a.visionBaseUrl || a.baseUrl) : a.baseUrl;
+  const apiKey = vision ? (a.visionApiKey || a.apiKey) : a.apiKey;
+  let res;
+  try {
+    res = await netFetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model: model || a.model,
+        messages,
+        max_tokens: maxTokens,
+        temperature,
+        stream: false,
+        ...(thinking ? { thinking } : {})
+      }),
+      signal: signal ?? AbortSignal.timeout(Math.min(a.timeoutMs, 90000))
+    });
+  } catch (e) {
+    noteModelFail(e, { baseUrl, keySource: vision ? a.visionKeySource : a.keySource, providerId: vision ? a.visionProviderId : a.providerId });
+    throw e;
+  }
   if (!res.ok) {
     const t = await res.text().catch(() => '');
-    throw new Error(`模型 HTTP ${res.status} ${t.slice(0, 120)}`);
+    const err = new Error(`模型 HTTP ${res.status} ${t.slice(0, 120)}`);
+    err.httpStatus = res.status;
+    err.auth = res.status === 401 || res.status === 403;
+    noteModelFail(err, { baseUrl, keySource: vision ? a.visionKeySource : a.keySource, providerId: vision ? a.visionProviderId : a.providerId });
+    throw err;
   }
   const j = await res.json();
   const content = j?.choices?.[0]?.message?.content ?? '';
+  noteModelOk({ keySource: vision ? a.visionKeySource : a.keySource, providerId: vision ? a.visionProviderId : a.providerId });
   return String(content);
 }
 
@@ -635,7 +715,12 @@ function tidyTopics(list) {
 
 // 评论分类：模型只负责"每条楼归哪类"，声量（几楼在说）由代码数——别让模型自己报"多数/少数"，
 // 它对声量的判断经常和真实楼数对不上，还会为了写短把整整一类并掉。
-const COMMENT_TAGS = ['接梗', '补设定', '吐槽帖本身', '疑问', '观点', '质疑口径', '实测', '嘲讽', '水'];
+// 1.3.2 补了五类高频但原来会被吞掉的：纠错 / 共鸣 / 求资源 / 对线 / 催更。
+// 原来这些楼不是被塞进"观点"，就是被"实测""疑问""嘲讽"吸收，评论区那种"七嘴八舌"的味道就没了。
+const COMMENT_TAGS = [
+  '接梗', '补设定', '纠错', '共鸣', '实测', '求资源', '疑问',
+  '观点', '质疑口径', '对线', '吐槽帖本身', '催更', '嘲讽', '水'
+];
 
 // 评论里贴的原帖链接、截图链接不能带进话题文案。模型还会把链接截断成
 // "https://www.xiao…" 这种半截，所以从协议头一直清到空白或中文标点为止。
@@ -664,7 +749,7 @@ function refineTag(text, tag) {
 
 // 把逐楼归类聚合成"标签 · 概括（N 楼）"。未归类的楼只要有赞或有点字数，兜到"观点"，
 // 避免某一类被模型整体漏掉时在文案里彻底消失。
-function composeTopics(comments, buckets, { max = 5 } = {}) {
+function composeTopics(comments, buckets, { max = 6 } = {}) {
   const list = Array.isArray(comments) ? comments : [];
   if (!list.length) return [];
   const marks = new Map();
@@ -775,17 +860,17 @@ async function buildSummary(post, comments, { signal } = {}) {
     + '\n\nbuckets 规则（逐楼归类，一条都不许漏）：'
     + '\n- 不要自己写话题清单。给 buckets 数组：[{"i":1,"tag":"实测","gist":"大肥鱼长任务越干越傻"}, …]，'
     + 'i 就是上面评论的序号（1、2、3…），每条主楼都要有一条，不许合并，不许跳过。'
-    + '\n- 标签只能取这九个之一：接梗 / 补设定 / 吐槽帖本身 / 疑问 / 观点 / 质疑口径 / 实测 / 嘲讽 / 水。'
-    + '\n  接梗=顺着梗往下续、改词、谐音、接下一句；补设定=解释原作背景的"懂哥"；'
-    + '吐槽帖本身=只在讨论这条帖子本身怎么发的、抄的谁、发帖人是谁；吐槽模型或产品一律不算，归实测或嘲讽。'
-    + '疑问=真的在求答案（怎么办、求推荐、求解），反问和"这也能…？"这种阴阳怪气不算；'
-    + '质疑口径=质疑数据来源、统计方法、榜单能不能代表全球、平台自己有没有利益——包括"这平台谁在用""统计得到 OpenAI 吗"这类反问；'
-    + '实测=自己真用过，讲 token / 价格 / 能力对比或搭配方案（吐槽用得累、越干越傻也算实测）；嘲讽=笑模型或作者只会烧 token、光吃白饭；'
-    + '观点=正经表态但上面几类都不沾；水=没内容的短回复。'
-    + '\n- gist 写这条楼在说什么，12 字以内，别整段照抄。几楼在说哪一类由程序去数，你绝对不要写"多数 / 不少人 / 少数"。'
-    + '\n- 只要评论在质疑这个榜、这个平台、这份数据（不管语气是陈述还是反问），一律归质疑口径，不要塞进观点或疑问。'
-    + '\n- 短梗句（"又赢了""笑死""绝了"这种）算接梗，不算水，哪怕只有三四个字；水只给跟帖子内容完全无关的纯语气回复。'
-    + '\n- 每个非"水"的类都要出现，哪怕只有一楼；0 赞的水帖标"水"。'
+    + '\n- 标签只能取这十四个之一：接梗 / 补设定 / 纠错 / 共鸣 / 实测 / 求资源 / 疑问 / 观点 / 质疑口径 / 对线 / 吐槽帖本身 / 催更 / 嘲讽 / 水。'
+    + + '\n  接梗=顺梗往下续或谐音接话；补设定=懂哥解释原作背景；纠错=点出具体错处（"这不是 AK 是 M4""第三张图数据写反了"），只说"感觉不对"不算；'
+    + + '共鸣=拿自己经历附和（"我也这样""我肝了三百小时"），只讲感受；实测=真用过并给 token / 价格 / 能力 / 装配细节，吐槽用得累也算实测；'
+    + + '求资源=伸手要东西（原图、BV 号、出处、mod 名、配装表），要答案归疑问；疑问=真求解答，反问和"这也能…？"不算；'
+    + + '质疑口径=质疑数据来源、统计方法、榜单代表性、平台利益，陈述和反问都算；对线=评论之间互怼争谁更强，冲人是它、冲模型或作者是嘲讽；'
+    + + '催更=催下集、等实测、盼官方修；吐槽帖本身=只议论这条帖怎么发的、抄的谁，吐槽模型或产品不算；观点=正经表态但上面都不沾；水=纯语气无内容。'
+    + + '\n- 短梗句（"又赢了""笑死"）算接梗不算水；0 赞的无内容回复标"水"。'
+    + '\n- 问出处 / 求书名 / 求链接 / 求原图 / 求 BV、mod、群号，一律归求资源，句子长、带问号也一样；问怎么做、怎么选、是不是真的才是疑问。'
+    + '\n- 想问出处 / 想看原文，归求资源；说来源不可信、数据有假，才归质疑口径。'
+    + + '\n- gist 写这条楼在说什么，12 字以内，别照抄。几楼属哪一类由程序去数，你绝对不要写"多数 / 不少人 / 少数"。'
+    + + '\n- 有几类标几类，一类只有一楼也照标；但没看到的类型不要硬凑，宁可少一类，也不要把楼塞错地方。'
     + '\n注意：整活圈里"参考文献/出处/抄格式"是玩梗术语，说的是段子的模板来源，不是学术引用，'
     + '不要读成"质疑来源可信度"。梗帖不要给"争议/质疑"这种标签，除非评论区真的在对骂。'
     + '\n评论楼全是 0 赞水回复、没有一句像样的话，buckets 给空数组，别为凑数硬编方向。';
@@ -867,7 +952,7 @@ async function buildSummary(post, comments, { signal } = {}) {
       compressed: tooLong
     };
   } catch (e) {
-    warn(`总结失败，改用规则摘要：${e?.message ?? e}`);
+    warn(`${e?.auth === true ? '模型凭证错，' : '总结失败，'}改用规则摘要：${e?.message ?? e}`);
     // 模型挂了也别糟蹋短帖：有真正文、160 字以内直接照录，大概率是段子或短讯，硬压反而失真。
     // 只有 desc 摘要、没有正文的帖子不在此列——那段是接口给的营销摘要，不是作者原文。
     const brief = String(post.text || '').trim().length > 0 && bodyLen <= 160;
@@ -918,7 +1003,7 @@ async function buildVisionSummary(post, comments, { signal } = {}) {
       },
       ...imgs.map((u) => ({ type: 'image_url', image_url: { url: jpgUrl(u) } }))
     ]
-  }], { model: (readApiConfig() || {}).visionModel, maxTokens: 1000, temperature: 0.2, thinking: { type: 'disabled' }, signal });
+  }], { model: (readApiConfig() || {}).visionModel, maxTokens: 1000, temperature: 0.2, thinking: { type: 'disabled' }, signal, vision: true });
 
   const parse = (out) => {
     const raw = String(out || '').replace(/```(?:json)?/gi, '').trim();
@@ -955,7 +1040,7 @@ async function buildVisionSummary(post, comments, { signal } = {}) {
     summary = clampText(summary, limit);
     return { mode: 'vision', summary, topics: got.topics, byModel: true, compressed: false };
   } catch (e) {
-    warn(`图帖看图失败：${e?.message ?? e}`);
+    warn(`图帖看图失败${e?.auth === true ? '（凭证错）' : ''}：${e?.message ?? e}`);
     // 视觉不可用时静默降级：群里不再出现"画面没解析出来"这种内部话，只留日志。
     return { mode: 'vision', summary: '', topics: commentTopics(comments, 2), byModel: false, none: true, compressed: false };
   }
@@ -1211,6 +1296,50 @@ const PROGRESS_FILE = path.join(DATA_DIR, 'plugin-progress', 'xhh-post.json');
 const PROGRESS_ID = 'xhh-post';
 const PROGRESS_NAME = '小黑盒转发';
 
+/** 只更新 model 字段，running/history 原样保留。 */
+function flushModelState() {
+  try {
+    let cur = {};
+    try { cur = JSON.parse(fs.readFileSync(PROGRESS_FILE, 'utf8')); } catch { /* 首次写 */ }
+    fs.writeFileSync(
+      PROGRESS_FILE,
+      JSON.stringify({
+        id: PROGRESS_ID,
+        name: PROGRESS_NAME,
+        updatedAt: Date.now(),
+        running: Array.isArray(cur.running) ? cur.running : [],
+        history: Array.isArray(cur.history) ? cur.history : [],
+        model: modelState
+      }),
+      'utf8'
+    );
+  } catch { /* 写不进去不影响转发 */ }
+}
+
+function noteModelOk(a) {
+  modelState = { ok: true, at: Date.now(), keySource: a?.keySource || '', provider: a?.providerId || '', lastError: '' };
+  flushModelState();
+}
+
+function noteModelFail(e, a) {
+  const auth = e?.auth === true;
+  const msg = String(e?.message ?? e).slice(0, 200);
+  modelState = {
+    ok: false,
+    at: Date.now(),
+    keySource: a?.keySource || '',
+    provider: a?.providerId || '',
+    baseUrl: String(a?.baseUrl || ''),
+    auth,
+    httpStatus: Number(e?.httpStatus) || 0,
+    lastError: msg
+  };
+  flushModelState();
+  if (auth) {
+    warn(`模型凭证错：baseUrl=${a?.baseUrl || '?'} Key来自=${a?.keySource || '?'}（${msg}）——api.apiKey 与 providers/${a?.providerId || '?'} 的 Key 不一致，或该渠道已失效`);
+  }
+}
+
 /** 插件一加载就把状态文件建出来，面板上这一行才不会是空白。 */
 function initProgressFile() {
   try {
@@ -1218,7 +1347,7 @@ function initProgressFile() {
     if (!fs.existsSync(PROGRESS_FILE)) {
       fs.writeFileSync(
         PROGRESS_FILE,
-        JSON.stringify({ id: PROGRESS_ID, name: PROGRESS_NAME, updatedAt: Date.now(), running: [], history: [] }),
+        JSON.stringify({ id: PROGRESS_ID, name: PROGRESS_NAME, updatedAt: Date.now(), running: [], history: [], model: modelState }),
         'utf8'
       );
     }
@@ -1242,7 +1371,7 @@ function reportProgress(chatKey, startedAt, stage, done = false) {
     }
     fs.writeFileSync(
       PROGRESS_FILE,
-      JSON.stringify({ id: PROGRESS_ID, name: PROGRESS_NAME, updatedAt: now, running: other, history: history.slice(0, 20) }),
+      JSON.stringify({ id: PROGRESS_ID, name: PROGRESS_NAME, updatedAt: now, running: other, history: history.slice(0, 20), model: modelState }),
       'utf8'
     );
   } catch { /* 进度写不进去不影响转发 */ }
@@ -1392,6 +1521,8 @@ export const internals = {
   buildVisionSummary,
   buildCaption,
   figureHint,
+  readApiConfig,
+  resolveApiEndpoint,
   senderAllowed,
   senderIdOf,
   seenRecently

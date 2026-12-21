@@ -138,6 +138,9 @@ export function createHttpServer({ config, log = console, bus = null, staticDir,
   let server = null;
   let actualPort = null;
   const sseClients = new Set();
+  // 第19条缺口②：全局事件序号。与「有没有人在听」无关地递增——断线期间事件照样发生，
+  // 序号照样前进，客户端才能用 last-event-id 的差值判断自己漏了多少。
+  let eventSeq = 0;
   let pingTimer = null;
   let tokenWatch = null;
   function endSseClients() {
@@ -175,6 +178,16 @@ export function createHttpServer({ config, log = console, bus = null, staticDir,
       connection: 'keep-alive',
     });
     res.write('event: hello\ndata: {}\n\n'); // 先写 hello（连接确认，SPEC §9.2）
+    // 第19条缺口②：本服务不缓存历史帧（避免服务端堆无界增长），所以「补课」不是重放，
+    // 而是发一条 resync 带漏掉的条数，让客户端集中重拉快照。序号相等=没漏，不发；
+    // 没带该头=首次连接，也不发，免得每次首连都白刷一遍全量。
+    const rawLastId = req.headers['last-event-id'];
+    const lastId = Number.parseInt(Array.isArray(rawLastId) ? rawLastId[0] : rawLastId, 10);
+    if (Number.isFinite(lastId) && lastId !== eventSeq) {
+      const restart = lastId > eventSeq; // 宿主重启过：序号归零，客户端的值反而更大
+      const payload = { reason: restart ? 'server-restart' : 'sse-gap', missed: restart ? null : eventSeq - lastId, seq: eventSeq };
+      res.write(`id: ${eventSeq}\nevent: resync\ndata: ${JSON.stringify(payload)}\n\n`);
+    }
     sseClients.add(res);
     const cleanup = () => {
       sseClients.delete(res);
@@ -185,8 +198,9 @@ export function createHttpServer({ config, log = console, bus = null, staticDir,
   }
 
   function broadcast(event, payload) {
+    eventSeq += 1; // 无客户端也递增：断线期间的事件同样占用序号
     if(!sseClients.size)return;
-    const frame = `event: ${event}\ndata: ${JSON.stringify(payload ?? {})}\n\n`;
+    const frame = `id: ${eventSeq}\nevent: ${event}\ndata: ${JSON.stringify(payload ?? {})}\n\n`;
     for (const res of [...sseClients]) {
       // A suspended reader must reconnect and recover a snapshot rather than
       // retaining an unbounded stream of tokens/logs in the server heap.

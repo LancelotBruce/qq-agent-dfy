@@ -1,7 +1,7 @@
 {
   "id": "chatter-guard",
   "name": "水聊免回",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "apiVersion": 1,
   "category": "message",
   "entry": "index.js",
@@ -68,14 +68,14 @@
     "alwaysReplyWhenAtMe": {
       "type": "boolean",
       "label": "@ 它时仍然回",
-      "description": "默认关。开着的话，哪怕对方在刷表情包，只要 @ 了它就照常接（适合「@ 必须有回应」的场合）。",
+      "description": "默认开（@ 它时仍会接）。开着的话，哪怕对方在刷表情包，只要 @ 了它就照常接（适合「@ 必须有回应」的场合）。",
       "group": "判定"
     },
     "shadowMode": {
       "type": "enum",
-      "values": ["shadow", "off"],
-      "label": "免回判官影子模式（只统计不影响放行）",
-      "description": "shadow=只统计「规则放行但判官认为该拦」的比例，绝不拦截（默认，推荐）；off=完全关闭统计。此项不改变任何实际免回判定。",
+      "values": ["shadow", "off", "active"],
+      "label": "免回判官模式（shadow 只统计 / active 严格免回）",
+      "description": "shadow=只统计「规则放行但判官认为该拦」的比例，绝不拦截（默认）；off=完全关闭统计；active=仅对「群聊、没 @、纯水短句、不在近期对话流、分数<0.1」的消息免回，其余照常放行。",
       "group": "判官"
     },
     "shadowThreshold": {

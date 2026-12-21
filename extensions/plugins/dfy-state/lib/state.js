@@ -374,7 +374,7 @@ export function stateSection(v, opts = {}) {
   if (v.discomfort >= 2) tips.push('身体很难受：能少说就少说，不主动接话。');
   else if (v.discomfort === 1) tips.push('有点不舒服：语气软一点，少说两句。');
   // 精力数值高但困意也高（比如凌晨刚补过觉）：不解释这个矛盾，直接按困的状态说，别嘴硬。
-  if (v.sleepy >= 70 && v.energy >= 80) tips.push('精力数值高但困意也高：别嘴硬说自己不困，按困的状态说话。');
+  if (v.sleepy >= 70 && v.energy >= 80) tips.push('精力看着够但困意也高：别嘴硬说自己不困，按困的状态说话。');
   if (!tips.length) tips.push('状态平稳：不用刻意演情绪，正常说话就行。');
   lines.push(...tips.map((t) => `- ${t}`));
   lines.push('- 这些只改语气、句长和主动性；事实、判断、权限、工具选择一律不变。');

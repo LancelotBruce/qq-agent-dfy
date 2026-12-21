@@ -188,11 +188,238 @@ function renderStats() {
     ['已晋升', Number(stats.promoted) || 0],
     ['已降级', Number(stats.demoted) || 0]
   ];
-  el('stats').innerHTML = cards.map(([k, v]) => (
-    `<div class="stat"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`
-  )).join('');
+  const prev = state.statNums || {};
+  const next = {};
+  el('stats').innerHTML = cards.map(([k, v]) => {
+    next[k] = v;
+    // 数字变过的那张卡片闪一下：整理刚跑完时，一眼看出哪个指标动了
+    const changed = Object.hasOwn(prev, k) && String(prev[k]) !== String(v);
+    return `<div class="stat${changed ? ' flash' : ''}"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`;
+  }).join('');
+  state.statNums = next;
   el('meta').textContent = snap.readAt ? `读取于 ${stamp(snap.readAt)}` : '已连接';
 }
+
+/* ── 整理进度：五段进度条 / 当前人 / 实时产出 ─────────────────────────────
+ * 后端 jobSnapshot() 把一次整理折成五段（清理→回看→逐人→交叉验证→收尾），
+ * 每段有权重，合成一个 0-100 的 pct。这里只做三件事：画出来、跟着轮询更新、
+ * 跑完自动把整页数据刷一遍——不用再靠 toast 猜"到底跑到哪了"。
+ *
+ * 轮询用自调度的 setTimeout 而不是 setInterval：上一次没回来就不发下一次，
+ * 面板被切到后台时直接停，切回来再续，不会在别人的页面上空转。
+ */
+const JOB_STAGES_UI = [
+  ['cleanup', '清理过期'],
+  ['extract', '回看存档'],
+  ['members', '逐人整理'],
+  ['crosscheck', '交叉验证'],
+  ['finalize', '收尾落库']
+];
+// 写在空闲条的右下角：一眼能确认现在跑的是哪一版面板，省得再猜"是不是没生效"
+const PANEL_VERSION = '2.17.0';
+const jobWatch = { timer: 0, hideTimer: 0, finishedId: '', dismissed: false, watching: false, running: false, runningPct: 0, manualHide: false, lastPollAt: 0 };
+
+// 后端快照里任务结束的标志（2.16.3：done 字段以前后端压根没给，面板只能认成"还在跑"）
+function jobIsDone(job) {
+  if (!job) return true;
+  if (job.done === true) return true;
+  if (Number(job.finishedAt) > 0) return true;
+  return Math.max(0, Math.min(100, Number(job.pct) || 0)) >= 100;
+}
+
+// "后台还有任务在跑"只认最近一次读取的结果；读不到的旧状态不能一直挂着
+function isJobFresh() {
+  return !!jobWatch.running && (Date.now() - Number(jobWatch.lastPollAt || 0) < 10000);
+}
+
+function durText(ms) {
+  const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (total < 60) return `${total} 秒`;
+  const m = Math.floor(total / 60);
+  const r = total % 60;
+  return r ? `${m} 分 ${r} 秒` : `${m} 分`;
+}
+
+function jobStagesHtml(job) {
+  const idx = Math.max(0, Number(job.stageIndex) || 1) - 1;
+  const finished = !!job.done && job.ok !== false;
+  return JOB_STAGES_UI.map(([, name], i) => {
+    let cls = 'pstep';
+    if (finished || i < idx) cls += ' done';
+    else if (i === idx) cls += job.done ? (job.ok === false ? ' bad' : ' done') : ' now';
+    return `<div class="${cls}"><i></i><span>${esc(name)}</span></div>`;
+  }).join('');
+}
+
+function jobCountsHtml(job) {
+  const c = job.counts || {};
+  const pills = [
+    ['新增短期', Number(c.extracted) || 0],
+    ['晋升', Number(c.promoted) || 0],
+    ['标签', Number(c.tags) || 0],
+    ['疑点', Number(c.issues) || 0]
+  ];
+  return pills.map(([k, v]) => `<span class="pcnt"><b>${esc(v)}</b>${esc(k)}</span>`).join('');
+}
+
+function renderProgress() {
+  const host = el('progress');
+  if (!host) return;
+  const job = state.job;
+  if (!job || jobWatch.dismissed) {
+    // 状态：任务在跑但被用户收起了 → 显示一条「后台进行中」，按钮继续禁用（2.16.2）
+    const bgRunning = isJobFresh();
+    const bgPct = Math.max(0, Math.min(100, Number(jobWatch.runningPct) || 0));
+    if (bgRunning) {
+      host.className = 'prog run';
+      host.hidden = false;
+      host.innerHTML = `
+        <div class="pg-head">
+          <span class="pg-t">整理在后台进行 ${bgPct}%</span>
+          <span class="pg-sub">已收起 · 跑完会自动展开</span>
+          <span class="pg-time">面板 v${PANEL_VERSION}</span>
+          <button class="btn xs ghost" type="button" id="pg-show">展开</button>
+        </div>
+        <div class="pg-bar"><i style="width:${Math.max(4, bgPct)}%"></i></div>`;
+      const show = el('pg-show');
+      if (show) show.addEventListener('click', () => { jobWatch.dismissed = false; jobWatch.manualHide = false; renderProgress(); });
+      syncBusyButtons(true, bgPct);
+      return;
+    }
+    // 空闲时也留一条细的：不留的话这一页看不出"整理进度"这个功能存在
+    const last = Number(state.status?.lastConsolidatedAt) || 0;
+    host.className = 'prog idle';
+    host.hidden = false;
+    host.innerHTML = `
+      <div class="pg-head">
+        <span class="pg-t">整理空闲</span>
+        <span class="pg-sub">${last ? `上次整理 ${stamp(last)}` : (state.status ? '还没整理过' : '读取中…')}　·　在左栏选一个人，点他页面右上角的「整理这个人」就能看到分阶段进度</span>
+        <span class="pg-time">面板 v${PANEL_VERSION}</span>
+      </div>
+      <div class="pg-steps">${JOB_STAGES_UI.map(([, name]) => `<div class="pstep"><i></i><span>${esc(name)}</span></div>`).join('')}</div>`;
+    syncBusyButtons(false);
+    return;
+  }
+  const running = !jobIsDone(job);
+  const failed = !!jobIsDone(job) && job.ok === false;
+  const pct = Math.max(0, Math.min(100, Number(job.pct) || 0));
+  // 统一成"带 done"的视图对象：后端旧快照没有 done 字段时也画得出结束态
+  const view = { ...job, done: jobIsDone(job) };
+  host.className = `prog${running ? ' run' : (failed ? ' bad' : ' ok')}`;
+  host.hidden = false;
+  const title = running ? `整理中 ${pct}%` : (failed ? '整理失败' : `整理完成 · ${durText((job.finishedAt || 0) - (job.startedAt || 0))}`);
+  const sub = running
+    ? `第 ${Number(job.stageIndex) || 1}/${Number(job.stageCount) || 5} 段 · ${esc(job.label || '准备中')}${job.who ? `　正在整理 <b>${esc(job.who)}</b>` : ''}`
+    : (failed ? esc(job.error || '看下面的摘要') : '数据已刷新，进度条会自动收起');
+  const time = running
+    ? `已用 ${durText((Date.now() - (Number(job.startedAt) || Date.now())))}${Number(job.eta) > 0 ? ` · 预计还剩 ${durText(job.eta)}` : ''}`
+    : '';
+  host.innerHTML = `
+    <div class="pg-head">
+      <span class="pg-t">${title}</span>
+      <span class="pg-sub">${sub}</span>
+      <span class="pg-time">${time}</span>
+      <button class="btn xs ghost" type="button" id="pg-hide" title="收起这块（任务还在后台跑，不影响它）">收起</button>
+    </div>
+    <div class="pg-bar"><i style="width:${view.done ? Math.max(4, pct) : 4}%"></i></div>
+    <div class="pg-steps">${jobStagesHtml(view)}</div>
+    <div class="pg-counts">${jobCountsHtml(view)}</div>
+    ${(view.done && job.summary) ? `<div class="pg-sum">${esc(String(job.summary).split('\n').slice(0, 6).join('\n'))}</div>` : ''}
+  `;
+  const hide = el('pg-hide');
+  if (hide) hide.addEventListener('click', () => {
+    // 收起只是「不显示这张卡」，不能顺手把任务状态也当成结束（2.16.2）
+    jobWatch.dismissed = true;
+    jobWatch.manualHide = true;
+    // 已经跑完的卡直接丢掉，别让它下次一刷新又冒出来（2.16.3）
+    if (view.done) {
+      state.job = null;
+      jobWatch.running = false;
+      jobWatch.manualHide = false;
+    }
+    renderProgress();
+  });
+  syncBusyButtons(running, pct);
+}
+
+/** 整理按钮跟着任务状态走：跑起来就禁用并显示百分比，避免连点（后端也有互斥闸，这里是第一层）。 */
+function syncBusyButtons(running, pct) {
+  const chatBtn = el('chat-consolidate');
+  if (chatBtn) {
+    chatBtn.disabled = !!running;
+    chatBtn.textContent = running ? `整理中 ${Number(pct) || 0}%` : '整理这个会话';
+  }
+  for (const btn of document.querySelectorAll('[data-act="consolidate-one"]')) {
+    btn.disabled = !!running;
+  }
+}
+
+function scheduleJobPoll(ms) {
+  if (jobWatch.timer) return;
+  jobWatch.timer = setTimeout(() => {
+    jobWatch.timer = 0;
+    // 面板藏在别的页签后面时不能就此断链：放慢到 4 秒继续读，切回来立刻恢复正常节奏（2.16.3）
+    if (document.hidden) { scheduleJobPoll(4000); return; }
+    void pollJobOnce();
+  }, Math.max(400, Number(ms) || 1000));
+}
+
+async function pollJobOnce() {
+  let out = null;
+  try {
+    out = await act('status', { chatKey: state.activeChat || '' }, { timeout: 20000 });
+  } catch {
+    scheduleJobPoll(3000);           // 读失败不弹提示（整理还在后台跑），过一会儿再试
+    return;
+  }
+  if (!out || typeof out !== 'object') { scheduleJobPoll(3000); return; }
+  state.status = out;
+  state.job = out.job || null;
+  jobWatch.lastPollAt = Date.now();
+  const running = !!out.running;
+  jobWatch.running = running;
+  jobWatch.runningPct = Number(out.job && out.job.pct) || 0;
+  if (running) {
+    jobWatch.watching = true;        // 从"看到一个正在跑的任务"起，才开始认它的结束事件
+    // 用户手动收起过就别抢回去；换成新任务（id 变了）才自动弹开
+    if (!jobWatch.manualHide) jobWatch.dismissed = false;
+    renderProgress();
+    scheduleJobPoll(1100);
+    return;
+  }
+  jobWatch.manualHide = false;
+  renderProgress();
+  const job = out.job;
+  if (job && job.id && jobWatch.watching && jobWatch.finishedId !== job.id) {
+    jobWatch.watching = false;
+    jobWatch.finishedId = job.id;
+    const ok = job.ok !== false;
+    toast(ok ? `整理完成（${durText((job.finishedAt || Date.now()) - (job.startedAt || 0))}）` : `整理失败：${job.error || '看进度卡'}`.slice(0, 120), !ok);
+    // 跑完了：把整页数据刷一遍，顶部统计会闪一下变了的那几个数
+    jobWatch.dismissed = false;
+    await load().catch(() => {});
+    renderProgress();
+    jobWatch.hideTimer = setTimeout(() => { state.job = null; renderProgress(); }, 12000);
+    return;
+  }
+  // 页面重开后才读到一张"早就跑完"的旧卡：同样收掉，别让它一直钉在顶上（2.16.3）
+  if (job && job.id && jobIsDone(job) && !jobWatch.hideTimer) {
+    jobWatch.hideTimer = setTimeout(() => { state.job = null; renderProgress(); }, 12000);
+  }
+}
+
+function startJobWatch() {
+  if (jobWatch.hideTimer) { clearTimeout(jobWatch.hideTimer); jobWatch.hideTimer = 0; }
+  jobWatch.dismissed = false;
+  jobWatch.manualHide = false;
+  scheduleJobPoll(600);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) scheduleJobPoll(400);
+});
+// 面板 iframe 在控制台里被切走时不一定收到 visibilitychange，补一个焦点兜底（2.16.3）
+window.addEventListener('focus', () => scheduleJobPoll(300));
 
 /** 顶部一行提示：只留一句灰字，入口本来就在左栏，不用再放一个按钮抢位置。 */
 function renderBanner() {
@@ -461,10 +688,29 @@ async function renderPersonDetail(uid) {
   const scopes = Array.isArray(p.scopes) ? p.scopes : [];
   host.innerHTML = `<div class="detail-head">
       <h3>${esc(p.name || token)} <span class="uid">QQ ${esc(token)}</span></h3>
-      <div class="row-actions"><span class="muted">${scopes.length} 个会话 · 更新 ${stamp(p.updatedAt)}</span></div>
+      <div class="row-actions">
+        <button class="btn primary" id="prof-consolidate" type="button"${scopes.length ? '' : ' disabled title="这个人在任何会话里都还没有记忆：先在「按群查看」里选一个他待的群整理一次"'}>整理这个人</button>
+        <span class="muted">${scopes.length} 个会话 · 更新 ${stamp(p.updatedAt)}</span>
+      </div>
     </div>
     <div class="meta-line">${scopes.length ? scopes.map((s) => `<span class="chip">${esc(s)}</span>`).join(' ') : '还没有来源会话'}</div>
     ${profBodyHtml(p, out.ttl)}`;
+
+  // 只整理这一个人：回看天数沿用设置里的默认值，进度画在顶部进度条上
+  const runBtn = el('prof-consolidate');
+  if (runBtn) {
+    runBtn.addEventListener('click', async () => {
+      const chatKey = scopes[0];
+      if (!chatKey) { toast('这个人还没有来源会话，先在「按群查看」里选一个群整理一次', true); return; }
+      const days = Number((state.snapshot?.settings || {}).consolidateDays) || 3;
+      try {
+        const out = await run('consolidate', { chatKey, userIds: [token], days }, `已开始整理 ${p.name || token}（回看 ${days} 天，进度看顶部进度条）`);
+        state.job = (out && out.job) || null;
+        renderProgress();
+        startJobWatch();
+      } catch { /* run() 已经弹过提示 */ }
+    });
+  }
 }
 
 /** 仅切到档案视图（列出所有人）。 */
@@ -621,7 +867,10 @@ async function onBatch(btn) {
   // 只整理这一个人：回看天数沿用标题栏那个范围，其他人完全不动
   if (action === 'consolidate-one') {
     const days = (Number((el('chat-days') || {}).value) || 3);
-    await run('consolidate', { chatKey, userIds: [uid], days }, `已启动整理：${name || uid}（回看 ${days} 天）`);
+    const out = await run('consolidate', { chatKey, userIds: [uid], days }, `已启动整理：${name || uid}（回看 ${days} 天）`);
+    state.job = (out && out.job) || null;
+    renderProgress();
+    startJobWatch();
     await load().catch(() => {});
     return;
   }
@@ -784,7 +1033,11 @@ function renderDetail() {
     try {
       const daysSel = el('chat-days');
       const days = daysSel ? (Number(daysSel.value) || 3) : 3;
-      await run('consolidate', { chatKey: chat.chatKey, days }, `整理任务已启动（回看 ${days} 天，会花一次模型调用）`);
+      const out = await run('consolidate', { chatKey: chat.chatKey, days }, `整理任务已启动（回看 ${days} 天，会花一次模型调用）`);
+      // 后端已经把任务对象一起返回了：立刻画一帧进度，再开始轮询，点下去就有反馈
+      state.job = (out && out.job) || null;
+      renderProgress();
+      startJobWatch();
       await load();
     } catch { /* 已提示 */ }
   });
@@ -872,6 +1125,11 @@ function renderDetail() {
 }
 async function load() {
   el('note').textContent = '读取中…';
+  // 手里那张"早就跑完、只是没被收掉"的旧卡先丢掉（跑完 1 分钟内的保留，让用户看得到结果）（2.16.3）
+  if (state.job && jobIsDone(state.job)) {
+    const endedAt = Number(state.job.finishedAt) || Number(state.job.startedAt) || 0;
+    if (!endedAt || Date.now() - endedAt > 60000) { state.job = null; jobWatch.running = false; jobWatch.dismissed = false; }
+  }
   const snap = await act('overview', {});
   if (snap && typeof snap === 'object' && !Array.isArray(snap)) snap.readAt = Date.now();
   state.snapshot = snap || {};
@@ -896,6 +1154,9 @@ async function load() {
   renderBanner();
   renderTools();
   renderChats();
+  renderProgress();   // 先画一帧（空闲态也有内容，不然这块是空白）
+  // 面板一打开就探一次任务状态：上次点完整理就切走了，回来还能看到进度
+  scheduleJobPoll(200);
   if (state.mode === 'person' && state.activeProf) {
     await renderPersonDetail(state.activeProf);
     el('note').textContent = '就绪';

@@ -235,6 +235,20 @@ export function createAccountManager({ appRoot, dataDir, extensionRoot, config, 
     bus?.on?.('onebot.status', () => { guardPrimary(); void observePrimary().catch(() => {}); }, { internal: true }),
     bus?.on?.('status', () => { guardPrimary(); }, { internal: true }),
     bus?.on?.('extensions.changed', change => { void synchronizeExtensions(change,'primary').catch(()=>{}); }, { internal: true }),
+    // 协议端（含手动停止后重启）就绪：正常情况下传输插件随 onebot 配置变更
+    // 自行重连；这里仅兜底“wanted=true 但传输服务被异常禁用”的状态。刻意不调用
+    // setPrimaryConnection(true)，因为它会暂停编排器，导致已恢复的自动回复被重新挂起。
+    bus?.on?.('local-protocols.launched', () => { void (async () => {
+      try {
+        await init();
+        if (closed || registryError || !primaryWanted || !primaryAccount) return;
+        const primary = primaryOf();
+        const row = primary.services?.status?.().find(item => item.name === 'transport.provider');
+        if (row && row.enabled === false && typeof primary.services?.setEnabled === 'function') {
+          await primary.services.setEnabled('transport.provider', true);
+        }
+      } catch { /* 兜底恢复失败不阻断协议端启动，用户仍可手动点连接 */ }
+    })(); }, { internal: true }),
   ];
   async function prepareExtensions(){
     await init();return extensionStore.prepare(registryError?[]:[...records.values()].filter(row=>!removedAccounts.has(row.accountId)));

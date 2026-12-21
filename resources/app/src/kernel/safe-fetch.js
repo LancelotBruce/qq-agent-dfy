@@ -19,6 +19,20 @@ function checkCanceled(signal) {
   if (signal?.aborted) throw signal.reason ?? new Error('请求已中止');
 }
 
+// 按响应头的 charset 解码正文。以前一律 toString('utf8')，GBK 站点（NGA 等）
+// 解出来是乱码，模型看到"成功但乱码"只能反复重试。非 UTF-8 交给 TextDecoder，
+// 解码器不支持该标签时回退 UTF-8，绝不因编码问题让请求失败。
+function decodeBody(buf, headers) {
+  let charset = '';
+  try {
+    const ct = String(headers?.get?.('content-type') ?? '');
+    const m = /charset\s*=\s*"?([^";,\s]+)/i.exec(ct);
+    if (m) charset = m[1].trim().toLowerCase();
+  } catch { /* 头不可读就按 UTF-8 */ }
+  if (!charset || charset === 'utf-8' || charset === 'utf8') return buf.toString('utf8');
+  try { return new TextDecoder(charset).decode(buf); } catch { return buf.toString('utf8'); }
+}
+
 // A trusted injected transport/DNS/reader may ignore signal. Cancellation must
 // still settle the consumer and discard a late response, without unhandled IO.
 async function whileActive(start, signal, discard) {
@@ -293,7 +307,7 @@ export async function safeFetch(url, opts = {}) {
       checkCanceled(controller.signal);
       return {
         status: res.status, headers: res.headers, finalUrl: current,
-        body: typeof onChunk === 'function' ? null : expectBinary ? responseBody : responseBody.toString('utf8'),
+        body: typeof onChunk === 'function' ? null : expectBinary ? responseBody : decodeBody(responseBody, res.headers),
         bytes: Math.min(size, maxBytes), truncated, hops,
       };
     } catch (err) {

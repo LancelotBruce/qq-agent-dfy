@@ -209,7 +209,7 @@ export function createServiceHost({ capability, config, bus, log = console, auth
       return entry && current(entry) ? entry : null;
     },
     status: () => capability.names().filter((name) => capability.providers(name).some((item) => managed(name, item))).map((name) => ({
-      name, ownerId: selected(name)?.ownerId ?? null, running: Boolean(instances.get(name)?.started && current(instances.get(name))), error: errors.get(name) ?? null,
+      name, ownerId: selected(name)?.ownerId ?? null, enabled: !disabled.has(name), running: Boolean(instances.get(name)?.started && current(instances.get(name))), error: errors.get(name) ?? null,
     })),
   };
 }

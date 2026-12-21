@@ -210,21 +210,30 @@ export default {
         const parts = [];
         const failures = [];
         const routes = new Set();
+        // 单条消息的内联总预算：一张图最多再大也是它自己，但一条消息里 3 张 1 MB 的图
+        // 会让请求体直接奔 4 MB，网关侧容易整轮静默丢。超预算的图改为「不内联」并计数。
+        const INLINE_TOTAL_BUDGET = 2400 * 1024;
         let success = 0;
+        let skipped = 0;
+        let inlined = 0;
         for (const img of images) {
           try {
             const result = await reader.imageParts(img, { signal: c.signal });
             if (!result.parts?.length) throw new Error('图片没有可用内容');
-            parts.push(...result.parts); success++;
+            const bytes = result.parts.reduce((n, part) => n + (part?.type === 'image_url' && typeof part.image_url?.url === 'string' ? part.image_url.url.length : 0), 0);
+            if (parts.length && inlined + bytes > INLINE_TOTAL_BUDGET) { skipped += 1; continue; }
+            parts.push(...result.parts); inlined += bytes; success++;
             if (result.converted === 'gif-video') routes.add('GIF 动图已转为视频片段');
             if (result.converted === 'gif-first-frame') routes.add('GIF 仅显示首帧');
+            if (result.converted === 'native-downscale') routes.add('大图已降采样');
+            if (result.converted === 'skipped-too-large') routes.add('有图片过大已略过');
           } catch (err) {
             if (c.signal?.aborted) throw err;
             failures.push(String(err?.message ?? err));
           }
         }
         if (parts.length === 0) return { ok: false, error: `图片获取失败：${failures.join('；')}` };
-        return { ok: true, result: `共 ${success} 张图${imageSourceNote}${failures.length ? `（另有 ${failures.length} 张获取失败）` : ''}${routes.size ? `（${[...routes].join('；')}）` : ''}`, mediaParts: parts };
+        return { ok: true, result: `共 ${success} 张图${imageSourceNote}${skipped ? `，另有 ${skipped} 张因单条体积预算未内联` : ''}${failures.length ? `（另有 ${failures.length} 张获取失败）` : ''}${routes.size ? `（${[...routes].join('；')}）` : ''}`, mediaParts: parts };
       },
     });
 

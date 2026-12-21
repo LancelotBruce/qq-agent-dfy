@@ -227,3 +227,86 @@ h2 { margin: 2px 0 4px; font-size: 19px; font-weight: 600; }
 .sel-mini { padding: 2px 6px; font-size: 11px; }
 .section-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .banner-line { font-size: 11.5px; }
+
+/* ---- 整理进度卡 ----
+   只在有任务时出现；跑起来是蓝的、完成是绿的、失败是红的，
+   颜色本身就是状态，不用再读一遍文字。 */
+.prog {
+  background: var(--panel); border: 1px solid var(--line);
+  border-radius: 10px; padding: 9px 12px 10px;
+}
+.prog[hidden] { display: none; }
+.prog.run { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.prog.ok { border-color: color-mix(in srgb, var(--ok) 50%, var(--line)); }
+.prog.bad { border-color: var(--bad); }
+/* 空闲态：虚线、透明底，安静地待着但不占眼睛 —— 同时让人知道这块功能存在 */
+.prog.idle { border-style: dashed; background: transparent; padding: 7px 12px 8px; }
+.prog.idle .pg-t { color: var(--muted); font-weight: 500; }
+.prog.idle .pg-steps { margin-top: 6px; }
+.prog.idle .pstep { opacity: .6; }
+.pg-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.pg-t { font-size: 12.5px; font-weight: 600; }
+.prog.run .pg-t { color: var(--accent); }
+.prog.ok .pg-t { color: var(--ok); }
+.prog.bad .pg-t { color: var(--bad); }
+.pg-sub { flex: 1; min-width: 0; font-size: 11.5px; color: var(--muted); }
+.pg-sub b { color: var(--text); font-weight: 600; }
+.pg-time { font-size: 11px; color: var(--muted); }
+.pg-bar {
+  position: relative; height: 8px; margin: 9px 0 9px; border-radius: 99px;
+  background: var(--panel-2); border: 1px solid var(--line); overflow: hidden;
+}
+.pg-bar > i {
+  display: block; height: 100%; border-radius: 99px; width: 0;
+  background: var(--accent); transition: width .45s ease;
+}
+/* 运行中：条纹自己往前走，表示"在动"，哪怕百分比这次没变 */
+.prog.run .pg-bar > i {
+  background-image: linear-gradient(90deg, var(--accent) 0 50%, color-mix(in srgb, var(--accent) 55%, #ffffff) 50% 100%);
+  background-size: 200% 100%;
+  animation: pgflow 1.15s linear infinite;
+}
+.prog.ok .pg-bar > i { background: var(--ok); }
+.prog.bad .pg-bar > i { background: var(--bad); }
+@keyframes pgflow { from { background-position: 0 0; } to { background-position: -200% 0; } }
+
+/* 五段步进：做过的绿、正在做的蓝且呼吸、没到的灰 */
+.pg-steps { display: flex; gap: 6px; flex-wrap: wrap; }
+.pstep {
+  display: flex; align-items: center; gap: 5px; padding: 2px 9px 2px 7px;
+  font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 99px;
+}
+.pstep i { width: 6px; height: 6px; border-radius: 50%; background: var(--line); flex: 0 0 auto; }
+.pstep.done { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--line)); }
+.pstep.done i { background: var(--ok); }
+.pstep.now {
+  color: var(--accent); border-color: color-mix(in srgb, var(--accent) 60%, var(--line));
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.pstep.now i { background: var(--accent); animation: pgpulse 1s ease-in-out infinite; }
+.pstep.bad { color: var(--bad); border-color: var(--bad); }
+.pstep.bad i { background: var(--bad); }
+@keyframes pgpulse { 50% { opacity: .2; } }
+
+/* 实时产出：安静的小胶囊，数字比标签重 */
+.pg-counts { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 8px; }
+.pcnt {
+  font-size: 11px; color: var(--muted); background: var(--panel-2);
+  border: 1px solid var(--line); border-radius: 7px; padding: 2px 8px;
+}
+.pcnt b { font-size: 13px; color: var(--text); font-weight: 600; margin-right: 4px; }
+.pg-sum {
+  margin-top: 9px; padding-top: 7px; border-top: 1px dashed var(--line);
+  font-size: 11.5px; color: var(--muted); line-height: 1.65;
+  white-space: pre-wrap; max-height: 108px; overflow: auto;
+}
+
+/* 统计卡数字变化时闪一下：整理跑完一眼看出哪几个指标动了 */
+.stat.flash { animation: statflash 1.1s ease; }
+@keyframes statflash {
+  0% {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  }
+  100% { border-color: var(--line); background: var(--panel); }
+}

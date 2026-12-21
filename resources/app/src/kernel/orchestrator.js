@@ -150,6 +150,28 @@ export function createOrchestrator({
   }
   const offCapacityEnd = bus?.on?.('session.end', drainCapacity, {internal:true});
   const unreadForWake = (chatKey) => store.unread(chatKey, { includePokes: true });
+  // ---------- O6：单轮消费上限（预读上限 + 队列摊销）----------
+  // 一个会话积压几百条时，原来会一次性全塞进一轮：prompt 巨大、工具轮次变长、
+  // 容量队列里其它会话只能干等。改成每轮只消费最早的一段，剩下的留在未读里，
+  // 由 wake() 末尾的 drain 逻辑在 drainDelayMs 后接续——一次巨型运行被摊销成多次小运行，
+  // 中间的间隔正好把并发位让给排队会话（capacityWaiting 按 queuedAt FIFO）。
+  // 条数硬上限 + 字符软上限（至少消费 1 条，否则永远原地不动）。
+  const BATCH_CAP_DEFAULT = 30;
+  const BATCH_CHARS_DEFAULT = 12000;
+  function capBatch(batch, c) {
+    if (!Array.isArray(batch) || batch.length <= 1) return batch;
+    const maxCount = Math.max(1, Math.min(500, Number(c.backlogBatchCap) || BATCH_CAP_DEFAULT));
+    const maxChars = Math.max(1000, Math.min(200000, Number(c.backlogBatchChars) || BATCH_CHARS_DEFAULT));
+    let chars = 0;
+    let n = 0;
+    for (const m of batch) {
+      const len = String(m?.text ?? '').length + 64; // 发送者名/时间等固定开销
+      if (n >= maxCount || (n > 0 && chars + len > maxChars)) break;
+      chars += len;
+      n += 1;
+    }
+    return n >= batch.length ? batch : batch.slice(0, n);
+  }
   let contextWatch = null;
   function watchContext() {
     if (contextWatch || !store.onContextInvalidated) return;
@@ -702,6 +724,12 @@ export function createOrchestrator({
       batch = unreadAll.slice(unreadAll.indexOf(firstTrigger));
     }
     if (batch.length === 0 && !proactive) { if (waiting) sessions.discard(waiting.id); return; }
+    // O6：积压极多时先消费最早的一段，其余留在未读里由末尾 drain 接续（见 capBatch 注释）。
+    if (!proactive) {
+      const beforeCap = batch.length;
+      batch = capBatch(batch, c);
+      if (batch.length < beforeCap) log.info?.(`[orch] ${chatKey} 积压摊销：本轮消费 ${batch.length}/${beforeCap} 条，其余留待接续`);
+    }
     // 触发批一旦被运行消费即标已读；失败时按本批 id 恢复。
     if (batch.length) store.markEntriesRead(chatKey, new Set(batch.map((entry) => entry.id)));
 

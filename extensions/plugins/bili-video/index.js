@@ -677,8 +677,8 @@ async function claimFor05({ chatKey, text, signal, entry } = {}) {
     return { status: 'skip' };
   }
   const body = String(text || '');
-  if (!/https?:\/\/(?:www\.)?(?:bilibili\.com|b23\.tv)\//i.test(body)) return { status: 'skip' };
-  const url = (body.match(/https?:\/\/(?:www\.)?(?:bilibili\.com|b23\.tv)\/[^\s"'<>]+/i) || [])[0];
+  if (!/https?:\/\/(?:www\.)?(?:bilibili\.com|b23\.tv|bili2233\.cn)\//i.test(body)) return { status: 'skip' };
+  const url = (body.match(/https?:\/\/(?:www\.)?(?:bilibili\.com|b23\.tv|bili2233\.cn)\/[^\s"'<>]+/i) || [])[0];
   if (!url) return { status: 'skip' };
 
   const t0 = Date.now();

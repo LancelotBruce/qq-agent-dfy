@@ -9,11 +9,11 @@
 //   换掉之后：长期/短期分层、约定类优先用原文、标签速览全都由本插件说了算，
 //   而长期印象的**正文仍然来自核心记忆**（只是取法与排序被我们接管）。
 //
-// 注入形态（越靠前的越"硬"，也越贵，所以都带上限）：
+// 注入形态（越靠前的越"硬"，也越贵，所以都带上限；2026-12-21 N04 起按三块分组）：
 //   【记忆】
-//   【长期印象 · 稳定，可直接引用】       ← 约定类第一条永远在这里、用原文
-//   【短期印象 · 新形成，可能不准】       ← 带提及次数与过期天数
-//   【印象标签 · 速览】                  ← 人多时只给标签，要看原话让模型自己调工具
+//   【关于对方 · 稳定事实与画像，可直接引用】  ← 长期事实 + 标签速览（约定类不在这里）
+//   【你们之间 · 约定与雷区，用原文别改】      ← 约定（永远原文、带到期时刻）+ correction 雷区
+//   【最近发生 · 最近才形成，可能不准】        ← 短期印象（带提及次数与过期天数）
 //   （一行工具提示）
 //
 // ⚠️ 本文件**刻意不 import 其它 lib 模块**：index.js 用带 ?t= 的动态 import 加载
@@ -254,6 +254,9 @@ export function buildMemoryBlock({
       return !(isAppt && isDuePassed(s, Date.now(), dueGraceHours));
     });
     // 长期印象：约定类 > 提及次数 > 新近度。这就是"不再固定取最近三条"的落点。
+    // O10：已被新事实取代的旧条目不再注入（原文留在档案里、recall_impression 仍能看到）。
+    // 必须放在排序之前：否则被取代的旧条目白占每人 5 条的名额，还把过时事实挤到最前。
+    p.long = p.long.filter((it) => !(getLongMeta(chatKey, it.content) || {}).supersededBy);
     p.long = p.long
       .map((it) => ({ ...it, _score: longScore(it, getLongMeta(chatKey, it.content), looksLikeAppointment) }))
       .sort((a, b) => b._score - a._score);
@@ -279,59 +282,63 @@ export function buildMemoryBlock({
     return `QQ:${uid}(${nm})`;
   };
 
-  // ── 长期记忆 ──
-  // 标签优先（用户要求）：用人**已经有标签**时，只给"标签 + 约定原文"，不再堆全文；
-  // 正文随时可以用 recall_impression(mode=full) 展开 —— 所以提示词里给了两种模式的提示。
-  // 约定类例外：约定被压成标签就等于把"说好的事"弄丢了，永远给原文。
+  // ── 分三块（N04，2026-12-21）：【关于对方】画像/标签/长期事实 ·【你们之间】约定与雷区 ·【最近发生】短期观察 ──
+  // 只改分组与标题：筛选、排序、每人条数、近义合并、过期剔除口径与旧版一致。
   const labelFirst = cfg.enableLabelFirst !== false;
-  const longLines = [];
+  const aboutLines = [];
+  const betweenLines = [];
+  const recentLines = [];
   let longItems = 0;
-  let labelOnlyCount = 0;
-  for (const p of people) {
-    const all = p.long;
-    if (!all.length) continue;
-    const appts = all.filter((it) => {
-      const meta = getLongMeta(chatKey, it.content) || {};
-      return meta.kind === 'appointment' || looksLikeAppointment(it.content);
-    });
-    const isAppt = (it) => appts.some((a) => a.content === it.content && a.createdAt === it.createdAt);
-    const normalCount = all.length - appts.length;
-    const hasLabels = p.labels.length > 0;
-    const labelOnly = labelFirst && hasLabels && normalCount > 0;
-    const picked = labelOnly ? appts.slice(0, maxLong) : all.slice(0, maxLong);
-    const rendered = [];
-    for (const it of picked) {
-      const meta = getLongMeta(chatKey, it.content) || {};
-      const hits = Number(meta.hits) || 0;
-      const tail = hits > 0 ? `（提及×${hits}）` : '';
-      const headTag = isAppt(it)
-        ? '〔约定·用原文〕'
-        : (meta.pinned ? '〔红线·勿删〕' : (meta.kind === 'correction' ? '〔雷区·勿再犯〕' : ''));
-      longItems += 1;
-      rendered.push(`${headTag}${it.content}${tail}`);
-    }
-    if (labelOnly) {
-      labelOnlyCount += 1;
-      const hidden = Math.max(0, normalCount - appts.length);
-      rendered.push(`标签：${p.labels.slice(0, maxLabels).join(' · ')}`
-        + `（另有 ${hidden || normalCount} 条原文没展开；要引用原话、或判断他到底怎么回事，就调 recall_impression 的 mode=full，别按标签硬猜）`);
-    }
-    if (rendered.length) longLines.push(`- ${labelOf(p)}：${rendered.join('；')}`);
-  }
-  if (longLines.length) {
-    lines.push('【长期记忆 · 稳定，可以直接引用】');
-    lines.push(...longLines);
-  }
-
-  // ── 短期记忆 ──
-  const shortLines = [];
   let shortItems = 0;
+  let labelOnlyCount = 0;
+
   for (const p of people) {
+    const about = [];
+    const between = [];
+    const recent = [];
+
+    // ① 长期印象 → 事实进【关于对方】，约定/雷区进【你们之间】
+    const all = p.long;
+    let labelRendered = false;
+    if (all.length) {
+      const appts = all.filter((it) => {
+        const meta = getLongMeta(chatKey, it.content) || {};
+        return meta.kind === 'appointment' || looksLikeAppointment(it.content);
+      });
+      const isAppt = (it) => appts.some((a) => a.content === it.content && a.createdAt === it.createdAt);
+      const normalCount = all.length - appts.length;
+      const hasLabels = p.labels.length > 0;
+      const labelOnly = labelFirst && hasLabels && normalCount > 0;
+      const picked = labelOnly ? appts.slice(0, maxLong) : all.slice(0, maxLong);
+      for (const it of picked) {
+        const meta = getLongMeta(chatKey, it.content) || {};
+        const hits = Number(meta.hits) || 0;
+        const tail = hits > 0 ? `（提及×${hits}）` : '';
+        longItems += 1;
+        if (meta.kind === 'correction') {
+          between.push(`〔雷区·勿再犯〕${it.content}${tail}`);
+        } else if (isAppt(it)) {
+          between.push(`〔约定·用原文〕${it.content}${tail}`);
+        } else {
+          about.push(`${meta.pinned ? '〔红线·勿删〕' : ''}${it.content}${tail}`);
+        }
+      }
+      if (labelOnly) {
+        labelOnlyCount += 1;
+        labelRendered = true;
+        const hidden = Math.max(0, normalCount - appts.length);
+        about.push(`标签：${p.labels.slice(0, maxLabels).join(' · ')}`
+          + `（另有 ${hidden || normalCount} 条原文没展开；要引用原话、或判断他到底怎么回事，就调 recall_impression 的 mode=full，别按标签硬猜）`);
+      }
+    }
+    if (!labelRendered && p.labels.length) about.push(`标签：${p.labels.slice(0, maxLabels).join(' · ')}`);
+
+    // ② 短期印象 → 约定/雷区进【你们之间】，其余进【最近发生】
     const items = p.short.slice(0, manyPeople ? Math.min(2, maxShort) : maxShort);
-    if (!items.length) continue;
-    const rendered = items.map((s) => {
+    for (const s of items) {
       shortItems += 1;
       const isAppt = s.kind === 'appointment' || looksLikeAppointment(s.content);
+      const isCorrection = !isAppt && s.kind === 'correction';
       const hits = Math.max(0, Number(s.hits) || 0);
       // 提及次数到了阈值 → 明确标出来，让模型"看见"该不该晋升这件事
       const flag = hits >= promoteMin ? '⚑建议晋升：' : '';
@@ -343,37 +350,27 @@ export function buildMemoryBlock({
         // 约定必须带"说好的具体时刻"。只写"明天三点"的话，模型每过一天就重新理解一遍，
         // 等于永远算错日期。
         const due = s.dueNote ? `（约在 ${s.dueNote}）` : '';
-        return `${flag}〔约定·用原文〕${s.content}${due}${tail}`;
+        between.push(`${flag}〔约定·用原文〕${s.content}${due}${tail}`);
+      } else if (isCorrection) {
+        between.push(`${flag}〔雷区·勿再犯〕${s.content}${tail}`);
+      } else {
+        recent.push(`${flag}${s.content}${tail}`);
       }
-      return `${flag}${s.content}${tail}`;
-    });
+    }
     const mergedNote = p.hiddenShort > 0
       ? `（另有 ${p.hiddenShort} 条近似记录已并进来，要看全部用 recall_impression mode=full）`
       : '';
-    shortLines.push(`- ${labelOf(p)}：${rendered.join('；')}${mergedNote}`);
-  }
-  if (shortLines.length) {
-    lines.push('【短期记忆 · 最近才形成，可能不准，会自动过期】');
-    lines.push(...shortLines);
+    if (about.length) aboutLines.push(`- ${labelOf(p)}：${about.join('；')}`);
+    if (between.length) betweenLines.push(`- ${labelOf(p)}：${between.join('；')}${(!recent.length && mergedNote) ? mergedNote : ''}`);
+    if (recent.length) recentLines.push(`- ${labelOf(p)}：${recent.join('；')}${mergedNote}`);
   }
 
-  // ── 标签速览 ──
-  const labelLines = [];
-  for (const p of people) {
-    const fromStore = p.labels.length ? p.labels : [];
-    // 长期记忆条数多于上限时，把没进正文的也用标签兜一下（信息不失真到"完全看不见"）
-    const tags = fromStore.slice(0, maxLabels);
-    if (!tags.length) continue;
-    labelLines.push(`- ${labelOf(p)}：${tags.join(' · ')}`);
-  }
-  if (labelLines.length) {
-    lines.push('【记忆标签 · 一句话速览】');
-    lines.push(...labelLines);
-  }
-
-  if (longLines.length === 0 && shortLines.length === 0 && labelLines.length === 0) {
+  if (aboutLines.length === 0 && betweenLines.length === 0 && recentLines.length === 0) {
     return { text: '', replaced: false, members: 0, longItems: 0, shortItems: 0 };
   }
+  if (aboutLines.length) lines.push('【关于对方 · 稳定事实与画像，可直接引用】', ...aboutLines);
+  if (betweenLines.length) lines.push('【你们之间 · 约定与雷区，用原文别改】', ...betweenLines);
+  if (recentLines.length) lines.push('【最近发生 · 最近才形成，可能不准，会自动过期】', ...recentLines);
 
   // ⚠️ 实测：模型几乎不会主动记录（200 个会话里 note_impression 被调用 **0 次**）。
   //    原因之一是原来那段说明太长、像注解而不像"规则"。改成简短硬规则，并把记录动作

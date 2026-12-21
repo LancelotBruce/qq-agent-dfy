@@ -494,8 +494,24 @@ function notifyExtensionUpdates(available=[]){
   view.textContent='查看更新';view.onclick=()=>{void open(available[0].kind==='plugin'?'plugins':'skills');item.remove();};clearTimeout(extensionUpdateToastTimer);extensionUpdateToastTimer=setTimeout(()=>item.remove(),12000);
 }
 async function readAvailableExtensionUpdates(){try{const result=await api.get('/api/extensions/updates');notifyExtensionUpdates((result.updates||[]).filter(row=>row.status==='available').map(row=>({...row,version:row.latestVersion})));}catch{/* Older or replaced consoles can keep local reload controls. */}}
+// 第19条缺口②：宿主在重连请求带上 last-event-id、且发现有漏时回一条 resync（含漏掉的条数）。
+// 200ms 抖动是为了错开「多窗口/多面板同时重连」的刷新风暴；窗口期内只排一次，不叠加刷。
+let resyncTimer=null;
+function scheduleResync(payload){
+  if(Number.isFinite(payload?.missed))panelPathStats.lastResyncMissed=payload.missed;
+  panelPathStats.lastResyncAt=new Date().toISOString();
+  if(resyncTimer)return;
+  resyncTimer=setTimeout(()=>{
+    resyncTimer=null;
+    if(statusPollClosed)return;
+    scheduleStatusPoll();
+    void refreshPermissionRequests();
+    void accountSwitcher?.refresh();
+    void refreshPanels();
+  },200);
+}
 let firstSseConnected=false;
-sse=new SseClient({token:api.token,base:api.base,recoverAuth:api.recoverAuth,onEvent:(name,payload)=>{// 方案三观测：会话视图走 registry.emit → postMessage，不经 panelTransition；计数用于「session 在涨 / panel 卡住」反证
+sse=new SseClient({token:api.token,base:api.base,recoverAuth:api.recoverAuth,onEvent:(name,payload)=>{if(name==='resync')scheduleResync(payload);// 方案三观测：会话视图走 registry.emit → postMessage，不经 panelTransition；计数用于「session 在涨 / panel 卡住」反证
 if(String(name).startsWith('session-')){panelPathStats.sessionEvents++;panelPathStats.lastSessionEventAt=new Date().toISOString();}
 if(['accounts','hello','onebot-status','local-protocols'].includes(name))void accountSwitcher?.refresh();if(name==='session-delta'){registry.emit(name,payload);return;}if(['hello','session-start','session-update','session-end'].includes(name))scheduleStatusPoll();if(name==='hello'){void refreshPermissionRequests();void readAvailableExtensionUpdates();}if(name==='status'&&payload?.extensionUpdates)notifyExtensionUpdates(payload.available||[]);if(name==='status'&&payload?.configUpdated){++configGeneration;void configRefresh.request().catch(()=>{});}if(name==='status')applyRuntimeStatus(payload);else{state.set({[name]:payload});const runtimeKey={'onebot-status':'onebot'}[name];if(runtimeKey)applyRuntimeStatus({[runtimeKey]:payload});}registry.emit(name,payload);if(['plugin-loaded','plugin-unloaded','plugin-error'].includes(name)||(name==='permission-decision'&&payload?.scope==='ui.panel')||(name==='hello'&&!registry.list().length))refreshPanels();if(name==='session-stall'||name==='session-hard-limit'){toast(name==='session-stall'?'本轮会话因停滞被中止':'本轮会话超过硬上限被中止','warning');}if(name==='permission-ask')renderPermissionCard(payload);if(name==='permission-decision'&&payload?.decision!=='ask'){const card=document.querySelector(`[data-permission-id="${CSS.escape(payload.requestId||'')}"]`);card?.remove();}},onState:(status,error)=>{consoleAuth.invalidate(error);if(error?.status===401&&!registry.list().length){panelFailed(error);if(!consoleAuth.automatic)sse.close();}const labels={connecting:'正在连接',connected:'实时同步',reconnecting:'正在重连'};if(status==='connected'){if(firstSseConnected)registry.emit('resync',{reason:'reconnect'});firstSseConnected=true;}indicator.textContent=error?`${labels[status]||'连接异常'}：${error.message}`:labels[status]||'SSE 异常';dot.classList.toggle('online',status==='connected');}});
 tokenManagement=createTokenManagement({api:controlApi,auth:consoleAuth,sse});

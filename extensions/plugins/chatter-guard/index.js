@@ -92,11 +92,13 @@ function botBrakeDecide(senderId, chatKey, cfg = {}) {
   return undefined;
 }
 
-// ── shadow 免回判官（只统计、不拦截）──────────────────────────────────────
-// 目的：回答「单条低价值但没连着发」这类消息占多少。规则层（连续 3 条水聊）照旧
-// 0-token 入口拦截；判官只对**规则放行的消息**打四维分，若分数低于阈值记为
-// wouldSkip，仅记账、绝不返回 skip:true —— 一周后看 skipRate 决定是否值得上 active。
-// 四维定义照搬 hakimipara src/silence-judge.js:85-122（纯水/长度/提问信号/对话流）。
+// ── 免回判官（shadow 只统计 / active 严格拦截）────────────────────────────
+// 目的：回答「单条低价值但没连着发」这类消息占多少。规则层（连续水聊）照旧
+// 0-token 入口拦截；判官对规则放行的消息打四维分。
+// 1.2.2（2026-12-21，N24）：新增 active 模式，但**不是**按 0.45 阈值一刀切——
+// 历史 360 条 pass 样本抽查发现 0.45 会误杀「饭点」「想你了」「起来吃药了」等正常对话。
+// active 只拦同时满足：群聊 + 非 @ + 非媒体占位 + 纯水短句命中 + 不在近期对话流 + 分数 < 0.1。
+// 其余照旧只记 shadow，不改变任何实际放行。四维打分思路来自 hakimipara silence-judge。
 const SHADOW_STORAGE_KEY = 'shadowStats';
 const SHADOW_FLUSH_EVERY = 20;        // 每 20 次评估落一次盘
 const SHADOW_FLUSH_MS = 60 * 1000;    // 或距上次落盘超过 60 秒
@@ -138,9 +140,29 @@ function dayKey(ts = Date.now()) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
+function judgeMode(cfg = {}) {
+  const mode = String(cfg?.shadowMode ?? 'shadow').toLowerCase();
+  if (mode === 'off') return 'off';
+  if (mode === 'active') return 'active';
+  return 'shadow';
+}
+
 function shadowEnabled(cfg) {
-  const mode = String(cfg.shadowMode ?? 'shadow').toLowerCase();
-  return mode !== 'off';
+  return judgeMode(cfg) !== 'off';
+}
+
+/** active 安全闸门：只拦「纯文字水稿 + 群聊 + 没 @ + 不在对话流」的极低分消息。 */
+function activeJudgeEligible(entry, result, { priv = false } = {}) {
+  if (priv || result?.skip !== true) return false;
+  if (entry?.atMe === true || entry?.atAll === true) return false;
+  const text = String(entry?.text ?? '').trim();
+  if (!text || isMediaOnly(text)) return false;
+  if (text.includes('@') || text.includes('＠')) return false;
+  if (SHADOW_ENGAGING_RE.test(text)) return false;
+  if (!SHADOW_NOISE_RE.test(text)) return false;
+  const reasons = Array.isArray(result?.reasons) ? result.reasons : [];
+  if (reasons.includes('处于近期对话流')) return false;
+  return Number(result?.score) < 0.1;
 }
 
 /**
@@ -189,7 +211,9 @@ function shadowSnapshot() {
   const byRule = bucketView(shadow.byRule);
   return {
     schema: 1,
+    mode: judgeMode(settings()),
     enabled: shadowEnabled(settings()),  // 现算，避免 shadowMode=off 仍自述 enabled:true
+    activeSkips: Number(stats.activeSkips) || 0,
     threshold: shadow.threshold,
     evaluated: shadow.evaluated,
     wouldSkip: shadow.wouldSkip,
@@ -233,20 +257,20 @@ function shadowFlush(force = false) {
     shadow.lastFlushAt = now;
     shadow.pendingFlush = 0;
     // 无通用能力调用端点，日志摘要是 skipRate 的一路可读出口（读日志或 kv.json 任一即可）
-    ctxRef?.log?.info?.(`[chatter-guard] shadow 评估 ${snap.evaluated} 条 / wouldSkip ${snap.wouldSkip} / skipRate ${(snap.skipRate * 100).toFixed(2)}%（混算，仅历史对照） / 规则放行 ${snap.passEvaluated} 条 · passSkipRate ${(snap.passSkipRate * 100).toFixed(2)}%（判定用这个） / media ${snap.byRule.media.evaluated} · water ${snap.byRule.water.evaluated} / 阈值 ${snap.threshold}`);
+    ctxRef?.log?.info?.(`[chatter-guard] ${snap.mode} 评估 ${snap.evaluated} 条 / wouldSkip ${snap.wouldSkip} / skipRate ${(snap.skipRate * 100).toFixed(2)}%（混算，仅历史对照） / 规则放行 ${snap.passEvaluated} 条 · passSkipRate ${(snap.passSkipRate * 100).toFixed(2)}%（判定用这个） / active免回 ${snap.activeSkips} / media ${snap.byRule.media.evaluated} · water ${snap.byRule.water.evaluated} / 阈值 ${snap.threshold}`);
   } catch (error) {
     ctxRef?.log?.warn?.(`[chatter-guard] shadow 落盘失败：${error?.message ?? error}`);
   }
 }
 
 /**
- * 对一条进入判官的消息做 shadow 评估（副作用-only，返回值恒为 undefined）。
+ * 对一条进入判官的消息做评估并记账；返回 { score, skip, reasons } 供 active 模式进一步判断。
  * @param {'pass'|'media'|'water'} src 来源桶：pass=规则放行；media=规则因"只有表情/图片"判水但没连够条数；
  *   water=规则因其他原因（水词/重复/纯标点…）判水但没连够条数。分桶是为了让 passSkipRate 不被结构性低分污染。
  */
 function shadowObserve(entry, chatKey, cfg, src = 'pass') {
   try {
-    if (!shadowEnabled(cfg)) return;
+    if (!shadowEnabled(cfg)) return null;
     const bucketKey = RULE_BUCKETS.includes(src) ? src : 'pass';
     if (!shadow.startedAt) shadow.startedAt = Date.now();
     shadow.threshold = Math.max(0.1, Math.min(0.95, Number(cfg.shadowThreshold) || 0.45));
@@ -283,8 +307,10 @@ function shadowObserve(entry, chatKey, cfg, src = 'pass') {
     const days = Object.keys(shadow.daily).sort();
     while (days.length > SHADOW_DAILY_KEEP) delete shadow.daily[days.shift()];
     shadowFlush();
+    return { score: result.score, skip: result.skip, reasons: result.reasons, threshold: result.threshold };
   } catch (error) {
     ctxRef?.log?.warn?.(`[chatter-guard] shadow 评估异常（不影响放行）：${error?.message ?? error}`);
+    return null;
   }
 }
 
@@ -460,7 +486,16 @@ function decide(payload = {}) {
     const reason = waterReason(entry, cfg);
     const count = bumpStreak(chatKey, senderId, Boolean(reason), cfg);
     if (!reason) {
-      shadowObserve(entry, chatKey, cfg, 'pass');   // shadow: 规则放行的正常消息 → 只记账
+      const judged = shadowObserve(entry, chatKey, cfg, 'pass');   // 规则放行的正常消息 → 记账
+      // N24 active：只对安全闸门内的极低分纯水短句生效；普通对话、媒体、@、私聊、对话流一律放行。
+      if (judgeMode(cfg) === 'active' && activeJudgeEligible(entry, judged, { priv })) {
+        stats.activeSkips = (Number(stats.activeSkips) || 0) + 1;
+        stats.lastReason = `判官免回：纯水短句（${judged.score}）`;
+        stats.lastChat = chatKey;
+        stats.lastAt = Date.now();
+        ctxRef?.log?.info?.(`[chatter-guard] active 判官免回「${String(entry?.text ?? '').slice(0, 24)}」（score=${judged.score}）`);
+        return { skip: true, reason: stats.lastReason };
+      }
       return undefined;
     }
 
@@ -593,4 +628,5 @@ export function setup(ctx) {
 /** 自测用。 */
 export const internals = { DEFAULT_FILLERS, isMediaOnly, isFiller, waterReason, bumpStreak, streaks, lastBotSpeakAt, stats, handle,
   botBrake, botBrakeDecide, botBrakeSettings, BOT_BRAKE_KEY,
+  judgeMode, activeJudgeEligible,
   shadowScore, shadowScoreMedia, mediaCount, shadowSnapshot, shadowObserve, shadowFlush, shadow, bucketView, RULE_BUCKETS, SHADOW_STORAGE_KEY };

@@ -2,6 +2,16 @@
 
 连着发表情包或一直说水话时，机器人不接；拦在入站处，0 token。
 
+## 1.2.2 · 2026-12-21
+
+**N24：免回判官新增 active 模式（严格安全闸门，不按 0.45 阈值一刀切）。**
+
+- 背景：抽查 14 天 360 条规则放行样本，`<0.45` 有 59 条（16.4%），其中包含「饭点」「想你了」「起来吃药了」等正常对话；直接按 0.45 放行会大量误杀，因此 active 只拦极低分纯水稿。
+- active 门槛：`shadowMode=active` 且群聊 + 非 @（atMe/atAll 与文本 @ 都不行）+ 非媒体占位 + `SHADOW_NOISE_RE` 命中 + 不含讨论/提问信号 + `reasons` 无「处于近期对话流」+ 分数 `<0.1`。
+- `shadowObserve` 由只记账改为返回 `{ score, skip, reasons, threshold }`（关闭/异常返回 `null`），仅用于 active 判断；`shadow` 模式行为不变。
+- 快照新增 `mode`、`activeSkips`；日志摘要同步带模式与 active 免回数；`shadowMode` schema 增 `active`，默认仍为保守的 `shadow`。
+- 顺手修正 `alwaysReplyWhenAtMe` 描述（默认开，描述原写「默认关」）。
+
 ## 1.2.0 · 2026-12-10
 
 **媒体桶改用专用启发式打分（阶段 1：零成本，仍不调任何 API）。**

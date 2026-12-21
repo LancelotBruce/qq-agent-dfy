@@ -9,6 +9,8 @@ import { leaseReplyProvider } from './reply-provider.js';
 import { replyBatchPayload } from './reply-batch.js';
 import { planReplyCompletion, hasReplyDecisionProvider, AFFIX_COMPLETION_PROMPT, isDirectTrigger } from './reply-completion.js';
 import { captureModelNames } from './model-names.js';
+import { buildNameIndex, findUngroundedMentions, buildMentionHint, extractAtMarkers } from './mention-guard.js';
+import { detectEmptyActionPromise, buildActionPromiseHint, buildActionPromiseCorrection } from './empty-action-promise.js';
 export { parseInlineToolCalls } from './inline-tools.js';
 
 const HOOK_TIMEOUT_MS = 5000; // SPEC §17.1：Skill hook 超时（定时器不可 unref——否则进程静默退出）
@@ -112,9 +114,10 @@ let generationSequence=0;
 // batchResults 也保留全文（:680 的错误熔断靠逐字比对，截断会把不同错误判成同一个）。
 // 不落盘：v1 只做裁剪，避免把 dataDir 贯穿进 runAgent；模型需要全文可重新调用工具。
 const TOOL_RESULT_MAX_CHARS = 200;
-const TOOL_RESULT_MAX_CHARS_WIDE = 500;
-// 这些工具的结果截断后模型会重调，反而更贵，放宽到 500 字。
-const TOOL_RESULT_WIDE_TOOLS = new Set(['web_search', 'read_file', 'read_video', 'get_message_detail']);
+const TOOL_RESULT_MAX_CHARS_WIDE = 2500;
+// 这些工具的结果截断后模型会重调，反而更贵，放宽到 2500 字。
+// web_fetch 抓取上限 2 万字，只回灌 200 字等于白抓，2026-12-13 并入放宽名单。
+const TOOL_RESULT_WIDE_TOOLS = new Set(['web_search', 'web_fetch', 'read_file', 'read_video', 'get_message_detail']);
 // 观测计数（2026-12-10）：裁剪是否真的发生过、省了多少，此前无从判断。
 // 进程级、重启归零，与 hookDegradeStats 同语义；calls 计所有进入函数的结果条数，
 // clipped 只计真的超过上限的；savedChars 是「原文长度 − 回灌正文长度」的毛值，
@@ -130,6 +133,10 @@ export function clipToolResult(text, toolName) {
   const last = head.charCodeAt(head.length - 1);
   if (last >= 0xd800 && last <= 0xdbff) head = head.slice(0, -1);
   const body = `${head}\n…（已截断：原文 ${s.length} 字，仅前 ${head.length} 字回灌。需要全文请缩小参数或重新调用 ${toolName}）`;
+  // 2026-12-21：原文刚过默认上限时（如 send_message / read_forward 约 210–240 字），
+  // 保留前 200 字再补尾部截断提示，body 反而比原文更长（实测 −223 / −38 字）。
+  // 裁完不更短就不裁，直接回灌原文，统计也只记真正发生的裁剪。
+  if (body.length >= s.length) return s;
   clipStats.clipped += 1;
   clipStats.savedChars += s.length - body.length;
   clipStats.lastClippedAt = Date.now();
@@ -286,6 +293,14 @@ const metadata = new Map();
   let lastToolError = null;   // { name, text, times }
   // 第29条：这些工具即使插件钩子失效也照常放行——它们的正确性不依赖插件结论。
   const SEND_TOOLS = new Set(['send_message', 'send_to', 'send_poke', 'finish']);
+  // O1 空承诺守卫（2026-12-20）：正文 @了某人却没填 atUserId，OneBot 不产生提醒，对方收不到。
+  // 索引只取可信来源——本轮真正说话的人 + 人物关系表；不在表里的名字不管（宁可不拦，不可 @ 错人）。
+  const mentionIndex = buildNameIndex(triggerEntries, cfg?.persona?.relations ?? []);
+  let mentionBlocksUsed = 0;
+  // N23 行动型空承诺守卫（2026-12-21）：模型说“稍等我查/看看”但本轮没调任何实际工具。
+  // 每次运行最多纠正一次；只认没有非发送工具调用的普通轮，避免误伤已经查过再总结的回合。
+  let actionPromiseBlocks = 0;
+  let nonSendToolCalls = 0;
   const degradedHooks = [];   // 本次运行里因指纹失效被剥离的钩子（仅记日志，不阻断）
   // One final protocol correction may exceed the normal budget by one request.
   // Its tool set is restricted and it never opens another general agent loop.
@@ -453,6 +468,23 @@ const metadata = new Map();
         } catch (err) { log.warn?.(`[runner] reply.grounded-select 异常，回退原文：${err?.message ?? err}`); }
       }
       if (canceled()) { recordResponse(msg); break; }
+      // N23：纯文本回合只说了“稍等我查一下/让我看看”，却没有任何工具调用——
+      // 不要进入发送协议纠正把它发出去，先给一轮机会实际调工具或如实说做不到。
+      if (!completing && actionPromiseBlocks < 1 && nonSendToolCalls === 0) {
+        try {
+          const promiseHit = detectEmptyActionPromise(msg.content ?? '');
+          if (promiseHit.detected) {
+            actionPromiseBlocks += 1;
+            recordResponse({ content: msg.content ?? '' });
+            messages.push({ role: 'user', content: buildActionPromiseCorrection(promiseHit) });
+            log.warn?.(`[runner] ${session?.id ?? ''} 拦截行动空承诺（纯文本）：${promiseHit.evidence}；要求先调工具或如实拒绝`);
+            publish();
+            continue;
+          }
+        } catch (error) {
+          log.warn?.(`[runner] 行动空承诺检测异常，按普通正文处理：${error?.message ?? error}`);
+        }
+      }
       let rescued;
       try {
         const trigger=typeof session.triggerText==='string'?session.triggerText:(Array.isArray(session.trigger)?session.trigger:[]).map(item=>String(item?.text??'')).join('\n').slice(0,400);
@@ -513,6 +545,8 @@ const metadata = new Map();
     const beforeSent = allSent().length, batchResults = [];
     let completionSendAttempted = false, endAfterBatch = false, batchOk = true, dedupedSend = false;
     const batchDedupedFps = [];
+    // 同一批里已经把查询/看图等工具排上了，就不能把同批的“稍等”当空头承诺拦掉。
+    const batchHasNonSendTool = toolCalls.some((tc) => !SEND_TOOLS.has(tc.function?.name));
     for (const tc of toolCalls) {
       if (canceled()) break;
       const name = tc.function?.name;
@@ -582,6 +616,60 @@ const metadata = new Map();
         }
         finally { clearTimeout(timer); }
       }
+      // 模型偶发用 `[at:号]` 这种代码里不存在的伪语法（2026-12-20 实测 1 例）。
+      // 号是明确的，直接认它，别让它重写；同时把伪语法从正文剥掉，否则群里会看到一串方括号数字。
+      if (!completing && !argumentError && name === 'send_message'
+          && (args.atUserId == null || String(args.atUserId).trim() === '')) {
+        try {
+          const markers = extractAtMarkers(args.messages ?? args.texts ?? args.text ?? args.message);
+          if (markers.ids.length === 1) {
+            args.atUserId = markers.ids[0];
+            if (Array.isArray(args.messages)) args.messages = markers.texts;
+            else if (args.messages != null) args.messages = markers.texts;
+            else if (args.texts != null) args.texts = markers.texts;
+            log.warn?.(`[runner] ${session?.id ?? ''} 正文含伪语法 [at:${markers.ids[0]}]，已转为 atUserId 并从正文剥离`);
+          }
+        } catch (error) {
+          log.warn?.(`[runner] at 标记解析异常，按原样发送：${error?.message ?? error}`);
+        }
+      }
+      // O1 空承诺守卫：只在普通轮拦一次。第二次一律放行——宁可少一个 @，也不能把已经写好的话吞掉。
+      // completing（回复纠正）阶段不拦：那一轮只允许 send_message/finish，拦了就只剩沉默。
+      let mentionBlock = null;
+      if (!completing && !argumentError && !blocked && name === 'send_message'
+          && mentionIndex.size > 0 && mentionBlocksUsed < 1) {
+        const atRaw = args.atUserId;
+        if (atRaw == null || String(atRaw).trim() === '') {
+          try {
+            const texts = args.messages ?? args.texts ?? args.text ?? args.message;
+            const hits = findUngroundedMentions(texts, atRaw, mentionIndex);
+            if (hits.length) {
+              mentionBlocksUsed += 1;
+              mentionBlock = buildMentionHint(hits);
+              log.warn?.(`[runner] ${session?.id ?? ''} 正文 @了 ${hits.map((h) => h.name).join('、')} 但没填 atUserId，拦下本次发送并回填提示`);
+            }
+          } catch (error) {
+            log.warn?.(`[runner] 空承诺守卫检测异常，放行本次发送：${error?.message ?? error}`);
+          }
+        }
+      }
+      // N23 行动型空承诺守卫：模型说“稍等我查/看看”却没调任何查询、看图、画图类工具。
+      // 拦下这次发送，让它先真正调工具；每轮运行最多拦一次，第二次放行避免吞话。
+      let promiseBlock = null;
+      if (!completing && !argumentError && !blocked && !mentionBlock && name === 'send_message'
+          && actionPromiseBlocks < 1 && nonSendToolCalls === 0 && !batchHasNonSendTool) {
+        try {
+          const texts = args.messages ?? args.texts ?? args.text ?? args.message;
+          const promiseHit = detectEmptyActionPromise(texts);
+          if (promiseHit.detected) {
+            actionPromiseBlocks += 1;
+            promiseBlock = buildActionPromiseHint(promiseHit);
+            log.warn?.(`[runner] ${session?.id ?? ''} 拦截行动空承诺（发送）：${promiseHit.evidence}；本轮未调用查询/看图等工具`);
+          }
+        } catch (error) {
+          log.warn?.(`[runner] 行动空承诺检测异常，放行本次发送：${error?.message ?? error}`);
+        }
+      }
       let resultText;
       let toolOk = false;
       let endTurnRequested = false;
@@ -593,6 +681,12 @@ const metadata = new Map();
         resultText = `错误：${argumentError}`;
       } else if (completionBlock) {
         resultText = `错误：${completionBlock}`;
+      } else if (mentionBlock) {
+        // 不执行 invokeTool：这条根本没发出去，模型看到提示后带上 atUserId 重调。
+        resultText = mentionBlock;
+      } else if (promiseBlock) {
+        // 不执行 invokeTool：空头承诺没发出去，模型看到提示后先调工具或如实拒绝。
+        resultText = promiseBlock;
       } else if (blocked) {
         resultText = `错误：${blocked.reason ?? '该工具调用被插件否决'}`;
       } else if(!rescueCurrent) {
@@ -600,6 +694,7 @@ const metadata = new Map();
       } else {
         try {
           if (canceled()) break;
+          if (!SEND_TOOLS.has(name)) nonSendToolCalls += 1;
           const toolContext = proposalGuard && proposalLease?.signal
             ? {...execContext,signal:AbortSignal.any([signal,execContext?.signal,proposalLease.signal].filter(Boolean))}
             : execContext;

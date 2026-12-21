@@ -34,6 +34,8 @@ const TOOL_MAIN = 'deepseek_balance_query';
 const DEFAULT_OWNER = '1000000000';
 // 不再预设求情句式：余额见底时只给"可以讨一句"的许可，话由模型按人设自己说。
 const USAGE_INTENT = /(用量|花了多少|花了多少钱|花费|费用|消耗|token|调用次数|调用量|缓存命中|用量统计)/i;
+// 平均/趋势只走本地账本（usage-days），不依赖任何平台接口；先于「用量」判断，因为「用量平均」两个词都命中。
+const AVG_INTENT = /(平均|日均|均值|趋势|七日|7日|一周|近几天)/i;
 const CQ_AT_RE = /\[CQ:at(?:,[^\]]*?)?qq=(\d+)[^\]]*\]/g;
 
 let cfg = () => ({});
@@ -146,7 +148,7 @@ export function setup(api) {
   api.registerTool({
     id: TOOL_MAIN,
     name: '余额/用量',
-    description: '查 DeepSeek 余额（人民币，充值+赠送）或当日用量（花费、token、次数、缓存命中）。有人说「余额」「还剩多少钱」「用量」「今天花了多少」就直接调，别自行判断对方是不是主人——工具内部按 QQ 判定并把结果发到当前会话。群里这条 @ 的不是我（@ 的是别的机器人）时保持沉默是预期。',
+    description: '查余额、当日用量或近 N 日平均用量，三件事分开报：说「余额」「还剩多少钱」报余额；说「用量」「今天花了多少」报今日；说「平均」「日均」「近 7 日均」报平均值（只走本地账本，按有量的天数算）。有人问就直接调，别自行判断对方是不是主人——工具内部按 QQ 判定并把结果发到当前会话。群里这条 @ 的不是我（@ 的是别的机器人）时保持沉默是预期。',
     category: 'utility',
     icon: '💰',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
@@ -169,7 +171,28 @@ export function setup(api) {
         return { content: '余额和用量是主人的私人数据，不便公开。被问到时说明这是主人专用，不要编造数字，也不要发送。' };
       }
 
-      const wantsUsage = USAGE_INTENT.test(await triggerTextLive(ctx, chatKey));
+      const trigText = await triggerTextLive(ctx, chatKey);
+
+      // ④ 平均/趋势：独立口令，只读本地账本，先于今日用量判断（「用量平均」两个词都命中）
+      const avgDays = avgDaysOf(trigText);
+      if (avgDays) {
+        try {
+          const agg = await collectDays(avgDays);
+          const text = fmtAvg(agg, { days: avgDays, nameOf: shortProviderName, free: isFreeLedgerProvider(currentProvider()) });
+          await say(ctx, chatKey, text);
+          return {
+            content: '平均用量已经作为独立消息发到当前会话了（这行只是内部记录）。别复述数字、别重排版；要搭话就一句短口语，或者不说话。',
+            _cardSent: true,
+          };
+        } catch (error) {
+          const msg = `平均用量读不到：${error?.message ?? error}`;
+          warn(msg);
+          await say(ctx, chatKey, msg).catch(() => {});
+          return { content: '读平均用量失败，原因已经单独发出去了，别复述。', _cardSent: true };
+        }
+      }
+
+      const wantsUsage = USAGE_INTENT.test(trigText);
       try {
         if (wantsUsage) {
           const cur = currentProvider();
@@ -225,7 +248,7 @@ export function setup(api) {
     },
   });
 
-  log(`已加载：单工具 ${TOOL_MAIN}（群里只认 @ 自己 · 主人按 @ 我的那条判 · 余额/用量按触发文本分流 · 查完直接发送）`);
+  log(`已加载：单工具 ${TOOL_MAIN}（群里只认 @ 自己 · 主人按 @ 我的那条判 · 余额/今日/平均按触发文本分流 · 查完直接发送）`);
 }
 
 // ── 触发消息（0.5：session.trigger 只是摘要，真消息从 store.recent 按 id 取） ──
@@ -739,6 +762,81 @@ export function fmtUsage(data, opts = {}) {
   if (Number(t.peakTokens) > 0 && peak > 0) money += `（高 ¥${peak.toFixed(2)} / 闲 ¥${off.toFixed(2)}）`;
   lines.push(`${money} · ${tokenPart}`);
   lines.push(`缓存 ${(hit * 100).toFixed(0)}% · 调用 ${runs} 次 · 联网 ${search} 次`);
+  return lines.join('\n');
+}
+
+// ── 近 N 日平均：只读本地账本 usage-days，不碰任何平台接口 ─────────────
+
+function avgDaysOf(text) {
+  const s = String(text || '');
+  if (!s || !AVG_INTENT.test(s)) return 0;
+  const m = s.match(/(\d{1,2})\s*(?:天|日)/);
+  const n = m ? Number(m[1]) : 7;
+  if (!Number.isFinite(n) || n <= 0) return 7;
+  return Math.min(90, Math.max(2, n));
+}
+
+function readDayFile(key) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dataDir(), 'usage-days', `${key}.json`), 'utf8'));
+  } catch { return null; }
+}
+
+async function collectDays(days) {
+  const per = new Map();
+  const dayTotals = [];
+  let withData = 0;
+  for (let i = 0; i < days; i++) {
+    const d = new Date();
+    d.setDate(d.getDate() - i);
+    const key = todayKeyOf(d);
+    const j = readDayFile(key);
+    if (!j) continue;
+    const recs = Array.isArray(j.records) ? j.records : Object.values(j.records || {});
+    let dayTotal = 0;
+    for (const r of recs) {
+      if (!r || (r.status && r.status !== 'done')) continue;
+      const tokens = Number(r?.usage?.totalTokens) || 0;
+      if (!tokens) continue;
+      const pid = String(r.providerId || r.provider || r.providerName || '未知');
+      const cur = per.get(pid) || { id: pid, tokens: 0, calls: 0, runs: 0 };
+      cur.tokens += tokens;
+      cur.calls += Math.round(Number(r?.usage?.calls) || 0);
+      cur.runs += Math.round(Number(r.runs) || 0);
+      per.set(pid, cur);
+      dayTotal += tokens;
+    }
+    if (dayTotal > 0) { withData += 1; dayTotals.push({ key, tokens: dayTotal }); }
+  }
+  const rows = [...per.values()].sort((a, b) => b.tokens - a.tokens);
+  const total = rows.reduce((s, r) => s + r.tokens, 0);
+  const peak = dayTotals.sort((a, b) => b.tokens - a.tokens)[0] || null;
+  return { rows, total, withData, days, peak };
+}
+
+export function fmtAvg(agg, opts = {}) {
+  const days = Number(agg?.days) || 7;
+  const withData = Number(agg?.withData) || 0;
+  const rows = Array.isArray(agg?.rows) ? agg.rows : [];
+  if (!rows.length || withData === 0) return `近 ${days} 日还没有用量记录（本地账本 usage-days 为空）。`;
+  const base = Math.max(1, withData); // 按「有量的天」算，不硬除以窗口天数
+  const lines = [`近 ${days} 日平均 · ${withData}/${days} 天有量`];
+  const curId = String(currentProvider().id || '').toLowerCase();
+  for (const r of rows.slice(0, 4)) {
+    const nm = (opts.nameOf ? opts.nameOf(r.id) : r.id) || r.id;
+    const tag = opts.free && String(r.id).toLowerCase() === curId ? '（免费）' : '';
+    lines.push(`${nm} 日均 ${fmtWan(r.tokens / base)} · 日均 ${Math.round(r.calls / base)} 次${tag}`);
+  }
+  if (rows.length > 4) {
+    const rest = rows.slice(4);
+    const rt = rest.reduce((s, r) => s + r.tokens, 0);
+    const rc = rest.reduce((s, r) => s + r.calls, 0);
+    lines.push(`其他 ${rest.length} 家 日均 ${fmtWan(rt / base)} · 日均 ${Math.round(rc / base)} 次`);
+  }
+  const total = Number(agg.total) || 0;
+  const peak = agg.peak;
+  const tail = `合计日均 ${fmtWan(total / base)}`;
+  lines.push(peak ? `${tail} · 峰值 ${String(peak.key).slice(5)} ${fmtWan(peak.tokens)}` : tail);
   return lines.join('\n');
 }
 

@@ -82,9 +82,9 @@ const AV_RE = /av(\d{3,})/i;
  */
 export function pickBiliLink(text) {
   const s = String(text || '');
-  const withProto = s.match(/https?:\/\/(?:www\.|m\.|t\.)?(?:bilibili\.com|b23\.tv)\/[^\s"'<>，。！？）)】]+/i);
+  const withProto = s.match(/https?:\/\/(?:www\.|m\.|t\.)?(?:bilibili\.com|b23\.tv|bili2233\.cn)\/[^\s"'<>，。！？）)】]+/i);
   if (withProto) return withProto[0].replace(/[.,;:]+$/, '').replace(/\/+$/, '');
-  const bare = s.match(/(?:b23\.tv|(?:www\.|m\.)?bilibili\.com)\/[A-Za-z0-9_\-/?=&.%]+/i);
+  const bare = s.match(/(?:b23\.tv|bili2233\.cn|(?:www\.|m\.)?bilibili\.com)\/[A-Za-z0-9_\-/?=&.%]+/i);
   return bare ? `https://${bare[0]}`.replace(/[.,;:]+$/, '') : '';
 }
 
@@ -149,7 +149,7 @@ export function parseBiliUrl(rawUrl) {
  */
 export async function expandShortLink(url, { timeoutMs = 10000 } = {}) {
   const s = String(url || '');
-  if (!/b23\.tv/i.test(s)) return { ok: true, url: s, expanded: false };
+  if (!/(?:b23\.tv|bili2233\.cn)/i.test(s)) return { ok: true, url: s, expanded: false };
   try {
     const res = await fetch(s, { headers: apiHeaders(), redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
     const loc = res.headers.get('location');
@@ -350,7 +350,9 @@ export async function downloadVideo(urls, destPath, { maxBytes = 100 * 1024 * 10
               failure = { error: `视频超过体积上限（>${Math.round(maxBytes / 1048576)}MB），已放弃`, tooLarge: true };
               break;
             }
-            fs.writeSync(fh, buf);
+            // ⚠️ 必须带显式 position：重试前 ftruncate 不会把文件句柄的写入位置拉回来，
+            // 不带 position 的写会落在旧偏移上，前面留下一个零洞（2026-12-12 的真实残片）。
+            fs.writeSync(fh, buf, 0, buf.length, written - buf.length);
           } else {
             for (;;) {
               // ⚠️ 这一行是对端掐断时抛错的地方（undici "terminated"），必须被下面的 catch 接住
@@ -363,7 +365,9 @@ export async function downloadVideo(urls, destPath, { maxBytes = 100 * 1024 * 10
                 failure = { error: `视频超过体积上限（>${Math.round(maxBytes / 1048576)}MB），已放弃`, tooLarge: true };
                 break;
               }
-              fs.writeSync(fh, Buffer.from(value));
+              const chunk = Buffer.from(value);
+              // 同上：重试后要按逻辑偏移写，不能让句柄自己接着往前走
+              fs.writeSync(fh, chunk, 0, chunk.length, written - chunk.length);
             }
             if (failure) break;
           }
@@ -385,6 +389,8 @@ export async function downloadVideo(urls, destPath, { maxBytes = 100 * 1024 * 10
       }
     }
   } finally {
+    // 收尾按逻辑长度截一次，任何情况下都不留尾巴
+    try { fs.ftruncateSync(fh, written); } catch { /* ignore */ }
     try { fs.closeSync(fh); } catch { /* ignore */ }
   }
 
@@ -398,6 +404,18 @@ export async function downloadVideo(urls, destPath, { maxBytes = 100 * 1024 * 10
     try { fs.unlinkSync(destPath); } catch { /* ignore */ }
     return { ok: false, error: '下载内容为空' };
   }
+  // 残片兜底：正常 mp4 的前 32 字节里一定有 ftyp / moov / mdat 盒子名。
+  // 没有就说明文件头是空洞（重试回滚后写入位置没跟着退），这种文件发出去群里放不了。
+  try {
+    const fd = fs.openSync(destPath, 'r');
+    const head = Buffer.alloc(32);
+    try { fs.readSync(fd, head, 0, 32, 0); } finally { fs.closeSync(fd); }
+    if (!/ftyp|moov|mdat/.test(head.toString('latin1'))) {
+      try { fs.unlinkSync(destPath); } catch { /* ignore */ }
+      log('下载到的文件头不对（疑似零洞残片），已丢弃');
+      return { ok: false, error: '下载到的视频不完整（文件头异常）', aborted: true };
+    }
+  } catch { /* 读不了就不挡，交给发送端 */ }
   return { ok: true, bytes: written };
 }
 

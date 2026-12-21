@@ -89,7 +89,7 @@ function emptyProfile(uid) {
   return {
     schema: 'profile-v1', userId: String(uid), name: String(uid), aliases: [String(uid)],
     scopes: [], updatedAt: nowMs(), persona: { traits: [], tags: [] },
-    longTerm: [], state: [], candidates: [], events: [], observations: [], audit: []
+    longTerm: [], state: [], candidates: [], events: [], observations: [], selfPromises: [], audit: []
   };
 }
 
@@ -323,7 +323,7 @@ export function ingestObservation(dir, uid, chatKey, { content, kind = 'general'
  * 同一个意思在不同群/不同天被提到两次，才走 addLongTerm 转正。
  * 返回 { status: 'new'|'hit'|'long'|'duplicate' }
  */
-export function ingestShortObservation(dir, uid, chatKey, { content, kind = 'general', evidence = '', source = 'short', name = '', ttlDays = 60, longCap = 5, shortTtlDays = 60, hardCap = 80, allowPromote = true } = {}) {
+export function ingestShortObservation(dir, uid, chatKey, { content, kind = 'general', evidence = '', source = 'short', name = '', ttlDays = 60, longCap = 5, shortTtlDays = 60, hardCap = 80, allowPromote = true, evidenceMsgId = 0 } = {}) {
   const u = uidOf(uid);
   const text = String(content || '').trim().slice(0, 300);
   if (!u || !text) return { status: 'skip' };
@@ -341,6 +341,23 @@ export function ingestShortObservation(dir, uid, chatKey, { content, kind = 'gen
   if (data.longTerm.some((it) => it.text === text || sim(it.text, text) >= 0.78)) {
     writeProfile(dir, data);
     return { status: 'duplicate' };
+  }
+  // 同源去重（2.15.2）：模型常把同一句原话拆成好几条近义总结，0.72 的相似度线拦不住 0.70 那种
+  // 擦边改写 —— 一句随口的话被拆成碎片，第二条还能把 hits 顶到 2、当场晋升长期，
+  // 「跨天复现才算数」的纪律就此失效。所以同一句原话（uid + sourceMsgId）只算一次观察：
+  // 只刷新时间、出处、来源范围，不新建、不累加 hits、不触发晋升。
+  const msgId = Number(evidenceMsgId) || 0;
+  if (msgId) {
+    const sameSrc = data.observations.find((it) => Number(it.sourceMsgId) === msgId);
+    if (sameSrc) {
+      sameSrc.lastSeen = at;
+      sameSrc.expiresAt = at + ttl;
+      sameSrc.scopes = Array.isArray(sameSrc.scopes) ? sameSrc.scopes : [];
+      if (ck && !sameSrc.scopes.includes(ck)) sameSrc.scopes.push(ck);
+      if (evidence && !sameSrc.evidence) sameSrc.evidence = String(evidence).slice(0, 120);
+      writeProfile(dir, data);
+      return { status: 'hit', id: sameSrc.id, sameSource: true };
+    }
   }
   const hit = data.observations.find((it) => it.text === text || sim(it.text, text) >= 0.72);
   if (hit) {
@@ -379,6 +396,7 @@ export function ingestShortObservation(dir, uid, chatKey, { content, kind = 'gen
     id: `ob_${Math.random().toString(36).slice(2, 10)}`,
     text, kind, confidence: 60, hits: 1, createdAt: at, lastSeen: at, scopes: ck ? [ck] : [],
     evidence: String(evidence || '').slice(0, 120), source: String(source || 'short'),
+    sourceMsgId: Number(evidenceMsgId) || 0,
     expiresAt: at + ttl
   });
   // 过期/超量的不物理删：挪进档案的 expired 存档，面板和导出还能查
@@ -805,6 +823,147 @@ export function expireProfileShort(dir, { ttlDays = 45, now = nowMs() } = {}) {
   return { removed: expired.length, profiles, archive };
 }
 
+// ── O10 第二步 · self-promise（机器人自己的承诺，挂在对方档案下，跨群/跨天跟着人走）──
+// 和 longTerm/observations 分开存：不占每人长期 5 条名额，也不参与晋升/降级/过期那套规则。
+// 只记「我（机器人）答应对方的事」；对方答应的事仍走 note_impression kind=appointment。
+
+const PROMISE_KEEP_OPEN = 8;      // 每人最多 8 条未兑现，超了收掉最久没动的
+const PROMISE_KEEP_TOTAL = 40;    // 每人档案里最多留 40 条（含已兑现/作废）
+
+/** 一条承诺还算不算「还欠着」。过点超过 7 天、或没写时间超过 14 天，就不再往提示词里塞。 */
+function selfPromiseActive(sp, now) {
+  if (!sp || sp.status !== 'open') return false;
+  const text = String(sp.content || '').trim();
+  if (!text || isSensitive(text)) return false;
+  const due = Number(sp.dueAt) || 0;
+  const created = Number(sp.createdAt) || 0;
+  if (due && now - due > 7 * 86400000) return false;
+  if (!due && created && now - created > 14 * 86400000) return false;
+  return true;
+}
+
+function activeSelfPromises(data, now = nowMs()) {
+  const list = Array.isArray(data?.selfPromises) ? data.selfPromises : [];
+  return list.filter((sp) => selfPromiseActive(sp, now)).sort((a, b) => {
+    const ad = Number(a.dueAt) || 0;
+    const bd = Number(b.dueAt) || 0;
+    if (ad && bd) return ad - bd;
+    if (ad) return -1;
+    if (bd) return 1;
+    return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
+  });
+}
+
+function promiseDueNote(sp, now = nowMs()) {
+  const due = Number(sp?.dueAt) || 0;
+  if (!due) return '';
+  const d = new Date(due);
+  const p = (n) => String(n).padStart(2, '0');
+  const stamp = `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return due < now ? `（原定 ${stamp}，已过点）` : `（约 ${stamp}）`;
+}
+
+/** 只读：某人还欠着的承诺（已按到期先后排好）。 */
+export function listOpenSelfPromises(dir, uid, { now = nowMs() } = {}) {
+  return activeSelfPromises(readProfile(dir, uid), now);
+}
+
+/**
+ * 记一条「我答应对方的事」。同一件事反复说会合并（像 ≥0.72 或互相包含），不重复占位。
+ * @returns {{ok:boolean, merged?:boolean, promise?:object, open?:number, error?:string}}
+ */
+export function addSelfPromise(dir, uid, { content, dueAt = 0, quote = '', chatKey = '', name = '', source = 'auto', now = nowMs() } = {}) {
+  try {
+    const id = uidOf(uid);
+    const text = String(content ?? '').trim().replace(/[。.!！~～]+$/u, '').trim().slice(0, 80);
+    if (!id) return { ok: false, error: '没识别到 QQ 号' };
+    if (!text) return { ok: false, error: '承诺内容是空的' };
+    if (isSensitive(text)) return { ok: false, error: '内容像敏感话题，不记' };
+    const data = readProfile(dir, id) || emptyProfile(id);
+    if (name && (!data.name || data.name === id)) data.name = String(name).slice(0, 30);
+    data.selfPromises = Array.isArray(data.selfPromises) ? data.selfPromises : [];
+    const due = Number(dueAt) || 0;
+    const open = data.selfPromises.filter((sp) => sp && sp.status === 'open');
+    const hit = open.find((sp) => {
+      const a = String(sp.content || '');
+      return a && (a === text || a.includes(text) || text.includes(a) || sim(a, text) >= 0.72);
+    });
+    if (hit) {
+      hit.hits = (Number(hit.hits) || 1) + 1;
+      hit.updatedAt = now;
+      if (due && !Number(hit.dueAt)) hit.dueAt = due;
+      if (quote && !hit.quote) hit.quote = String(quote).slice(0, 160);
+      if (chatKey && !hit.chatKey) hit.chatKey = String(chatKey);
+      audit(data, 'self-promise-merge', 'profile', `${text.slice(0, 30)} ×${hit.hits}`);
+      touch(data, chatKey);
+      writeProfile(dir, data);
+      return { ok: true, merged: true, promise: hit, open: activeSelfPromises(data, now).length };
+    }
+    const rec = {
+      id: `sp${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      content: text, quote: String(quote || text).slice(0, 160),
+      dueAt: due, chatKey: String(chatKey || ''), createdAt: now, updatedAt: now,
+      hits: 1, status: 'open', source: ['auto', 'model', 'owner'].includes(source) ? source : 'auto'
+    };
+    data.selfPromises.push(rec);
+    // 防止账本无限长：未兑现超过 8 条收掉最久没动的；总条数超过 40 先清最老的已兑现/作废
+    const stillOpen = data.selfPromises
+      .filter((sp) => sp && sp.status === 'open')
+      .sort((a, b) => (Number(a.updatedAt) || 0) - (Number(b.updatedAt) || 0));
+    for (let i = 0; stillOpen.length - i > PROMISE_KEEP_OPEN; i += 1) {
+      stillOpen[i].status = 'dropped';
+      stillOpen[i].droppedAt = now;
+      stillOpen[i].droppedReason = 'open-cap';
+      stillOpen[i].updatedAt = now;
+    }
+    if (data.selfPromises.length > PROMISE_KEEP_TOTAL) {
+      const dead = data.selfPromises
+        .filter((sp) => sp && sp.status !== 'open')
+        .sort((a, b) => (Number(a.updatedAt) || 0) - (Number(b.updatedAt) || 0));
+      const cut = new Set(dead.slice(0, data.selfPromises.length - PROMISE_KEEP_TOTAL).map((sp) => sp.id));
+      data.selfPromises = data.selfPromises.filter((sp) => !cut.has(sp.id));
+    }
+    audit(data, 'self-promise-add', 'profile', text.slice(0, 40));
+    touch(data, chatKey);
+    writeProfile(dir, data);
+    return { ok: true, merged: false, promise: rec, open: activeSelfPromises(data, now).length };
+  } catch (error) {
+    return { ok: false, error: String(error?.message ?? error) };
+  }
+}
+
+/**
+ * 销掉一条未兑现承诺（done=做到了 / dropped=不做了作废）。模糊匹配与 supersede_memory 同口径。
+ * @returns {{ok:boolean, promise?:object, error?:string, open?:string[], candidates?:string[]}}
+ */
+export function markSelfPromiseDone(dir, uid, probe, { status = 'done', now = nowMs(), reason = '' } = {}) {
+  try {
+    const id = uidOf(uid);
+    const p = String(probe ?? '').trim();
+    if (!id) return { ok: false, error: '没识别到 QQ 号' };
+    if (!p) return { ok: false, error: '要销哪条？抄前面几个字' };
+    const data = readProfile(dir, id);
+    if (!data) return { ok: false, error: '这个人的档案不存在' };
+    const open = (Array.isArray(data.selfPromises) ? data.selfPromises : []).filter((sp) => sp && sp.status === 'open');
+    const hit = open.filter((sp) => {
+      const t = String(sp.content || '');
+      return t && (t === p || t.includes(p) || p.includes(t));
+    });
+    if (!hit.length) return { ok: false, error: `没找到「${p}」这条未兑现承诺`, open: open.map((sp) => sp.content) };
+    if (hit.length > 1) return { ok: false, error: `「${p}」匹配到 ${hit.length} 条，说具体一点`, candidates: hit.map((sp) => sp.content) };
+    const item = hit[0];
+    item.status = status === 'dropped' ? 'dropped' : 'done';
+    item.doneAt = now;
+    item.updatedAt = now;
+    if (reason) item.doneNote = String(reason).slice(0, 80);
+    audit(data, item.status === 'done' ? 'self-promise-done' : 'self-promise-drop', 'profile', item.content.slice(0, 40));
+    writeProfile(dir, data);
+    return { ok: true, promise: item };
+  } catch (error) {
+    return { ok: false, error: String(error?.message ?? error) };
+  }
+}
+
 function bucketOf(text) {
   const t = String(text || '');
   if (/说话|语气|口吻|腔|自称|称呼|文白/.test(t)) return 'speech';
@@ -815,13 +974,22 @@ function bucketOf(text) {
 }
 
 /**
- * 生成给模型的记忆块：只有三段 —— 人物画像 / 个性标签 / 长期记忆。
+ * 生成给模型的记忆块（2026-12-21 优化清单 N04：按 Warm-Isle 3.3.5 口径分三块）：
+ *   【关于对方】稳定画像与事实（人物画像 + 标签 + 长期结论）
+ *   【你们之间】约定与雷区（长期/近期里的 appointment、correction）
+ *   【最近发生】其余近期观察（原料池，可能不准、会过期）
+ * 只改分组和标题，筛选、排序、每人条数上限与旧版完全一致（迁移零丢条）。
  * 敏感项、机器人本体、过期短期一律不出现。
  * 2026-12-10：其他机器人（botUins）的档案也不进提示词——它的「孤/太子/父皇」
  * 是被双 Bot 互怼写出来的扮演记录，塞进【记忆】段等于给模型当范本学。
  */
 let botProfileFilter = () => false;
 export function setProfileBotFilter(fn) { botProfileFilter = typeof fn === 'function' ? fn : () => false; }
+
+const DEAL_KINDS = new Set(['appointment', 'correction']);
+function dealTag(it) {
+  return it?.kind === 'appointment' ? '〔约定·原文〕' : '〔雷区·勿再犯〕';
+}
 
 export function buildProfileBlock({ dir, chatKey = '', userIds = null, limits = {} } = {}) {
   const people = [];
@@ -831,21 +999,25 @@ export function buildProfileBlock({ dir, chatKey = '', userIds = null, limits = 
     if (!data || data.self) continue;
     people.push(data);
   }
-  if (!people.length) return { text: '', members: 0, portrait: 0, tags: 0, long: 0 };
+  if (!people.length) return { text: '', members: 0, portrait: 0, tags: 0, long: 0, recent: 0, between: 0, promises: 0 };
   const maxPortrait = Math.max(1, Number(limits.portrait) || 3);
   const maxTags = Math.max(1, Number(limits.tags) || 8);
   const maxLong = Math.max(1, Number(limits.long) || 5);
   const maxRecent = Math.max(0, Number(limits.recent) || 2);
-  const tagLines = [];
-  const portraitLines = [];
-  const longLines = [];
+  const maxPromises = limits.promises === undefined ? 3 : Math.max(0, Number(limits.promises) || 0);
+  const aboutLines = [];
+  const betweenLines = [];
   const recentLines = [];
-  let portraitN = 0; let tagN = 0; let longN = 0; let recentN = 0;
+  let portraitN = 0; let tagN = 0; let longN = 0; let recentN = 0; let betweenN = 0; let promiseN = 0;
 
   const byScore = (a, b) => (Number(b.confidence) || 0) - (Number(a.confidence) || 0) || (Number(b.hits) || 0) - (Number(a.hits) || 0);
 
   for (const p of people) {
+    const about = [];      // 【关于对方】：画像 + 标签（先）+ 长期事实（后）
+    const between = [];    // 【你们之间】：约定 / 雷区
+
     const traits = (p.persona?.traits || []).filter((t) => t.status !== '废弃' && !isSensitive(t.text)).sort(byScore);
+    const aboutHead = [];
     if (traits.length) {
       // 同主题只留一条：优先置信度高、文本长（信息全）
       const buckets = new Map();
@@ -860,13 +1032,14 @@ export function buildProfileBlock({ dir, chatKey = '', userIds = null, limits = 
       const order = ['speech', 'social', 'mood', 'hobby', 'other'];
       const picked = order.map((k) => buckets.get(k)).filter(Boolean).slice(0, maxPortrait);
       portraitN += picked.length;
-      portraitLines.push(`- ${label(p)}：${picked.map((t) => tidy(t.text, 110)).join('；')}`);
+      aboutHead.push(picked.map((t) => tidy(t.text, 110)).join('；'));
     }
     const tags = (p.persona?.tags || []).filter((t) => !isSensitive(t.tag)).map((t) => t.tag).slice(0, maxTags);
     if (tags.length) {
       tagN += tags.length;
-      tagLines.push(`- ${label(p)}：${tags.join(' · ')}`);
+      aboutHead.push(`标签：${tags.join(' · ')}`);
     }
+    if (aboutHead.length) about.push(...aboutHead);
     // 长期记忆一层：结论优先；事件流水留在档案里备查，不往提示词里塞（避免设备码、刷屏流水污染语境）
     const conclusions = (p.longTerm || [])
       .filter((it) => it.status !== '废弃' && it.flag !== 'sensitive' && !isSensitive(it.text))
@@ -896,9 +1069,11 @@ export function buildProfileBlock({ dir, chatKey = '', userIds = null, limits = 
     const picked = conclusions.slice(0, maxLong);
     if (picked.length) {
       longN += picked.length;
-      longLines.push(`- ${label(p)}：${picked.map((it) => (it.kind === 'appointment'
-        ? `〔约定·原文〕${tidy(it.text, 120)}`
-        : tidy(it.text, 110))).join('；')}`);
+      // N04：约定/雷区归【你们之间】（用原文），其余结论归【关于对方】。
+      const longFacts = picked.filter((it) => !DEAL_KINDS.has(it.kind));
+      const longDeals = picked.filter((it) => DEAL_KINDS.has(it.kind));
+      if (longFacts.length) about.push(longFacts.map((it) => tidy(it.text, 110)).join('；'));
+      for (const it of longDeals) between.push(`${dealTag(it)}${tidy(it.text, it.kind === 'appointment' ? 120 : 110)}`);
     }
     // 近期印象：跨群原料池里最近聊到的几条，只当"最近印象"，不当结论；
     // 和长期/画像重复的不再占位。私聊与群聊一视同仁（用户已确认可以跨群）。
@@ -915,18 +1090,34 @@ export function buildProfileBlock({ dir, chatKey = '', userIds = null, limits = 
       const pickedObs = obs.slice(0, maxRecent);
       if (pickedObs.length) {
         recentN += pickedObs.length;
-        recentLines.push(`- ${label(p)}：${pickedObs.map((it) => `${tidy(it.text, 90)}${(it.scopes || []).length > 1 ? '（跨群）' : ''}`).join('；')}`);
+        // N04：原料池里的约定/纠正也归【你们之间】，其余才是【最近发生】。
+        const obsDeals = pickedObs.filter((it) => DEAL_KINDS.has(it.kind));
+        const obsRecent = pickedObs.filter((it) => !DEAL_KINDS.has(it.kind));
+        for (const it of obsDeals) between.push(`${dealTag(it)}${tidy(it.text, 110)}`);
+        if (obsRecent.length) {
+          recentLines.push(`- ${label(p)}：${obsRecent.map((it) => `${tidy(it.text, 90)}${(it.scopes || []).length > 1 ? '（跨群）' : ''}`).join('；')}`);
+        }
       }
     }
+    if (maxPromises) {
+      // O10 第二步：我（机器人）自己答应过、还没兑现的事，按到期先后最多带 3 条，放进【你们之间】。
+      const nowP = nowMs();
+      const sps = activeSelfPromises(p, nowP).slice(0, maxPromises);
+      for (const sp of sps) {
+        between.push(`〔我答应过·别忘〕${tidy(sp.content, 110)}${promiseDueNote(sp, nowP)}`);
+      }
+      promiseN += sps.length;
+    }
+    if (about.length) aboutLines.push(`- ${label(p)}：${about.join('；')}`);
+    if (between.length) { betweenN += between.length; betweenLines.push(`- ${label(p)}：${between.join('；')}`); }
   }
 
   const parts = [];
-  if (portraitLines.length) parts.push('【人物画像】', ...portraitLines);
-  if (tagLines.length) parts.push('【个性标签】', ...tagLines);
-  if (longLines.length) parts.push('【长期记忆】', ...longLines);
-  if (recentLines.length) parts.push('【近期印象】', ...recentLines);
-  if (!parts.length) return { text: '', members: people.length, portrait: 0, tags: 0, long: 0, recent: 0 };
-  return { text: parts.join('\n'), members: people.length, portrait: portraitN, tags: tagN, long: longN, recent: recentN };
+  if (aboutLines.length) parts.push('【关于对方 · 稳定画像与事实，可直接引用】', ...aboutLines);
+  if (betweenLines.length) parts.push('【你们之间 · 约定与雷区，用原文别改】', ...betweenLines);
+  if (recentLines.length) parts.push('【最近发生 · 近期观察，可能不准，会过期】', ...recentLines);
+  if (!parts.length) return { text: '', members: people.length, portrait: 0, tags: 0, long: 0, recent: 0, between: 0, promises: 0 };
+  return { text: parts.join('\n'), members: people.length, portrait: portraitN, tags: tagN, long: longN, recent: recentN, between: betweenN, promises: promiseN };
 }
 
 /** 面板用：某人档案摘要。 */
@@ -940,6 +1131,7 @@ export function profileSummary(dir, uid) {
     events: (p.longTerm || []).filter((it) => it.kind === 'event').length,
     shortTerm: (p.state || p.shortTerm || []).length,
     recent: (p.observations || []).length,
+    promises: activeSelfPromises(p, nowMs()).length,
     demoted: (p.state || p.shortTerm || []).filter((it) => it.fromTier === 'longTerm').length,
     candidates: (p.candidates || []).length, updatedAt: p.updatedAt
   };

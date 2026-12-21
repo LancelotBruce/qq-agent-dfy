@@ -13,7 +13,7 @@ export default {
     // T-01 send_message：模型统一传数组；旧 SDK 的字符串/别名仍兼容。
     ctx.registerTool({
       id: 'send_message', name: '发送消息', category: 'messaging',
-      description: '把回复实际发给当前聊天对象。messages 必填，始终传字符串数组，一条消息也放进数组。确认记忆、提醒及后续操作均已完成才可设 endTurn:true 申请直接收尾；系统要求继续时仍需 finish。仅输出正文不会发送。',
+      description: '把回复实际发给当前聊天对象。messages 必填，始终传字符串数组，一条消息也放进数组。确认记忆、提醒及后续操作均已完成才可设 endTurn:true 申请直接收尾；系统要求继续时仍需 finish。**若这一批 messages 已包含本轮全部要发的内容、且没有其它待办，请在同一个工具批次里把 finish 放在最后一起调用（先 send 后 finish）**——这样直接收尾，不必等系统再补一轮提示。仅输出正文不会发送。',
       params: {
         type: 'object',
         properties: {
@@ -31,7 +31,7 @@ export default {
         type: 'object',
         properties: {
           messages: { type: 'array', items: {type:'string',minLength:1}, minItems:1, description:'每项是一条完整消息；单条也用数组，例如 ["在的"]。不要 JSON.stringify 或把数组包成字符串。要展示 JSON 原文，将原文放在数组的一项中' },
-          endTurn: { type:'boolean',description:'无待办时填 true 申请直接结束；还有记忆/提醒/后续操作则省略；需正常收尾时系统会提示' },
+          endTurn: { type:'boolean',description:'无待办时填 true 申请直接结束；还有记忆/提醒/后续操作则省略；需正常收尾时系统会提示。若本轮已无任何待办，更省的办法是在同一批末尾直接调一次 finish' },
           atUserId: {type:'string',description:'要 @ 的对方纯数字 QQ 号；填了才会真的 @ 到，留空不 @；只在正文写 @ 不算，可省略'},
           replyToMessageId: {type:'string',description:'要引用的消息 ID：只能填本轮【未读信息】那条消息的 #id，禁止引用历史旧消息（可省略）'},
         },
@@ -136,7 +136,7 @@ export default {
     ctx.registerTool({
       id: 'finish', name: '结束本轮', category: 'system',
       allowAfterSendCompletion: true,
-      description: '保持沉默或完成收尾；此工具不会发消息，reason/summary 仅写入控制台。要回复对方用 send_message；endTurn:true 只是省略结束轮的申请，系统要求继续时仍需调用本工具。延续话题填写 activeTopic；结束话题时 reason 写明“话题结束”。',
+      description: '保持沉默或完成收尾；此工具不会发消息，reason/summary 仅写入控制台。要回复对方用 send_message；endTurn:true 只是省略结束轮的申请，系统要求继续时仍需调用本工具。延续话题填写 activeTopic；结束话题时 reason 写明“话题结束”。**可与 send_message 放在同一批、且必须放在该批最后**：那时 send 的 messages 要已包含本轮全部内容；本批后面还有第二条消息要发，就不要在本批调用它。',
       params: {
         type: 'object',
         properties: {

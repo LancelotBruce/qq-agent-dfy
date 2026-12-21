@@ -121,7 +121,7 @@ export async function forwardLinkedMedia(chatKey, entry, { runtimeState, capabil
   const quiet=()=>isChatQuiet(cfg().commandMute,chatKey)&&entry?.atMe!==true;
   if(quiet())return {claimed:false,reason:'quiet'};
   const text = String(entry?.text ?? '');
-  if (!/https?:\/\/(?:[\w-]+\.)*(?:bilibili\.com|b23\.tv|douyin\.com|v\.douyin\.com|xiaoheihe\.cn)\//i.test(text)) return { claimed: false };
+  if (!/https?:\/\/(?:[\w-]+\.)*(?:bilibili\.com|b23\.tv|bili2233\.cn|douyin\.com|v\.douyin\.com|xiaoheihe\.cn)\//i.test(text)) return { claimed: false };
   const result = await capability.claimAsync('media.download', { chatKey, entry, text, cfg: cfg(), signal });
   const current = runtimeState();
   if (!current.active || generation !== current.generation) return { claimed: Boolean(result), sent: false, reason: 'stopped' };

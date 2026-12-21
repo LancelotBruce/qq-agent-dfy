@@ -78,6 +78,13 @@ export function createWebSearch({ cfg, http, log = console } = {}) {
     const { browseLocked, allowedHosts } = lockState();
     // 图床内网例外仅用于媒体下载；网页读取始终逐跳拒绝私网地址。
     const res = await request(url, { browseLocked, allowedHosts, allowPrivate: false, signal, maxBytes: 5 * 1024 * 1024 });
+    // 4xx/5xx 不能当成功返回：以前返回 statusCode+乱码正文，模型以为抓到内容、反复重试同一地址。
+    if (res.status >= 400) {
+      const hint = res.status === 401 || res.status === 403 ? '（站点拒绝访问，换一个来源，不要重试同一地址）'
+        : res.status === 404 || res.status === 410 ? '（页面不存在）'
+        : res.status === 429 ? '（请求过于频繁，稍后或换来源）' : '';
+      throw new Error('HTTP ' + res.status + hint);
+    }
     const text = extractReadableText(res.body);
     return {
       url: res.finalUrl, statusCode: res.status,

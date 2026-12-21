@@ -243,10 +243,23 @@ export function createSendQueue({
     .replace(/[\s\p{P}\p{S}]/gu, '');
 
   /**
-   * 复读守卫：跟本会话最近 15 分钟内的任一条（真人、别的机器人、自己）几乎一致的句子，
-   * 一律不发。阈值：归一化后 ≥8 字，且全等或互相包含（短/长 ≥ 0.8）。
+   * 纯语气/应答短句：本来就该反复出现的（"嗯""哈哈""行""收到"），
+   * 不参与复读比对，否则正常接话会被当成复读拦掉。
    */
-  function dropEchoes(chatKey, messages, { windowMs = 15 * 60 * 1000, minLen = 8 } = {}) {
+  const ECHO_ALLOW = /^(嗯+|恩+|哦+|噢+|啊+|呀+|唉+|诶+|好+|好的|行+|对+|是啊|是的|收到|在吗?|哈哈+|嘿嘿+|呵+|呜+|草+|6+|？+|\?+|…+|\.+)$/;
+
+  /**
+   * 复读守卫：跟本会话近期已说过的话（真人、别的机器人、自己）几乎一致的句子，一律不发。
+   * 阈值：归一化后全等，或互相包含且短/长 ≥ 0.8。
+   *
+   * 两个门限（2026-12-21 补）：
+   * - 长度 ≥8 字：比最近 15 分钟 —— 长句重复就是复读。
+   * - 4–7 字短句：只比最近 3 分钟 —— 原先短句完全不在比对范围（minLen 8），
+   *   导致"绫发什么图"这种 5 字句被发送协议纠正重复发出去后无人拦截；
+   *   但人设爱用短口头禅，窗口给到 15 分钟会把正常接话误杀，故只留 3 分钟。
+   * - 纯语气短句走 ECHO_ALLOW 白名单，永不拦截。
+   */
+  function dropEchoes(chatKey, messages, { windowMs = 15 * 60 * 1000, shortWindowMs = 3 * 60 * 1000, minLen = 4 } = {}) {
     const kept = [];
     const dropped = [];
     let pool = [];
@@ -254,17 +267,21 @@ export function createSendQueue({
       const now = Date.now();
       pool = (store?.recent?.(chatKey, 120) ?? [])
         .filter((entry) => entry && !entry.recalled && typeof entry.text === 'string')
-        .filter((entry) => now - Number(entry.ts ?? now) <= windowMs)
-        .map((entry) => echoNorm(entry.text))
-        .filter((text) => text.length >= minLen);
+        .map((entry) => ({ text: echoNorm(entry.text), ts: Number(entry.ts ?? now) || now }))
+        .filter((entry) => entry.text.length >= minLen)
+        .filter((entry) => !ECHO_ALLOW.test(entry.text));
     } catch { pool = []; }
+    const now = Date.now();
     for (const message of messages) {
       const text = echoNorm(message.text);
-      const hit = text.length >= minLen && pool.some((other) => {
-        if (other === text) return true;
-        const shorter = Math.min(other.length, text.length);
-        const longer = Math.max(other.length, text.length);
-        return shorter / longer >= 0.8 && (other.includes(text) || text.includes(other));
+      if (text.length < minLen || ECHO_ALLOW.test(text)) { kept.push(message); continue; }
+      const win = text.length >= 8 ? windowMs : shortWindowMs;
+      const hit = pool.some((other) => {
+        if (now - other.ts > win) return false;
+        if (other.text === text) return true;
+        const shorter = Math.min(other.text.length, text.length);
+        const longer = Math.max(other.text.length, text.length);
+        return shorter / longer >= 0.8 && (other.text.includes(text) || text.includes(other.text));
       });
       (hit ? dropped : kept).push(message);
     }

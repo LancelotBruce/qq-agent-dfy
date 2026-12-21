@@ -391,9 +391,12 @@ export function buildPastState(messages, { excludeIds = new Set(), limit = 80, g
   const blocked = new Set([...globalBlocklist, ...blocklistForChat]);
   list = list.filter((m) => m.self || !blocked.has(String(m.senderId))); // 自己豁免
   list = list.slice(-maxLimit);
+  // 入库顺序 ≠ 时间顺序：忙时消息要等上一轮收尾才落盘，机器人自己先发的会排在前面。
+  // 只把「给模型看的文本」按 ts 重排，.messages 仍保持入库序（锚点/追加逻辑依赖 id 序列，不能动）。
+  const ordered = text ? [...list].sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0)) : list;
   return {
     // 锚点只要 .messages：text:false 跳过逐条 formatEntry（19k 条已读 ≈ 16ms / 87 万字符，拼完直接丢弃）
-    text: text ? list.map((m) => formatEntry(m, { withId: true, memberNotes, speakerFormat, selfLabel })).join('\n') : '',
+    text: text ? ordered.map((m) => formatEntry(m, { withId: true, memberNotes, speakerFormat, selfLabel })).join('\n') : '',
     count: list.length,
     messages: list,
   };

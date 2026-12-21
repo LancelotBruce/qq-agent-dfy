@@ -1,6 +1,6 @@
 import {currentAccountScope} from '../panels/account-scope.js';
 
-const EVENT_NAMES=['hello','accounts','session-start','session-update','session-delta','price-update','blocklist-sync','management-update','session-end','chat-update','memory-update','onebot-status','local-protocols','protocol-login','status','feedback','permission-ask','permission-decision','log','plugin-loaded','plugin-unloaded','plugin-error','session-stall','session-hard-limit'];
+const EVENT_NAMES=['hello','accounts','session-start','session-update','session-delta','price-update','blocklist-sync','management-update','session-end','chat-update','memory-update','onebot-status','local-protocols','protocol-login','status','feedback','permission-ask','permission-decision','log','plugin-loaded','plugin-unloaded','plugin-error','session-stall','session-hard-limit','resync'];
 
 export class SseClient {
   constructor({token='',base=currentAccountScope.base,endpoint='/api/events',onEvent=()=>{},onState=()=>{},retryDelay=1500,recoverAuth=null,idleTimeoutMs=45000}={}) {
@@ -15,6 +15,9 @@ export class SseClient {
     Object.defineProperty(this,'url',{value:base+endpoint,enumerable:true});
     this.handlers=new Map(); this.controller=null; this.retryTimer=null; this.closed=true; this.generation=0;
     this.lastByteAt=0; this.idleTimer=null;
+    // 第19条缺口②：服务端每帧带 `id:`，断线重连时用 last-event-id 头把它带回去；
+    // 宿主据此判断这段空窗里漏了事件，回一条 resync 让我们集中重拉快照。
+    this.lastEventId='';
   }
   setToken(token) { this.token=String(token ?? ''); if(!this.closed)this.connect(); }
   connect() { this.close(); this.closed=false; this.open(); return this; }
@@ -47,7 +50,7 @@ export class SseClient {
     }
     this.onState('connecting');
     try {
-      const response=await fetch(this.url,{headers:{accept:'text/event-stream','x-console-token':requestToken},cache:'no-store',signal:controller.signal});
+      const response=await fetch(this.url,{headers:{accept:'text/event-stream','x-console-token':requestToken,...(this.lastEventId?{'last-event-id':this.lastEventId}:{})},cache:'no-store',signal:controller.signal});
       if(!current()){await response.body?.cancel?.();return;}
       touch();
       if(!response.ok){
@@ -74,7 +77,7 @@ export class SseClient {
           let line=buffer.slice(0,newline);buffer=buffer.slice(newline+1);if(line.endsWith('\r'))line=line.slice(0,-1);
           if(!line){emit();continue;} if(line.startsWith(':')){touch();continue;}
           const separator=line.indexOf(':');const field=separator===-1?line:line.slice(0,separator);const value=separator===-1?'':line.slice(separator+1).replace(/^ /,'');
-          if(field==='event'){if(value.length>256)throw Error('实时事件名称过长');eventName=value;}else if(field==='data'){dataLength+=value.length;if(dataLength>16*1024*1024)throw Error('实时事件超过读取上限');data.push(value);}
+          if(field==='event'){if(value.length>256)throw Error('实时事件名称过长');eventName=value;}else if(field==='id'){if(value.length<=64)this.lastEventId=value.trim();}else if(field==='data'){dataLength+=value.length;if(dataLength>16*1024*1024)throw Error('实时事件超过读取上限');data.push(value);}
         }
         if(buffer.length>16*1024*1024)throw Error('实时事件行超过读取上限');
       }

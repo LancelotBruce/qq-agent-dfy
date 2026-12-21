@@ -228,6 +228,24 @@ function textOf() {
   return `精力 ${v.energy}/100${peak}｜心情 ${v.mood > 0 ? '+' : ''}${v.mood}${tail}｜不适 ${v.discomfort}/2｜困意 ${v.sleepy}/100\n${sentence(v)}\n今天：${c.label}${who}`;
 }
 
+/**
+ * 档位版：只写标签、不写数值，也不带熟人等级。给「模型看得到的地方」用。
+ *
+ * 2026-12-21 O3 审计后发现的自相矛盾：stateSection 的段首明写「别向群友报数值」，
+ * 但 state_get 工具和群聊 /状态 返回的 textOf() 把精力 78/100、回血上限、
+ * 心情三项拆解、熟人 Lv. 全喂进上下文——提示词在防、工具在漏。
+ * 这份只输出 labels() 的档位词 + sentence() 的一句话，日期照留（是事实不是刻度）。
+ * 数值版 textOf() 不动，继续给私聊 /状态 和控制台面板对账用。
+ */
+function textOfShort() {
+  const now = Date.now();
+  const s = settings();
+  const v = values(ensureTick(), now, { ...s, peopleBias: lastPeople.bias });
+  const c = dayOf(now, state, s);
+  const l = labels(v);
+  return `精力：${l.energy}｜心情：${l.mood}｜不适：${l.discomfort === '没有不适' ? '无' : l.discomfort}｜困意：${l.sleepy}\n${sentence(v)}\n今天：${c.label}`;
+}
+
 /** 心情等级 → 偏移量：只认对面那个人跟机器人的熟络档位，不认具体分数。
  *  Lv.0 是"没记录"（新面孔），当作没影响；Lv.1 陌生略微收着，往上依次放松。 */
 const PEOPLE_MOOD_BY_LEVEL = [0, -0.1, 0.05, 0.2, 0.4, 0.6];
@@ -297,7 +315,7 @@ function registerTools(a) {
   a.registerTool({
     id: 'state_get',
     name: '某机器人状态',
-    description: '读取某机器人当前四项状态：精力、心情、不适、困意。只返回她自己的行为刻度，不含用户隐私，也不代表医学指标。',
+    description: '查看她当下的状态档位（精神足 / 精力偏低 / 有点困 / 心情不错 这类词），用来调整说话语气和句长。只给行为刻度，不给数值，也不代表医学指标。',
     category: 'persona',
     icon: '🪫',
     parameters: { type: 'object', properties: {}, required: [] },
@@ -305,7 +323,7 @@ function registerTools(a) {
       const { ctx } = splitArgs(a1, a2);
       try {
         if (!settings().enabled) return { content: '状态灯已关闭。' };
-        return { content: textOf() };
+        return { content: textOfShort() };
       } catch (error) {
         return { content: `读状态失败：${error?.message ?? error}`, isError: true };
       }
@@ -365,49 +383,54 @@ function registerTools(a) {
 
 function registerCommand(a) {
   try {
-    a.registerCommand('/状态', async ({ args, senderId } = {}) => {
+    a.registerCommand('/状态', async ({ args, senderId, chatKey } = {}) => {
       const s = settings();
       if (!s.enabled) return '状态灯已关闭。';
       if (!isOwner(senderId)) return '状态灯只给主人看。';
       ensureTick();
       const v = values(state, Date.now(), s);
       const cmd = String(args || '').trim();
-      if (!cmd) return textOf();
+      // 群里只给档位（O3 审计 2026-12-21）：数值版回复会留在群聊历史里，
+      // 下一轮作为上下文再喂回模型，等于自己把「别报数值」的约束拆了。
+      // 私聊/控制台仍给完整数值，对账能力一点不丢。
+      const inGroup = String(chatKey || '').startsWith('group:');
+      const show = () => (inGroup ? textOfShort() : textOf());
+      if (!cmd) return show();
       if (cmd === '累') {
         apply(state, Date.now(), { energyDelta: -Math.min(10, s.maxAdjust), note: '/状态 累' }, s);
         save();
         writeProgress(true);
-        return textOf();
+        return show();
       }
       if (cmd === '困') {
         apply(state, Date.now(), { sleepyBoostDelta: 20, note: '/状态 困' }, s);
         save();
         writeProgress(true);
-        return textOf();
+        return show();
       }
       if (cmd === '难受') {
         apply(state, Date.now(), { discomfortDelta: 1, note: '/状态 难受' }, s);
         save();
         writeProgress(true);
-        return textOf();
+        return show();
       }
       if (cmd === '好了') {
         apply(state, Date.now(), { reset: true, note: '/状态 好了' }, s);
         save();
         writeProgress(true);
-        return `${textOf()}\n（手动残差已清零；今天若是周末/假期，日历基线还在，所以心情不会回到 0。）`;
+        return `${show()}\n（手动残差已清零；今天若是周末/假期，日历基线还在，所以心情不会回到 0。）`;
       }
       if (cmd === '假') {
         apply(state, Date.now(), { moodDayOverride: { date: dayKey(Date.now()), kind: 'holiday' }, note: '/状态 假' }, s);
         save();
         writeProgress(true);
-        return `${textOf()}\n（今天按休息日算，只在今天有效，明天自动恢复。）`;
+        return `${show()}\n（今天按休息日算，只在今天有效，明天自动恢复。）`;
       }
       if (cmd === '班') {
         apply(state, Date.now(), { moodDayOverride: { date: dayKey(Date.now()), kind: 'workday' }, note: '/状态 班' }, s);
         save();
         writeProgress(true);
-        return `${textOf()}\n（今天按上班日算，只在今天有效，明天自动恢复。）`;
+        return `${show()}\n（今天按上班日算，只在今天有效，明天自动恢复。）`;
       }
       if (cmd === '假期表') {
         const rows = s.holidays.map((h) => `${h.name} ${h.from}~${h.to}`).join('\n');

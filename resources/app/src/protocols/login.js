@@ -199,6 +199,27 @@ export function createProtocolLogin({config,localProtocols,bus,passwordStore=nul
     // read and exclude their own connection notifications from the refresh stream.
     return probeSnow(v,target);
   }
+  // HTTP 已响应且账号一致、仅 WS 核验失败时，多为 SnowLuma 绑定 WS 端口
+  // 被系统拒绝（EACCES/端口残留）。重新分配一对随机端口并强制重写配置，
+  // 让协议端重建监听器；最多轮换 3 次，避免无限写配置。
+  async function rotateSnowPorts(v,target){
+    if(target.rotating||(target.rotations||0)>=3)return;
+    target.rotating=true;
+    try{
+      const credential=await ensureCredential(v);assertCurrent(v);
+      if(typeof credential!=='string'||!credential)return;
+      const httpPort=await freePort();let wsPort=await freePort();while(wsPort===httpPort)wsPort=await freePort();assertCurrent(v);
+      const prepared=await prepareSnowConnection({request:requestFor(v),credential,accountId:target.accountId,httpPort,wsPort,token:crypto.randomBytes(32).toString('hex'),reuseExisting:false,verifySaved:true});
+      assertCurrent(v);if(pending!==target)return;
+      // 新配置已生效；旧 rollback 会把失败端口写回，故直接替换为本次回滚。
+      target.httpPort=prepared.httpPort;target.wsPort=prepared.wsPort;target.token=prepared.token;target.rollback=prepared.rollback;
+      target.wsFails=0;target.rotations=(target.rotations||0)+1;
+      // 协议端应用新端口后需要短暂重启适配器，放宽整体等待窗口。
+      target.until=Math.max(target.until||0,Date.now()+45000);
+      notify(v);
+    }catch{/* 换端口失败时保留原目标，等待超时或用户重新接入 */}
+    finally{target.rotating=false;}
+  }
   async function settlePending(v){
     if(!pending||pending.key!==v.ctx.key)return;
     const target=pending;
@@ -209,7 +230,9 @@ export function createProtocolLogin({config,localProtocols,bus,passwordStore=nul
       assertCurrent(v);if(pending!==target)return;
       const controller=new AbortController();v.controllers.add(controller);
       let wsReady;try{wsReady=await verifyConnection({...target,signal:controller.signal});}finally{v.controllers.delete(controller);}
-      assertCurrent(v);if(pending!==target||!wsReady)return;
+      assertCurrent(v);if(pending!==target)return;
+      if(!wsReady){target.wsFails=(target.wsFails||0)+1;if(target.wsFails>=3)await rotateSnowPorts(v,target);return;}
+      target.wsFails=0;
       // Endpoint probes may wait for the DLL. Workspace registration is a single explicit attempt.
       target.registering=true;
       const workspace=typeof onVerifiedAccount==='function'?await onVerifiedAccount({accountId:target.accountId,nickname:target.nickname,httpPort:target.httpPort,wsPort:target.wsPort,token:target.token,provider:'snowluma'}):null;

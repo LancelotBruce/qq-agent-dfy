@@ -1,4 +1,4 @@
-// web-tools：3 个联网工具（SPEC §8 T-19/T-20/T-27；全部经 safe-fetch 逐跳校验）。
+// web-tools：4 个联网工具（web_search / web_fetch / search_images / lookup_slang，全部经 safe-fetch 逐跳校验）。
 // 默认搜索服务随插件注册和撤销，网络只走公共 HTTP 门。
 import { createWebSearch, createImageSearch, normalizeImageResults } from './service.js';
 
@@ -76,6 +76,49 @@ export default {
           return { ok: true, result: { ...result, query: q, results: normalizeImageResults(result.results, limit), note: result.note ?? '用 send_image 发送；先 preview=true 预览更稳妥' } };
         } catch (error) {
           return { ok: false, error: '错误：' + (error?.message ?? error) };
+        }
+      },
+    });
+
+    // O16 lookup_slang：群内黑话/梗的联网兜底。
+    // 本地「群内黑话」分类命中就轮不到这里；这条只管本地没命中时别再瞎猜、也别反问用户。
+    ctx.registerTool({
+      id: 'lookup_slang', name: '查梗/黑话', category: 'web', icon: '🫧', requiresSearch: true,
+      description: '遇到不懂的群内用语、梗、缩写、外号时用：联网查它大概什么意思、从哪来的。'
+        + '用法顺序：先查本地（recall_impression / search_archive 看群里有没有约定用法），本地没命中再来这里；'
+        + '不要自己硬猜，也不要反问「什么意思」把话头推回去。'
+        + '返回的是网上通行释义，不是本群约定：回答时用「我理解是…」的口径，别当事实陈述。',
+      params: {
+        type: 'object',
+        properties: {
+          term: { type: 'string', description: '要查的词，2~12 个字，只填词不要整句' },
+          context: { type: 'string', description: '可选：群里出现它的那半句话，用来锁定义项' },
+        },
+        required: ['term'],
+      },
+      scopes: ['net.outbound'],
+      execute: async (args, context) => {
+        const term = String(args.term ?? '').trim().slice(0, 24);
+        if (!term) return { ok: false, error: 'term 不能为空' };
+        const hint = String(args.context ?? '').trim().slice(0, 40);
+        const q = hint ? `${term} 什么意思 梗 ${hint}` : `${term} 什么意思 梗 出处`;
+        try {
+          const provider = ctx.capability('web.search');
+          if (typeof provider?.search !== 'function') throw new Error('联网搜索能力未就绪');
+          const search = provider.search;
+          const res = await search.call(provider, q, { signal: context?.signal });
+          if (context?.signal?.aborted) throw context.signal.reason ?? new Error('查梗已中止');
+          const current = ctx.capability('web.search');
+          if (current !== provider || current?.search !== search) throw new Error('搜索提供者已切换，旧结果已丢弃');
+          const rows = (Array.isArray(res?.results) ? res.results : []).slice(0, 3).map((row) => ({
+            标题: String(row?.title ?? '').slice(0, 60),
+            摘要: String(row?.snippet ?? '').slice(0, 160),
+            链接: row?.url,
+          }));
+          if (!rows.length) return { ok: true, result: { term, results: [], note: '网上也没查到：别硬编，顺着语境糊过去，或者直接问一句' } };
+          return { ok: true, result: { term, results: rows, note: '网上通行释义，不是本群约定；按「我理解是…」的口径回' } };
+        } catch (error) {
+          return { ok: false, error: '查梗失败：' + (error?.message ?? error) };
         }
       },
     });

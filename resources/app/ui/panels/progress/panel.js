@@ -25,6 +25,8 @@ const plugList = $('#plug-list'), plugMsg = $('#plug-msg'), plugPath = $('#plug-
 const st = {
   snap: null, timer: null, disposed: false, busy: false, open: null, expand: false,
   viper: null, viperErr: '', plugs: null, plugsErr: '', arm: null, armTimer: null, plugBusy: false,
+  // 调试注入词：文本只在首次拿到 / 手动重抽 / 换会话时更新，面板轮询不覆盖，不然读一半自己变。
+  prev: null, prevKind: 'open', prevWant: false,
 };
 const THUMB = 8; // 历史默认只露 8 条，剩下的点「展开全部」再看：空闲时不该被一张长表占满屏
 
@@ -127,12 +129,65 @@ function renderSources(snap) {
 }
 
 /* ── 毒蛇模式 ── */
+/* ── 毒蛇模式 · 调试注入词 ── */
+// 四条词都来自插件 viper_status 工具的 preview 字段（buildPreview，抽一次样不落盘）。
+const PREV_KINDS = [
+  ['open', '常规注入'],
+  ['calm', '收火降级'],
+  ['deny', '非主人拒绝'],
+  ['close', '关闭确认'],
+];
+
+function previewHtml() {
+  const p = st.prev;
+  if (!p) return '<div class="prev"><div class="prev-empty">还没拿到注入词：插件没运行，或状态工具没注册。</div></div>';
+  const kind = PREV_KINDS.some(([k]) => k === st.prevKind) ? st.prevKind : 'open';
+  const text = String(p[kind] ?? '');
+  const tabs = PREV_KINDS.map(([k, label]) => `<button type="button" class="prev-tab${k === kind ? ' on' : ''}" data-prev-kind="${k}" role="tab" aria-selected="${k === kind}">${label}</button>`).join('');
+  const facts = [
+    `会话 ${p.live ? chatLabel(p.chatKey) : '无（占位）'}`,
+    `档位 ${p.sharpness}`,
+    `抽 ${p.samples} 句`,
+    p.mutedCount ? `已收火 ${p.mutedCount} 人` : '',
+    p.spareOwners ? '对主人不开火' : '',
+  ].filter(Boolean).join(' · ');
+  return `<div class="prev">
+    <div class="prev-head">
+      <span class="prev-title">调试注入词</span>
+      <div class="prev-tabs">${tabs}</div>
+      <button type="button" class="ghost sm" data-prev-refresh="1" title="重新抽一次句式">重抽</button>
+      <button type="button" class="ghost sm" data-prev-copy="1">复制</button>
+    </div>
+    <div class="prev-facts">${esc(facts)} · ${text.length} 字</div>
+    <pre class="prev-text" tabindex="0">${esc(text)}</pre>
+    <div class="prev-note">只做抽样预览：不写 recent、不影响真实去重。实际注入挂在本轮最后一条 user 消息末尾。</div>
+  </div>`;
+}
+
+async function copyPreview() {
+  const p = st.prev;
+  if (!p) return;
+  const text = String(p[st.prevKind] ?? '');
+  try {
+    await navigator.clipboard.writeText(text);
+    viperNote.textContent = '· 注入词已复制';
+  } catch {
+    viperNote.textContent = '· 复制失败，手动选一下';
+  }
+}
+
 function renderViper(viper) {
   st.viper = viper;
   if (!viper) {
     viperNote.textContent = '· 没在运行';
     viperEl.innerHTML = `<div class="rest">毒蛇模式插件没在运行（插件页启用后，这里就有开关）。</div>`;
     return;
+  }
+  // 只在需要时吸收新文本：手动重抽、首次、或换了一场会话；否则轮询不动这段，读到一半不会自己变。
+  const fresh = viper.preview && typeof viper.preview === 'object' ? viper.preview : null;
+  if (fresh && (st.prevWant || !st.prev || st.prev.chatKey !== fresh.chatKey)) {
+    st.prev = fresh;
+    st.prevWant = false;
   }
   const chats = Array.isArray(viper.chats) ? viper.chats : [];
   const on = chats.length > 0;
@@ -163,7 +218,8 @@ function renderViper(viper) {
     </div>
     ${on
       ? `<div class="chips">${chips}</div>`
-      : '<div class="viper-hint">群里 @它 说「开启毒蛇模式」也能开；这里只能关，或按上面的群号手动开一场。</div>'}`;
+      : '<div class="viper-hint">群里 @它 说「开启毒蛇模式」也能开；这里只能关，或按上面的群号手动开一场。</div>'}
+    ${previewHtml()}`;
 }
 
 async function loadViper() {
@@ -196,7 +252,15 @@ async function viperControl(body) {
 viperEl.addEventListener('click', (event) => {
   const target = event.target.closest('[data-viper-close]');
   if (target) { void viperControl({ action: 'close', chatKey: target.dataset.viperClose }); return; }
-  if (event.target.closest('[data-viper-all]')) void viperControl({ action: 'closeAll' });
+  if (event.target.closest('[data-viper-all]')) { void viperControl({ action: 'closeAll' }); return; }
+  const tab = event.target.closest('[data-prev-kind]');
+  if (tab) {
+    st.prevKind = String(tab.dataset.prevKind || 'open');
+    if (st.viper) renderViper(st.viper);
+    return;
+  }
+  if (event.target.closest('[data-prev-refresh]')) { st.prevWant = true; void loadViper(); return; }
+  if (event.target.closest('[data-prev-copy]')) void copyPreview();
 });
 
 viperOpen.addEventListener('click', () => {

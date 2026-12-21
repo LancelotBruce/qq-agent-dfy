@@ -25,6 +25,7 @@ const promptMod = await import(`./lib/prompt.js${BUST}`);
 const llmMod = await import(`./lib/llm.js${BUST}`);
 const hostMod = await import(`./lib/host.js${BUST}`);
 const profileMod = await import(`./lib/profile.js${BUST}`);
+const promiseMod = await import(`./lib/promises.js${BUST}`);
 
 const {
   KINDS, KIND_LABELS, addShort, removeShort, setShortKind, promoteShortItem, chatMembers, chatFlags,
@@ -34,6 +35,7 @@ const {
   setArchiveSweep, archiveSweepState, recordPurge, looksLikeAppointment,
   isDuePassed, sweepDueAppointments, backfillDueAt,
   getLongMeta, setLongMeta, bumpLongMeta, load: loadState, save: saveState,
+  supersedeLong, supersedeChainOf, onSupersede, supersedeHookCount,
   listChats, dataDir, chatState, longMetaMap, touchMemberSeen, membersWithoutMemory,
   getLabelQueue, setLabelQueue, shiftLabelQueue, clearLabelQueue, chatsWithLabelQueue,
   chatDirOf, writeLongSnapshot, setStoreDir, coreMemoryRoot, memRoot, sameImpression,
@@ -59,8 +61,10 @@ const {
   promoteLongToTrait, updateTrait, removeTrait, demoteTraitToLong, demoteLongToCandidate, demoteStale,
   expireProfileShort,
   profileDir: profileDirOf, readProfile, writeProfile, listProfiles, profileSummary, sim: profileSim,
-  promotionReady, setProfileBotFilter
+  promotionReady, setProfileBotFilter,
+  addSelfPromise, markSelfPromiseDone, listOpenSelfPromises
 } = profileMod;
+const { extractSelfPromises, parsePromiseDueAt, formatPromiseDue } = promiseMod;
 
 // ── 模块级状态 ──────────────────────────────────────────────────────────
 let apiRef = null;
@@ -197,6 +201,8 @@ function mirrorPersonShort(chatKey, userId, item, opts = {}) {
       evidence: item?.evidence || opts.evidence || '',
       source: item?.source || opts.source || 'short',
       name: opts.name || '',
+      // 同源去重靠它：同一句原话（msgId）不管被拆成几条总结，档案层只算一次观察
+      evidenceMsgId: Number(item?.sourceMsgId || opts.evidenceMsgId || 0),
       ttlDays: Number(c.shortTtlDays) || 60,
       longCap: longCapOf(c),
       shortTtlDays: Number(c.shortTtlDays) || 60
@@ -227,10 +233,18 @@ let lastSnapshotAt = 0;
 let job = null;
 /** 最近一次操作的结论 —— 界面常驻状态区一直显示它，不用等报错才提醒。 */
 let lastOperation = { at: 0, ok: true, text: '' };
+/** 全局「上次整理」时间：任意会话/任意单人整理都算，面板空闲卡显示它（2.16.3）。 */
+let lastConsolidatedAny = 0;
+let lastConsolidatedAnyLoaded = false;
 /** 最近一次提示词裁剪的情况（面板显示用）。 */
 let lastTrim = { at: 0, history: 0, sections: [] };
 /** sessionId -> 本轮"真正发出去"的提示词（after-response 写回会话记录，让控制台显示真实内容）。 */
 const finalPromptCache = new Map();
+// ── O10 第二步：self-promise 运行期状态 ──────────────────────────────
+// 本轮触发批的发送者（before-context 记下 → after-tool 的 send_message 用来归属"答应的是谁"）。
+const lastTurnTargets = new Map(); // chatKey -> { at, uids }
+const promiseCaptureStats = { added: 0, merged: 0, lastAt: 0 };
+let supersedeHooksOff = null;
 /** 最近一次实发提示词的摘要（面板状态区显示用）。 */
 let lastSentPrompt = { at: 0, total: 0, memory: null, historyKept: 0, historyCut: 0, sections: [] };
 /** 标签压缩队列的定时器（一次一个人、间隔 30 秒）。 */
@@ -1087,6 +1101,145 @@ function registerTools(api) {
       }
     }
   });
+
+  // ── 12. 新事实取代旧记忆（O10 取代链）────────────────────────────────
+  api.registerTool({
+    id: 'supersede_memory',
+    name: '新事实取代旧记忆',
+    description: '同一个人的某件事被新说法推翻、而旧的还留在长期记忆里时用：把旧那条标成「已被取代」，'
+      + '提示词里就不再提它；原文仍留在档案里可追溯。带上 replacement 会同时把新说法记成这个人的长期事实。'
+      + '只是补充细节、不是推翻（"他现在也喜欢…"）一律不要用，那种走 note_impression 累加次数。',
+    category: 'memory',
+    icon: '🔁',
+    parameters: {
+      type: 'object',
+      properties: {
+        who: { type: 'string', description: '谁：QQ 号最稳，也可以填档案里的名字或别名。' },
+        old: { type: 'string', description: '要作废的那条旧记忆，抄前面几个字就够；匹配到多条会返回候选让你说具体。' },
+        replacement: { type: 'string', description: '新说法（可选）。填了就把新说法记成长期事实，并继承旧条目的提及次数。' },
+        reason: { type: 'string', description: '为什么取代，一句话，供以后追溯。' }
+      },
+      required: ['who', 'old']
+    },
+    async execute(ctx, args) {
+      try {
+        const pdir = profileDirResolved(cfg());
+        const who = resolveMember(pdir, args?.who);
+        if (!who.ok) return { content: who.error, isError: true };
+        const chatKey = String(ctx?.chatKey || '');
+        const probe = String(args?.old || '').trim();
+        if (!probe) return { content: '要作废哪条？old 不能为空', isError: true };
+        const rows = (safeMembers(ctx).find((m) => String(m.userId) === String(who.uid))?.impressions || [])
+          .map((it) => String(it?.content || '').trim()).filter(Boolean);
+        const hit = [...new Set(rows.filter((t) => t === probe || t.includes(probe) || probe.includes(t)))];
+        if (!hit.length) {
+          return {
+            content: `没找到「${probe}」这条长期记忆。现有 ${rows.length} 条：\n`
+              + (rows.slice(-8).map((t) => `· ${t}`).join('\n') || '（这个人在本会话没有长期记忆）'),
+            isError: true
+          };
+        }
+        if (hit.length > 1) {
+          return { content: `「${probe}」匹配到 ${hit.length} 条，说具体一点：\n` + hit.slice(0, 8).map((t) => `· ${t}`).join('\n'), isError: true };
+        }
+        const oldText = hit[0];
+        const replacement = String(args?.replacement || '').trim();
+        if (replacement) {
+          const out = applyFact(pdir, { uid: who.uid, text: replacement, kind: 'fact', chatKey });
+          if (!out.ok) return { content: `新说法没记上：${out.error}`, isError: true };
+        }
+        const r = supersedeLong(chatKey, oldText, replacement, { by: 'model', reason: args?.reason });
+        if (!r.ok) return { content: `没作废成：${r.error}`, isError: true };
+        return {
+          content: `已作废：${oldText}`
+            + (replacement ? `\n新说法：${replacement}（已记为长期事实）` : '')
+            + '\n提示词里不会再提旧的那条，档案里仍可追溯。'
+        };
+      } catch (error) {
+        return { content: `取代失败：${error?.message ?? error}`, isError: true };
+      }
+    }
+  });
+
+  // ── 13. 我的承诺账本（O10 第二步 · self-promise）──────────────────────
+  // 记的是「我（机器人自己）答应过某人的事」；对方答应的事仍走 note_impression kind=appointment。
+  // 挂在对方档案的 selfPromises 下，跨天/跨群跟着人走，注入时进【你们之间】的〔我答应过·别忘〕。
+  api.registerTool({
+    id: 'promise_memory',
+    name: '我的承诺账本',
+    description: '记录/兑现「我自己（机器人）答应过某人的事」。你答应对方以后要做的事（例如"明早叫你""回头帮你查"）'
+      + '会自动记一条并挂在对方名下，之后【你们之间】会出现〔我答应过·别忘〕提醒你兑现；没被自动记下的可以调 add 补。'
+      + '兑现/不做了就调 done/drop 销掉；list 看还欠着谁什么。不要拿它记对方答应你的事——那走 note_impression kind=appointment。',
+    category: 'memory',
+    icon: '🤝',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['add', 'done', 'drop', 'list'], description: 'add 补记一条自己答应的事；done 标记已兑现；drop 标记不做了/作废；list 查看未兑现的承诺。' },
+        who: { type: 'string', description: '对谁承诺的：QQ 号最稳，也可以填档案里的名字或别名。list 时可不填（看全部人）。' },
+        content: { type: 'string', description: 'action=add 时：答应了什么，尽量用当时原话（例：明早八点叫你起床）。' },
+        due: { type: 'string', description: 'action=add 时可选：说好的时间（例：明天早上8点 / 今晚十点 / 半小时后）；没提时间就不填。' },
+        promise: { type: 'string', description: 'action=done/drop 时：要销掉的那条，抄前面几个字即可；匹配多条会返回候选。' }
+      },
+      required: ['action']
+    },
+    async execute(ctx, args) {
+      try {
+        const pdir = profileDirResolved(cfg());
+        const action = String(args?.action || '').toLowerCase();
+        if (action === 'add') {
+          const who = resolveMember(pdir, args?.who);
+          if (!who.ok) return { content: who.error, isError: true };
+          const content = String(args?.content || '').trim();
+          if (!content) return { content: '答应了什么？content 不能为空', isError: true };
+          const dueRaw = String(args?.due || '').trim();
+          const dueAt = dueRaw ? parsePromiseDueAt(dueRaw) : 0;
+          const nm = (readProfile(pdir, who.uid) || {}).name || who.uid;
+          const r = addSelfPromise(pdir, who.uid, { content, dueAt, quote: content, chatKey: ctx?.chatKey || '', name: nm, source: 'model' });
+          if (!r.ok) return { content: `没记上：${r.error}`, isError: true };
+          const dueNote = dueAt ? `（约 ${formatPromiseDue(dueAt)}）` : (dueRaw ? `（时间「${dueRaw}」没认出来，先不设到期）` : '');
+          return {
+            content: `${r.merged ? '这条之前已经记过，又提醒了我一次' : '已记进我的承诺账本'}：`
+              + `对 ${nm}（${who.uid}）—— ${content}${dueNote}`
+              + (r.merged ? '' : '\n以后进【你们之间】会显示〔我答应过·别忘〕；兑现后记得调 promise_memory action=done 销掉。')
+          };
+        }
+        if (action === 'done' || action === 'drop') {
+          const who = resolveMember(pdir, args?.who);
+          if (!who.ok) return { content: who.error, isError: true };
+          const probe = String(args?.promise || args?.content || '').trim();
+          if (!probe) return { content: '要销哪条？promise 抄前面几个字就行', isError: true };
+          const r = markSelfPromiseDone(pdir, who.uid, probe, { status: action === 'done' ? 'done' : 'dropped' });
+          if (!r.ok) {
+            const tail = (r.candidates && r.candidates.length)
+              ? '\n候选：\n' + r.candidates.map((t) => `· ${t}`).join('\n')
+              : (r.open && r.open.length ? '\n还欠着的：\n' + r.open.map((t) => `· ${t}`).join('\n') : '\n（这个人名下没有未兑现的承诺）');
+            return { content: r.error + tail, isError: true };
+          }
+          return { content: `${action === 'done' ? '已兑现并销掉' : '已作废'}：${r.promise.content}` };
+        }
+        if (action === 'list') {
+          if (args?.who) {
+            const who = resolveMember(pdir, args.who);
+            if (!who.ok) return { content: who.error, isError: true };
+            const nm = (readProfile(pdir, who.uid) || {}).name || who.uid;
+            const list = listOpenSelfPromises(pdir, who.uid);
+            if (!list.length) return { content: `我对 ${nm}（${who.uid}）没有还欠着的承诺。` };
+            return { content: `还欠 ${nm}（${who.uid}）的：\n` + list.map((sp) => `- [${sp.id}] ${sp.content}${sp.dueAt ? `（约 ${formatPromiseDue(sp.dueAt)}）` : ''}`).join('\n') };
+          }
+          const rows = [];
+          for (const p of listProfiles(pdir)) {
+            if (!p || p.self) continue;
+            for (const sp of listOpenSelfPromises(pdir, p.userId)) rows.push(`- ${p.name || p.userId}（${p.userId}）：${sp.content}${sp.dueAt ? `（约 ${formatPromiseDue(sp.dueAt)}）` : ''}`);
+          }
+          return { content: rows.length ? ('我答应过、还没兑现的：\n' + rows.join('\n')) : '没有还欠着的承诺。' };
+        }
+        return { content: 'action 只能是 add / done / drop / list', isError: true };
+      } catch (error) {
+        return { content: `承诺账本操作失败：${error?.message ?? error}`, isError: true };
+      }
+    }
+  });
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -1189,6 +1342,13 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
     ? new Set(userIds.map((u) => String(u ?? '').replace(/\D/g, '')).filter(Boolean))
     : null;
   const onlyOn = onlyIds && onlyIds.size ? onlyIds : null;
+  // 反向互斥收口（2.15.4）：闸放在这里而不是 action 层 —— 面板和 consolidate_memory 工具
+  // 两条入口都会经过本函数，放 action 里只能挡住面板那条，模型自己调工具时照样能撞上自动提取。
+  if (autoExtractBusy) {
+    const err = new Error('自动提取正在跑（最长一次模型调用），等十几秒再整理，避免重复调用模型');
+    err.code = 'AUTO_EXTRACT_BUSY';
+    throw err;
+  }
   const c = cfg();
   // 档案层目录：整理出来的长期结论/标签同步写这里（一人一份、跨会话合并）
   const pdir = profileDirResolved(c);
@@ -1204,13 +1364,31 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
     extractSkipped: false,
     diagnostics: []
   };
-  const step = (label, i, total) => {
-    try { onProgress?.({ label, step: i, total }); } catch { /* 进度回调失败不影响整理 */ }
+  // 进度账本：每次 step() 都把「哪一段、第几个、当前是谁、已经产出多少」一起发出去，
+  // 面板据此画分段进度条，不用再靠猜 label 文字。stage 是阶段键（画分段用），label 是给人看的话。
+  const counters = { tags: 0 };
+  const step = (stage, label, i, total, extra) => {
+    try {
+      onProgress?.({
+        stage,
+        label,
+        step: i,
+        total,
+        who: (extra && extra.who) || '',
+        counts: {
+          extracted: result.extracted,
+          promoted: result.promotions.length,
+          tags: counters.tags,
+          traits: result.traits.length,
+          issues: ((result.crossCheck && result.crossCheck.issues) || []).length
+        }
+      });
+    } catch { /* 进度回调失败不影响整理 */ }
   };
   let rateLimited = 0;
 
   // ① 过期清理
-  step('清理过期短期记忆', 0, 1);
+  step('cleanup', '清理过期短期记忆', 0, 1);
   const ex = expireShort(c.shortTtlDays, now);
   result.expired = ex;
   try {
@@ -1229,10 +1407,11 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
   const doExtract = extract === null ? c.consolidateExtractFromArchive !== false : extract === true;
   if (doExtract) {
     const lookDays = Math.min(30, Math.max(1, Number(days != null && days !== '' ? days : c.consolidateDays) || 3));
-    step(`回看聊天记录（${lookDays === 1 ? '今天' : '最近 ' + lookDays + ' 天'}）`, 0, 1);
+    step('extract', `回看聊天记录（${lookDays === 1 ? '今天' : '最近 ' + lookDays + ' 天'}）`, 0, 1);
     const scan = Math.min(2000, Math.max(20, Number(c.consolidateArchiveScanCount) || 120));
     const ex2 = await extractFromArchive(ctx, { scan, days: lookDays, settings: c });
     if (ex2.error) result.diagnostics.push(`从聊天记录提取失败：${ex2.error}`);
+    if (ex2.windowNote) result.diagnostics.push(ex2.windowNote);
     if (ex2.skipped) result.extractSkipped = true;
     for (const it of ex2.items) {
       if (!it.userId || !it.content) continue;
@@ -1273,7 +1452,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
   let sweptPromotes = 0; // 规则兜底晋升，一次整理最多 2 条
   for (const uid of pending) {
     i += 1;
-    step(`整理第 ${i}/${pending.length} 个人`, i, pending.length);
+    step('members', `整理第 ${i}/${pending.length} 个人`, i, pending.length, { who: (chatMembers(chatKey)[uid] || {}).name || String(uid) });
     try {
       const long = longMembers.find((m) => String(m.userId) === String(uid));
       const entry = chatMembers(chatKey)[uid] || { short: [], labels: [] };
@@ -1325,6 +1504,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
           try { setProfileTags(pdir, uid, chatKey, tags, { name: entry.name || long?.name || '' }); }
           catch (error2) { verbose(`档案标签写入失败：${error2?.message ?? error2}`); }
           tagCount += tags.length;
+          counters.tags = tagCount;
         }
         // 性格总结：整理流程接手原情绪画像的职责，把多条记忆支撑的稳定性格写进人物画像
         if (!judgeFailed && traits.length) {
@@ -1366,9 +1546,18 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
             });
           } catch (error2) { verbose(`档案长期写入失败：${error2?.message ?? error2}`); }
         }
-        if (apply && typeof ctx?.memory?.append === 'function') {
+        // 2.16.2：摘短期与写核心层拆开。面板整理走的 ctx.memory 是 null（宿主不提供），
+        // 原来两件事捆在一个 if 里 → 档案长期写了、会话短期却永远不摘，同一句在【短期记忆】
+        // 和【长期记忆】里重复占位到 60 天 TTL。核心层能写就写，写不了不影响摘除短期。
+        if (apply) {
+          if (typeof ctx?.memory?.append === 'function') {
+            try {
+              ctx.memory.append(chatKey, 'memberImpression', body, { userId: uid, target: '' });
+            } catch (error) {
+              result.diagnostics.push(`核心层写回失败（${uid}）：${error?.message ?? error}`);
+            }
+          }
           try {
-            ctx.memory.append(chatKey, 'memberImpression', body, { userId: uid, target: '' });
             promoteShortItem(chatKey, uid, s.id, { reason: p.reason || '整理时判定稳定', by: 'consolidate' });
           } catch (error) {
             result.diagnostics.push(`晋升写回失败（${uid}）：${error?.message ?? error}`);
@@ -1410,7 +1599,16 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
               longCap: longCapOf(c),
               shortTtlDays: Number(c.shortTtlDays) || 60
             });
-            ctx.memory.append(chatKey, 'memberImpression', body, { userId: uid, target: '' });
+            // 2.16.2：这两行原来没判 ctx.memory 存不存在。面板整理（job 里 memory=null）
+            // 会在这里抛 TypeError，被下面 catch 兜成「规则晋升失败」并 break —— 结果是
+            // 规则兜底晋升在面板入口 100% 失败。现在核心层写回可选，摘短期必做。
+            if (typeof ctx?.memory?.append === 'function') {
+              try {
+                ctx.memory.append(chatKey, 'memberImpression', body, { userId: uid, target: '' });
+              } catch (error) {
+                result.diagnostics.push(`核心层写回失败（${uid}）：${error?.message ?? error}`);
+              }
+            }
             promoteShortItem(chatKey, uid, s.id, { reason: `规则达标（命中 ${hitsN} 次、跨 ${daysN} 天）`, by: 'rule' });
             result.promotions.push({
               userId: uid,
@@ -1437,16 +1635,17 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
   //    只出报告写到 <会话>/_交叉验证.json，绝不自动改记忆 —— 误判一次就会删掉真记忆。
   let cross = { issues: [] };
   if (apply && c.crossCheckEnabled !== false) {
-    step('交叉验证多人记忆', 0, 1);
+    step('crosscheck', '交叉验证多人记忆', 0, 1);
     cross = await crossCheck(chatKey, { settings: c, longMembers: safeMembers(ctx), apply });
     if (cross.error) result.diagnostics.push(`交叉验证失败：${cross.error}`);
   }
   result.crossCheck = { issues: cross.issues || [], note: cross.note || '', error: cross.error || '' };
 
   if (apply) {
-    step('补全记忆条目的主语', 0, 0);
+    step('finalize', '补全记忆条目的主语', 0, 0);
     result.subjectFixed = fixShortSubjects(chatKey);
     setLastConsolidated(chatKey, now);
+    lastConsolidatedAny = Math.max(lastConsolidatedAny, Number(now) || Date.now());
     chatFlags(chatKey, { pendingConsolidateAt: 0 });
   }
 
@@ -1957,22 +2156,61 @@ function normLoose(text) {
     .toLowerCase();
 }
 
-/** 原话能不能在本人的消息里找到：先比 8 字片段，再放宽到 6 字；返回命中的消息 id。 */
-function groundEvidence(evidence, uid, rows) {
-  const ev = normLoose(evidence);
-  if (ev.length < 6) return { ok: false, reason: '没给原话' };
-  const u = String(uid || '').replace(/\D/g, '');
-  if (!u) return { ok: false, reason: '没有 QQ 号' };
-  const pool = (rows || [])
+// ── 取证回盘兜底（2.15.1）──────────────────────────────────────────────
+// 自动提取喂给模型的只有最近 scan 条（默认 120，约两三个小时），可模型常引用上下文里更早的历史原话，
+// 于是「原话明明躺在存档里」也会被判找不到（12-10 的 5 条候选全栽在这上面）。
+// 兜底：本批未命中时回盘读最近 1500 条再查一次。纯本地读文件，零模型调用、零 token；
+// 8/6 字的匹配口径和「只认本人」的校验一律不动，回盘结果同样排除 self 与 botUins，捞不进别的机器人的话。
+const GROUND_FALLBACK_ROWS = 1500;
+const GROUND_FALLBACK_TTL = 60 * 1000;
+const groundFallbackCache = new Map();
+
+function groundFallbackRows(chatKey) {
+  const key = String(chatKey || '');
+  if (!key) return [];
+  const now = Date.now();
+  const hit = groundFallbackCache.get(key);
+  if (hit && now - hit.at < GROUND_FALLBACK_TTL) return hit.rows;
+  let rows = [];
+  try { rows = readRecentFromDisk(key, GROUND_FALLBACK_ROWS) || []; } catch { rows = []; }
+  if (groundFallbackCache.size > 8) {
+    for (const [k, v] of groundFallbackCache) { if (now - v.at >= GROUND_FALLBACK_TTL) groundFallbackCache.delete(k); }
+  }
+  groundFallbackCache.set(key, { at: now, rows });
+  return rows;
+}
+
+/** 本人（非 self、非 botUins）的消息池：原话核对只认这一个人的话。 */
+function evidencePool(rows, u) {
+  return (rows || [])
     .filter((m) => m && !m.self && !m.recalled && !isBotUin(m.senderId) && String(m.senderId || '').replace(/\D/g, '') === u)
     .map((m) => ({ id: Number(m.id) || 0, ts: Number(m.ts) || 0, text: normLoose(m.text) }))
     .filter((m) => m.text);
+}
+
+/** 池内匹配：先比 8 字片段，再放宽到 6 字；返回命中的消息和命中的那段。 */
+function scanEvidencePool(pool, ev) {
   for (const n of [8, 6]) {
     for (let i = 0; i + n <= ev.length; i += 1) {
       const seg = ev.slice(i, i + n);
       const hit = pool.find((m) => m.text.includes(seg));
-      if (hit) return { ok: true, msgId: hit.id, ts: hit.ts, seg };
+      if (hit) return { hit, seg };
     }
+  }
+  return null;
+}
+
+/** 原话能不能在本人的消息里找到：先查本批，未命中再回盘 1500 条；返回命中的消息 id。 */
+function groundEvidence(evidence, uid, rows, chatKey) {
+  const ev = normLoose(evidence);
+  if (ev.length < 6) return { ok: false, reason: '没给原话' };
+  const u = String(uid || '').replace(/\D/g, '');
+  if (!u) return { ok: false, reason: '没有 QQ 号' };
+  const local = scanEvidencePool(evidencePool(rows, u), ev);
+  if (local) return { ok: true, msgId: local.hit.id, ts: local.hit.ts, seg: local.seg };
+  if (chatKey) {
+    const wide = scanEvidencePool(evidencePool(groundFallbackRows(chatKey), u), ev);
+    if (wide) return { ok: true, msgId: wide.hit.id, ts: wide.hit.ts, seg: wide.seg, from: 'archive' };
   }
   return { ok: false, reason: '本人原话里找不到' };
 }
@@ -2035,19 +2273,27 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
     list = (list || []).filter((m) => !isBotUin(m && m.senderId));
 
     let rangeText = '';
+    // 2.16.2：窗口被条数上限截断时不再装没事。1500 条封顶 + 24 小时窗口，遇到高峰日
+    // （本群实测滚动 24h 峰值 2154 条）实际只回看到更近的一段，摘要里把真实起点写出来。
+    let windowNote = '';
     if (rangeDays > 0) {
-      const now = new Date();
-      // 凌晨（0~5 点）点整理时，今天才过了几个小时，只看今天等于没东西可看，整天窗口整体往前挪一天
-      const shift = now.getHours() < 6 ? 1 : 0;
-      const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-      const since = midnight - ((rangeDays - 1 + shift) * 86400000);
+      // 24 小时滚动窗口（2.15.3）：按 now 往前推 N*24 小时，而不是自然日 0 点截断。
+      // 原来早上 9 点整理「今天」只覆盖 0 点之后，昨晚 23:30 的高密度对话整段漏掉；
+      // 滚动窗口天然覆盖跨夜对话，也就不再需要「凌晨把整天窗口前移一天」那段特殊逻辑。
+      const since = Date.now() - (rangeDays * 86400000);
       const from = new Date(since);
       const pad = (n) => String(n).padStart(2, '0');
-      rangeText = `${from.getFullYear()}-${pad(from.getMonth() + 1)}-${pad(from.getDate())} 起`;
+      rangeText = `${from.getFullYear()}-${pad(from.getMonth() + 1)}-${pad(from.getDate())} ${pad(from.getHours())}:${pad(from.getMinutes())} 起`;
+      const before = (list || []).length;
       list = (list || []).filter((m) => m && Number(m.ts) >= since);
+      const first = list.length ? Number(list[0].ts) || 0 : 0;
+      if (before >= pullLimit && first && first - since > 30 * 60 * 1000) {
+        const f2 = new Date(first);
+        windowNote = `回看窗口被 ${pullLimit} 条上限截断：实际只到 ${pad(f2.getHours())}:${pad(f2.getMinutes())}（原定 ${rangeText}）`;
+      }
     }
     if (!list || list.length < 6) {
-      return { items: [], note: `聊天记录太少（${rangeText ? rangeText + '只有 ' : '只有 '}${list?.length || 0} 条），这次不提取` };
+      return { items: [], windowNote, note: `聊天记录太少（${rangeText ? rangeText + '只有 ' : '只有 '}${list?.length || 0} 条），这次不提取` };
     }
 
     // 名字一律以原文为准（模型经常把「无￥」写成「某用户￥」）：按 uid 回查这段时间里真实出现过的 senderName。
@@ -2142,6 +2388,7 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
       } else if (!focus.length) {
         return {
           items: [],
+          windowNote,
           note: points.length
             ? `近 ${rangeDays || 3} 天筛出 ${points.length} 句，但都是问句/互怼/泛泛而谈，没有本人自述，这次跳过提取（没花模型调用）`
             : `近 ${rangeDays || 3} 天没筛到生活事实类的话，这次跳过提取（没花模型调用）`,
@@ -2177,7 +2424,10 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
       emotion: clamp11(it?.emotion),
       timeliness: clamp01(it?.timeliness),
       stability: clamp01(it?.stability),
-      confidence: clamp01(it?.confidence),
+      // 2.16.2：提示词让模型给 0~1（示例 0.85），这里原来只 clamp01 就原样存，
+      // 而下游 promotionReady 的阈值是 0~100 的 75 → 「模型高置信直接晋升」永远不成立，
+      // 候选排序里 confidence/10 也几乎等于 0（一路垫底）。统一折成 0~100 再往下走。
+      confidence: Math.round(clamp01(it?.confidence) * 100),
       actionable: actionabilityOf(it)
     })).filter((it) => it.userId && it.content)
       // 收尾校验：模型还是常常漏主语/漏时间，这里兜一层，不让"喜欢打游戏"这种没头没尾的句子进库
@@ -2209,7 +2459,7 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
     });
     // 出处闸：每条都得能在本人这段原话里找到，找不到就不写（整条进 _无出处留存）
     const sourced = roleOk.filter((it) => {
-      const g = groundEvidence(it.evidence, it.userId, list);
+      const g = groundEvidence(it.evidence, it.userId, list, ctx.chatKey);
       if (g.ok) { it.sourceMsgId = g.msgId || 0; return true; }
       if (isExistingObservation(ctx.chatKey, it.userId, it.content)) return true;
       spillNoEvidence(ctx.chatKey, it, g.reason);
@@ -2224,6 +2474,7 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
     if (!kept.length) {
       return {
         items: [],
+        windowNote,
         note: items.length
           ? `模型给了 ${items.length} 条，可行动性都低于 ${ACTIONABLE_WRITE}（最高 ${Math.max(...items.map((i) => i.actionable)).toFixed(2)}），这次不记`
           : `模型认为这次没有值得记的内容（返回 ${raw.length} 条候选）`
@@ -2231,7 +2482,7 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
     }
     const lo = Math.min(...kept.map((i) => i.actionable));
     const hi = Math.max(...kept.map((i) => i.actionable));
-    return { items: kept, note: `可行动性 ${lo.toFixed(2)}~${hi.toFixed(2)}${dropped ? `，丢弃 ${dropped} 条` : ''}` };
+    return { items: kept, windowNote, note: `可行动性 ${lo.toFixed(2)}~${hi.toFixed(2)}${dropped ? `，丢弃 ${dropped} 条` : ''}` };
   } catch (error) {
     return { items: [], error: String(error?.message ?? error) };
   }
@@ -2297,7 +2548,7 @@ async function backfillChat(chatKey, { batch = 40, maxBatches = 6, scan = 30000,
       }).filter(Boolean);
     // 回填同样过出处闸：原话要在本批原文里、由本人说过
     const grounded = kept.filter((it) => {
-      const g = groundEvidence(it.evidence, it.userId, slice);
+      const g = groundEvidence(it.evidence, it.userId, slice, chatKey);
       if (g.ok) { it.sourceMsgId = g.msgId || 0; return true; }
       if (isExistingObservation(chatKey, it.userId, it.content)) return true;
       spillNoEvidence(chatKey, it, g.reason);
@@ -2307,7 +2558,7 @@ async function backfillChat(chatKey, { batch = 40, maxBatches = 6, scan = 30000,
     for (const it of grounded) {
       try {
         addShort(chatKey, it.userId, it.name || '', { content: it.content, kind: it.kind, source: 'backfill', noteHit: false, evidence: it.evidence, evidenceMsgId: it.sourceMsgId });
-        mirrorPersonShort(chatKey, it.userId, null, { content: it.content, kind: it.kind, evidence: it.evidence, source: 'backfill', name: it.name || '' });
+        mirrorPersonShort(chatKey, it.userId, null, { content: it.content, kind: it.kind, evidence: it.evidence, source: 'backfill', name: it.name || '', evidenceMsgId: it.sourceMsgId || 0 });
         added += 1;
         addedList.push(`[${it.kind}] ${it.name}: ${trimText(it.content, 44)}`);
       } catch (error) {
@@ -2464,7 +2715,7 @@ async function deepScanChat(chatKey, { chunk = 500, maxChunks = 4, maxItems = 6,
         return false;
       })
       .filter((it) => {
-        const g = groundEvidence(it.evidence, it.userId, slice);
+        const g = groundEvidence(it.evidence, it.userId, slice, chatKey);
         if (!g.ok) {
           if (isExistingObservation(chatKey, it.userId, it.content)) return true;
           spillNoEvidence(chatKey, it, g.reason);
@@ -2489,7 +2740,7 @@ async function deepScanChat(chatKey, { chunk = 500, maxChunks = 4, maxItems = 6,
     for (const it of picked) {
       try {
         addShort(chatKey, it.userId, it.name || '', { content: it.content, kind: it.kind, source: 'deepscan', noteHit: false, evidence: it.evidence, evidenceMsgId: it.sourceMsgId });
-        mirrorPersonShort(chatKey, it.userId, null, { content: it.content, kind: it.kind, evidence: it.evidence, source: 'deepscan', name: it.name || '' });
+        mirrorPersonShort(chatKey, it.userId, null, { content: it.content, kind: it.kind, evidence: it.evidence, source: 'deepscan', name: it.name || '', evidenceMsgId: it.sourceMsgId || 0 });
         added += 1;
         addedList.push(`[${it.kind}] ${it.name || it.userId}：${trimText(it.content, 44)}`);
       } catch (error) {
@@ -2812,6 +3063,89 @@ async function crossCheck(chatKey, { settings = {}, longMembers = null, apply = 
 }
 
 // ══════════════════════════════════════════════════════════════════════
+// O10 第二步 · self-promise 捕获 + supersede hooks（确定性的一侧）
+// ══════════════════════════════════════════════════════════════════════
+
+/**
+ * 从 after-tool 的 send_message 参数里抽"我自己发出去的承诺"，挂到本轮对方档案下。
+ * 只扫真正发给对方的 messages（不扫模型草稿正文）；同一件事重复说会合并；一轮最多记 2 条。
+ */
+function captureSelfPromisesFromSend({ chatKey, argsRaw } = {}) {
+  if (cfg().enableSelfPromise === false) return 0;
+  const raw = argsRaw && typeof argsRaw === 'object' ? argsRaw : {};
+  const texts = [];
+  const push = (v) => {
+    if (typeof v === 'string' && v.trim()) texts.push(v);
+    else if (Array.isArray(v)) for (const x of v) if (typeof x === 'string' && x.trim()) texts.push(x);
+  };
+  push(raw.messages); push(raw.texts); push(raw.text); push(raw.message);
+  if (!texts.length) return 0;
+
+  const targets = new Set();
+  const hit = lastTurnTargets.get(String(chatKey || ''));
+  if (hit && Date.now() - hit.at <= 10 * 60 * 1000) for (const u of hit.uids || []) targets.add(String(u));
+  const atUid = String(raw.atUserId || '').replace(/\D/g, '');
+  if (/^\d{5,12}$/.test(atUid)) targets.add(atUid);
+  if (!targets.size) {
+    const m = /^private:(\d+)$/.exec(String(chatKey || ''));
+    if (m) targets.add(m[1]);
+  }
+  if (!targets.size) return 0;
+
+  const pdir = profileDirResolved(cfg());
+  const now = Date.now();
+  let n = 0;
+  for (const text of texts) {
+    for (const item of extractSelfPromises(text, { now })) {
+      if (n >= 2) break;
+      for (const uid of [...targets].slice(0, 3)) {
+        const nm = (readProfile(pdir, uid) || {}).name || '';
+        const r = addSelfPromise(pdir, uid, {
+          content: item.content, dueAt: item.dueAt, quote: item.quote,
+          chatKey, name: nm, source: 'auto', now
+        });
+        if (r?.ok) {
+          n += 1;
+          if (r.merged) promiseCaptureStats.merged += 1;
+          else promiseCaptureStats.added += 1;
+          promiseCaptureStats.lastAt = now;
+          verbose(`我的承诺账本${r.merged ? '合并' : '新增'}（${uid}）：${item.content.slice(0, 30)}`);
+        }
+      }
+    }
+    if (n >= 2) break;
+  }
+  return n;
+}
+
+/** O10 第二步 · 注册 supersede 钩子：控制台操作记录 + 取代事件账本（任一抛错都不影响取代）。 */
+function installSupersedeHooks() {
+  if (supersedeHooksOff) return;
+  const offs = [];
+  offs.push(onSupersede((ev) => {
+    const oldShort = String(ev.oldText || '').slice(0, 30);
+    const newShort = ev.newText ? String(ev.newText).slice(0, 30) : '';
+    const line = ev.newText
+      ? `记忆取代：${oldShort} → ${newShort}`
+      : `记忆作废：${oldShort}${ev.reason ? `（${ev.reason}）` : ''}`;
+    log(`[取代链] ${ev.chatKey} ${line}`);
+    noteOperation(true, line);
+  }, 'console-notice'));
+  offs.push(onSupersede((ev) => {
+    const chat = chatState(ev.chatKey, { create: false });
+    if (!chat) return;
+    chat.supersedeEvents = Array.isArray(chat.supersedeEvents) ? chat.supersedeEvents : [];
+    chat.supersedeEvents.unshift({
+      at: ev.at, oldText: String(ev.oldText || '').slice(0, 120),
+      newText: String(ev.newText || '').slice(0, 120), by: ev.by, reason: ev.reason
+    });
+    if (chat.supersedeEvents.length > 30) chat.supersedeEvents.length = 30;
+    saveState();
+  }, 'event-ledger'));
+  supersedeHooksOff = () => { for (const off of offs) { try { off(); } catch { /* ignore */ } } };
+}
+
+// ══════════════════════════════════════════════════════════════════════
 // 钩子（确定性的一侧）
 // ══════════════════════════════════════════════════════════════════════
 
@@ -2878,6 +3212,17 @@ export const hooks = {
         }
       } catch { /* 读不到就只按触发批 */ }
 
+      // ②·5 O10 第二步：记下本轮触发批的发送者，after-tool 发承诺时用来归属"答应的是谁"
+      if (chatKey) {
+        const trig = [...new Set((triggerEntries || [])
+          .map((m) => (m && !m.self ? String(m.senderId || '').replace(/\D/g, '') : ''))
+          .filter(Boolean))].slice(0, 3);
+        if (trig.length) lastTurnTargets.set(String(chatKey), { at: now, uids: trig });
+        if (lastTurnTargets.size > 200) {
+          for (const [k, v] of lastTurnTargets) if (now - v.at > 30 * 60 * 1000) lastTurnTargets.delete(k);
+        }
+      }
+
       // ③ 构建记忆块。优先用「按 QQ 号」的档案（人物画像 / 个性标签 / 长期记忆 三段）；
       //    档案目录还没内容时回退到旧的两层记忆块，保证升级过程不出现空窗。
       const pdir = profileDirResolved(c);
@@ -2896,7 +3241,8 @@ export const hooks = {
               tags: Number(c.labelsPerMember) || 8,
               long: longCapOf(c),
               longTtlDays: Number(c.longTtlDays) || 0,
-              recent: Math.max(0, Number(c.recentPerMember) || 2)
+              recent: Math.max(0, Number(c.recentPerMember) || 2),
+              promises: Math.max(0, Number(c.selfPromisePerMember) || 3)
             }
           });
           if (prof.text) {
@@ -3205,6 +3551,12 @@ export const hooks = {
               }
             }
           }
+        }
+      }
+      // ③ O10 第二步 self-promise：机器人刚发出去的话里如果有对自己的承诺，记到对方档案下
+      if (on('enableSelfPromise') && !result?.isError && /(?:^|__)send_message$/.test(String(toolName || ''))) {
+        try { captureSelfPromisesFromSend({ chatKey, argsRaw }); } catch (error) {
+          verbose(`self-promise 捕获失败：${error?.message ?? error}`);
         }
       }
     } catch { /* 加工失败不影响主流程 */ }
@@ -3707,6 +4059,9 @@ async function handleAction(key, body, ctx) {
     case 'consolidate': {
       mustChat();
       if (job && !job.done) throw new Error(`已经有整理任务在跑（${job.chatKey}，第 ${job.step}/${job.total || '?'} 步）`);
+      // 反向互斥：自动提取正在等模型时点整理，两边会同时写同一批档案、重复花一次钱。
+      // 自动提取最长就是一次模型调用，让它跑完再整理即可（十几秒）。
+      if (autoExtractBusy) throw new Error('自动提取正在跑（最长一次模型调用），等十几秒再点整理，避免重复调用模型');
       startConsolidateJob(chatKey, { extract: body.extract, judge: body.judge !== false, days: body.days, userIds: body.userIds });
       return { body: { ok: true, started: true, job: jobSnapshot() } };
     }
@@ -4051,6 +4406,50 @@ function dataDirRoot() {
   return path.dirname(coreMemoryRoot());
 }
 
+/** 整理任务的五段：权重加起来正好 100，面板按这个画分段进度条。
+ *  权重的依据是"这一段有多耗时"：逐人整理要一人一次模型调用，所以最重（60）。 */
+const JOB_STAGES = [
+  { key: 'cleanup', name: '清理过期', w: 4 },
+  { key: 'extract', name: '回看存档', w: 18 },
+  { key: 'members', name: '逐人整理', w: 60 },
+  { key: 'crosscheck', name: '交叉验证', w: 12 },
+  { key: 'finalize', name: '收尾落库', w: 6 }
+];
+
+/** 把 job 的"第几段第几步"折成一个 0-100 的百分比 + 剩余时间估算。 */
+function jobProgress(j) {
+  const stages = JOB_STAGES;
+  const key = String(j.stage || 'cleanup');
+  let idx = stages.findIndex((s) => s.key === key);
+  if (idx < 0) idx = 0;
+  let before = 0;
+  for (let k = 0; k < idx; k += 1) before += stages[k].w;
+  const cur = stages[idx];
+  const stepN = Number(j.step) || 0;
+  const totalN = Number(j.total) || 0;
+  // 分母 > 1 的阶段（逐人整理）按真实比例走；只有一次模型调用的阶段（回看存档、交叉验证）
+  // 本身没有中间刻度，就停在 35% —— 配合面板的流动条纹表示"在动"，不要假装知道具体到几成。
+  const frac = j.done ? 1 : (totalN > 1 ? Math.min(1, Math.max(0, stepN / totalN)) : (stepN > 0 ? 1 : 0.35));
+  const pct = j.done ? 100 : Math.min(99, Math.round(before + cur.w * frac));
+  const elapsed = Math.max(0, (j.finishedAt || Date.now()) - (j.startedAt || Date.now()));
+  // 剩时估算：进度太小的时候估出来的都是噪声（几百分钟），干脆不显示
+  // 剩时估算：只在"逐人整理"这一段给 —— 那一段有真实分母，估出来才有意义；
+  // 单次模型调用的阶段拿到的是假进度，算出来的都是几百秒的噪声，宁可不显示。
+  const eta = (!j.done && cur.key === 'members' && pct >= 8 && pct < 100)
+    ? Math.round((elapsed / pct) * (100 - pct))
+    : 0;
+  return {
+    stage: cur.key,
+    stageName: cur.name,
+    stageIndex: idx + 1,
+    stageCount: stages.length,
+    stagePct: Math.round(frac * 100),
+    pct,
+    elapsed,
+    eta
+  };
+}
+
 /** 起一个整理任务（后台跑，前端轮询进度）。 */
 function startConsolidateJob(chatKey, opts) {
   job = {
@@ -4059,8 +4458,11 @@ function startConsolidateJob(chatKey, opts) {
     startedAt: Date.now(),
     finishedAt: 0,
     label: '准备中',
+    stage: 'cleanup',
     step: 0,
     total: 0,
+    who: '',
+    counts: { extracted: 0, promoted: 0, tags: 0, traits: 0, issues: 0 },
     done: false,
     ok: true,
     summary: '',
@@ -4078,7 +4480,14 @@ function startConsolidateJob(chatKey, opts) {
         days: opts.days,
         userIds: opts.userIds,
         onProgress: (p) => {
-          if (job === mine) { job.label = p.label || job.label; job.step = p.step || 0; job.total = p.total || 0; }
+          if (job === mine) {
+            job.label = p.label || job.label;
+            job.stage = p.stage || job.stage;
+            job.step = p.step || 0;
+            job.total = p.total || 0;
+            job.who = p.who || '';
+            if (p.counts) job.counts = { ...job.counts, ...p.counts };
+          }
           progressStage(p.label || '整理中');
         }
       });
@@ -4095,6 +4504,9 @@ function startConsolidateJob(chatKey, opts) {
       chatFlags(chatKey, { pendingConsolidateAt: 0 });
       progressEnd(chatKey, mine.summary || (mine.ok ? '整理完成' : '整理失败'), mine.ok);
       refreshSnapshotSoon();
+      // 10 分钟后把这个已结束的任务从内存里丢掉，免得几天后再打开面板又被画成"整理中"（2.16.3）
+      const drop = setTimeout(() => { if (job === mine) job = null; }, 10 * 60 * 1000);
+      if (drop && typeof drop.unref === 'function') drop.unref();
     }
   })();
   return job;
@@ -4103,6 +4515,7 @@ function startConsolidateJob(chatKey, opts) {
 function jobSnapshot() {
   if (!job) return { running: false, job: null };
   const running = !job.done;
+  const prog = jobProgress(job);
   return {
     running,
     job: {
@@ -4111,6 +4524,10 @@ function jobSnapshot() {
       label: job.label,
       step: job.step,
       total: job.total,
+      who: job.who,
+      counts: job.counts,
+      ...prog,
+      done: !!job.done,
       startedAt: job.startedAt,
       finishedAt: job.finishedAt,
       ok: job.ok,
@@ -4138,6 +4555,28 @@ function countLongFromDisk(chatKey) {
   }
 }
 
+/**
+ * 内核整理（客户端「整理记忆」/ POST /api/memory-files/consolidate）的最近一次时间。
+ * 那条通道由宿主 memoryConsolidation 适配器跑，整理完只调 memory.markConsolidated 写
+ * <DATA_DIR>/memory/<会话>/_meta.json，从不经过本插件的 store，所以本插件要靠这里回读，
+ * 否则面板「上次整理」永远停在插件自己上一次整理的时刻（2.16.5）。
+ * 会话数量是个位数，每 4 秒轮询读几个小文件，开销可忽略。
+ */
+function coreConsolidatedAny() {
+  let max = 0;
+  try {
+    const root = path.join(dataDirRoot(), 'memory');
+    for (const name of fs.readdirSync(root)) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(root, name, '_meta.json'), 'utf8'));
+        const at = Number(meta?.lastConsolidatedAt) || 0;
+        if (at > max) max = at;
+      } catch { /* 单个会话读不到不算错 */ }
+    }
+  } catch { /* 目录不存在就按 0 */ }
+  return max;
+}
+
 /** 界面常驻状态区要的全部信息。 */
 function statusSnapshot(chatKey) {
   const c = cfg();
@@ -4149,6 +4588,16 @@ function statusSnapshot(chatKey) {
     labels += (m.labels || []).length;
   }
   const flags = chatKey ? chatFlags(chatKey) : { lastConsolidatedAt: 0, pendingConsolidateAt: 0 };
+  // 「上次整理」要按全局最近一次算：单人/换群整理完，看别的会话时也不该显示上个月的时间（2.16.3）
+  if (!lastConsolidatedAnyLoaded) {
+    lastConsolidatedAnyLoaded = true;
+    try {
+      for (const k of listChats()) {
+        const at = Number(chatFlags(k).lastConsolidatedAt) || 0;
+        if (at > lastConsolidatedAny) lastConsolidatedAny = at;
+      }
+    } catch { /* 读不到就按当前会话的来 */ }
+  }
   const q = chatKey ? getLabelQueue(chatKey) : { uids: [], done: [], failed: [], nextAt: 0 };
   const js = jobSnapshot();
   const dedicated = llmMod.resolveDedicatedApi(c);
@@ -4180,7 +4629,13 @@ function statusSnapshot(chatKey) {
       labels,
       pendingQuestions: chatKey ? listQuestions(chatKey).filter((x) => x.status !== 'resolved').length : 0
     },
-    lastConsolidatedAt: flags.lastConsolidatedAt,
+    // 三路取大：当前会话的插件标记、插件侧历史最大值、内核整理写下的 _meta.json。
+    // 少了第三路就会出现「内核刚整理完、面板还显示几小时前」的假象（2.16.5）。
+    lastConsolidatedAt: Math.max(
+      Number(flags.lastConsolidatedAt) || 0,
+      lastConsolidatedAny,
+      coreConsolidatedAny()
+    ),
     pendingConsolidateAt: flags.pendingConsolidateAt || 0,
     model: {
       provider: String(c.modelProvider || ''),
@@ -4542,10 +4997,16 @@ async function maybeAutoExtract({ force = false } = {}) {
       const r = await extractFromArchive({ chatKey }, { scan: Number(c.consolidateArchiveScanCount) || 120, settings: c, focus });
       if (r.rateLimited || r.error) {
         const why = String(r.error || '模型限流');
-        if (r.rateLimited) autoExtractBackoffUntil = Date.now() + 30 * 60 * 1000;
+        // 2.16.2：限流时只写 backoff，不再写 lastAutoExtractAt。
+        // 原来两处一起写，30 分钟的退避被 3 小时的「距上次提取」检查直接吃掉，
+        // 一次 429 等于这个群三小时不再提取。
+        if (r.rateLimited) {
+          autoExtractBackoffUntil = Date.now() + 30 * 60 * 1000;
+        } else {
+          chatFlags(chatKey, { lastAutoExtractAt: Date.now() });
+          saveState();
+        }
         lastExtractError = { at: Date.now(), chatKey, error: why };
-        chatFlags(chatKey, { lastAutoExtractAt: Date.now() });
-        saveState();
         if (added) {
           noteOperation(true, `自动提取（规则）：记下 ${added} 条约定类短期记忆；模型提取失败（${why.slice(0, 60)}），稍后再补`);
           progressEnd(chatKey, `自动提取：记下 ${added} 条约定（模型提取失败）`, false);
@@ -4571,7 +5032,8 @@ async function maybeAutoExtract({ force = false } = {}) {
           });
           mirrorPersonShort(chatKey, it.userId, null, {
             content: it.content, kind: KINDS.includes(it.kind) ? it.kind : 'general',
-            evidence: it.evidence || '', source: 'auto', name: it.name || ''
+            evidence: it.evidence || '', source: 'auto', name: it.name || '',
+            evidenceMsgId: it.sourceMsgId || 0
           });
           added += 1;
         } catch (error) {
@@ -4621,6 +5083,8 @@ function startTimers() {
   }, 60 * 60 * 1000);
   // 长期/画像的自动回落与 5 条硬上限：每 6 小时扫一遍，不依赖用户点“整理”
   const t6 = setInterval(() => {
+    // 手动整理进行中：让路。回落会写同一批 profiles，没必要跟整理抢同一批人的档案。
+    if (job && !job.done) return;
     try {
       const c = cfg();
       const r = demoteStale(profileDirResolved(c), {
@@ -4685,6 +5149,7 @@ export function setup(api) {
     api.error?.(`注册工具失败：${error?.message ?? error}`);
     throw error;
   }
+  try { installSupersedeHooks(); } catch (error) { api.error?.(`安装取代钩子失败：${error?.message ?? error}`); }
   api.log('记忆与存档优化已加载（长期/短期两层记忆 + 聊天记录检索 + 存档清理 + 一键回档）');
 }
 
@@ -4736,6 +5201,8 @@ export function dispose() {
   stopTimers();
   blockCache.clear();
   finalPromptCache.clear();
+  lastTurnTargets.clear();
+  if (supersedeHooksOff) { try { supersedeHooksOff(); } catch { /* ignore */ } supersedeHooksOff = null; }
 }
 
 /** 可用性自检：必须同步返回（返回 Promise 会被当成"可用"）。

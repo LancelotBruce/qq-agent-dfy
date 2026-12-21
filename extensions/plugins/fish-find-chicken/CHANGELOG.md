@@ -2,6 +2,52 @@
 
 群友引用一张图、再发 `/鱼鱼找鸡`，机器人直接反查「这人是谁、账号在哪」并发进群；全程不经过模型、不花 token，常用 SauceNAO 与谷歌 Lens 两个引擎，一般 10–25 秒出结果（lens 命中时约 12 秒）。除指令本身，这个插件还挂着控制台里的「插件工作进度」面板。
 
+## 1.5.0 · 2026-12-21（优化清单 N21）
+
+**引擎体积上限表 + 失败降级压缩循环**（照 search-by-image 8.5.4 的思路，数据取自它 `src/utils/data.js` 的 `maxImageUploadSize`）。原来只有一个全局 4.5MB 阈值、压一次固定 1600px / JPEG 85，超了限就交给引擎自己报错。
+
+1. **上限表 `ENGINE_SIZE_LIMITS`**（只管「真的把字节传上去」的引擎；bing/google 走公网 URL 不在表里）：`lens` 20MB、`yandex` 5MB、`saucenao` 15MB、`iqdb` 8MB；`tracemoe`（原表 whatanime）、`baidu` 原表为 Infinity，不设闸。
+2. **压图按需触发 `planImageBudget(engines, bytesLen)`**：lens 在列时仍走 4.5MB 提速线（这条实测的是速度不是上限：8.11MB→28.5s，压到 212KB→10.4s）；**lens 不在列时只按所选引擎的上限算**——4.47MB 的图只问 yandex（上限 5MB）不再为压图去开 Edge。压图目标就是本轮门槛 `min(4.5MB 若含 lens, 各引擎上限)`。
+3. **压图本身改成循环降档**：`shrinkImage({targetBytes})`，一轮里「长边 1600 → 每次 −200 直到 480 地板」反复重压，直到进目标或到地板；日志带长边与重压次数（例：`图太大（5.5MB），压到 1337KB 再查（长边 1380，重压 1 次）`）。
+4. **失败降级压缩循环**：引擎回「413 / too large / 超过上限」类错误（`isSizeLimitError`）时，对 `yandex / saucenao / iqdb / tracemoe` 把图压到 1.5MB 再试一次（原图 <350KB 不折腾）；重试成功后后面引擎也改用压过的那份。每个引擎只降级一次。
+5. **上限闸**：压图失败或压到底仍超上限时，`runEngine` 顶部直接跳过该引擎并写明原因（`图片 16.0MB 超过 saucenao 上限 15MB，未上传`），不再把注定被拒的图传上去。另修一处：只跑纯网络引擎但压图开过 Edge 时，任务结束也会把浏览器收掉。
+
+实测（同一台机器，`reverseSearch(['yandex'])`，`node` 直调模块）：
+
+| 用例 | 输入 | 结果 | 耗时 |
+| --- | --- | --- | --- |
+| T1 回归（小贴纸 131KB） | 不压图 | 10 条，无失败，未开浏览器 | 5.1 s |
+| T2 4.47MB（< yandex 5MB 上限） | **不压图**直接直传 | 3 条，未开浏览器 | 12.3 s |
+| T3 5.45MB（> yandex 5MB 上限） | 压到 1337KB（长边 1380，重压 1 次） | 10 条 | 19.6 s |
+| T4 模拟 yandex 回 413 一次 | 降级压到 1099KB 再试一次 | 10 条，重试成功 | 21.9 s |
+| T5 16MB 非图片（saucenao 15MB 上限） | 压图失败 → 上限闸拦下 | 0 次上传，原因写明；浏览器已收 | 11.5 s |
+
+纯函数单测：`planImageBudget` 12 例、`isSizeLimitError` 13 例全过。`ENGINES_VERSION` 不动（还是 5）：产出结构未变。
+
+## 1.4.9 · 2026-12-21（优化清单 N20）
+
+**Yandex 改 HTTP 直传**。原来是「tmpfiles 图床 → 无头 Edge 开 `?url=` → 读 DOM」；现在照 search-by-image 8.5.4 的 yandex.js 走接口：
+
+1. `POST https://yandex.ru/images/touch/search?rpt=imageview&format=json&request=…`，表单字段 `upfile` 直接塞图片字节 → 拿 `cbirId` 与 `originalImageUrl`；
+2. `GET /images/search?cbir_id=…&rpt=imageview&tabInt=1&url=…` 取整页 HTML（406 KB，外链在 300 KB 之后，所以不能走 safeFetch 的 50k 截断）；
+3. 还是原来那套 `parseYandexDom` 抽外链。
+
+为什么要改：**不止是提速，原路已经断了**。2026-12-21 实测 `yandex.com` 在本机只回一张「The service is under construction」维护页 —— 浏览器路径跑 11.3 秒交回 0 条（`failures: 空结果`），而 12-06 到 12-13 的日志里它还能 9–13 秒给 7–9 条。参考实现里正好有这条分流（遇到维护页换 `yandex.ru`），实测 `yandex.ru` 正常。
+
+| 同一张图（131 KB 贴纸） | 耗时 | 结果 | 图床 | 浏览器 |
+| --- | --- | --- | --- | --- |
+| 改前（浏览器 + 图床） | 11.3 秒（总 14.7 秒） | 0 条 | 要（tmpfiles，1–2 秒） | 开 Edge |
+| 改后 · 第 1 次 | 5.7 秒 | 10 条 | 不要 | 不开 |
+| 改后 · 第 2 / 3 次 | 3.6 秒 / 3.7 秒 | 10 条 | 不要 | 不开 |
+
+连带改动：
+
+- `NEEDS_PUBLIC_URL` 去掉 `yandex`（只剩 bing / google）：yandex 不再触发 `publicUrlProvider`，实测 provider 调用 0 次；
+- `BROWSER_ENGINES` 去掉 `yandex`（只剩 bing / baidu / google），`browserEngineSearch` 的 yandex 分支删除；
+- `record()` 里 yandex 的硬超时仍按 30 秒算；`yandexHttpSearch` 两个域名共用一份 deadline（≤26 秒），先 `yandex.ru` 后 `yandex.com`，单个域名内上传 ≤15 秒、结果页 ≤12 秒；上传/结果页地址先过 `hostAllowed` 白名单；
+- 串行循环里 yandex 不再包 `withBrowserLock`（它不开浏览器，不该占浏览器锁）；「lens 已经认出账号就跳过 yandex」的短路保留；
+- `ENGINES_VERSION` 不动（还是 5）：产出结构没变，只是恢复成有结果。
+
 ## 元数据 · 2026-12-10
 
 - **`plugin.json` 的 description 补准**：原来还写着「走谷歌 Lens 与 SauceNAO」两引擎，实际已是五引擎协作（Lens 认人为主，Yandex / SauceNAO / TraceMoe / 百度兜底）、大图先压到长边 1600 再查、Lens 没跑成时严格降级。控制台里显示的就是这条，写偏了会继续误导。

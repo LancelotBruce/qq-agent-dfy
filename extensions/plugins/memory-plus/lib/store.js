@@ -1147,6 +1147,90 @@ export function forgetLongMeta(chatKey, content) {
   return true;
 }
 
+// ── O10 第二步 · supersede hooks（取代成功后的回调/通知，宿主事件总线不开放自定义事件）──
+// 插件自己在模块内注册回调：如控制台操作记录、取代事件账本。任何一个钩子抛错都不影响取代本身。
+const _supersedeHooks = [];
+export function onSupersede(fn, name = '') {
+  if (typeof fn !== 'function') return () => {};
+  const entry = { fn, name: String(name || fn.name || 'hook') };
+  _supersedeHooks.push(entry);
+  return () => {
+    const i = _supersedeHooks.indexOf(entry);
+    if (i >= 0) _supersedeHooks.splice(i, 1);
+  };
+}
+export function supersedeHookCount() { return _supersedeHooks.length; }
+function emitSupersede(ev) {
+  let ok = 0; let failed = 0;
+  for (const h of _supersedeHooks.slice()) {
+    try { h.fn(ev); ok += 1; } catch (error) {
+      failed += 1;
+      console.warn(`[memory-plus] supersede hook「${h.name}」异常：${error?.message ?? error}`);
+    }
+  }
+  return { ok, failed };
+}
+
+/**
+ * O10 取代链：把一条旧长期事实标记为「已被新事实取代」。
+ * 不删原文（历史要能追溯），只在 meta 上留 supersededBy / supersededAt / supersededReason，
+ * 提示词层看到 supersededBy 就整条不注入；新条目反向记 replaces，链条可追。
+ * replacement 为空 = 人工判定作废，supersededBy 记 'manual'。
+ * O10 第二步：成功后触发 onSupersede 注册的钩子（通知/账本），返回值带 hooks 统计。
+ */
+export function supersedeLong(chatKey, oldContent, newContent = '', { by = 'model', reason = '' } = {}) {
+  const oldText = String(oldContent ?? '').trim();
+  if (!oldText) return { ok: false, error: '旧事实是空的' };
+  // longMetaMap 对不存在的会话返回临时对象，写进去会静默丢——先确认真有记忆库
+  if (!chatState(chatKey, { create: false })) return { ok: false, error: '这个会话还没有记忆库，不用标记取代' };
+  const newText = String(newContent ?? '').trim();
+  const oldMeta = setLongMeta(chatKey, oldText, {
+    supersededBy: newText ? contentHash(newText) : 'manual',
+    supersededAt: Date.now(),
+    supersededReason: String(reason ?? '').slice(0, 120),
+    supersededByKind: by === 'manual' ? 'manual' : 'model',
+  });
+  if (newText) {
+    const newMeta = setLongMeta(chatKey, newText, {});
+    const replaces = Array.isArray(newMeta.replaces) ? newMeta.replaces.slice(0, 20) : [];
+    const h = contentHash(oldText);
+    if (!replaces.includes(h)) replaces.push(h);
+    newMeta.replaces = replaces;
+    // 旧条目的提及次数并给新条目，免得「这件事提过 5 次」的权重被吃掉
+    if (Number(oldMeta.hits) > 0 && !Number(newMeta.hits)) newMeta.hits = Number(oldMeta.hits);
+    // 新条目自己绝不能带取代标记（同一段文本被反复 supersede 过的话要清掉）
+    delete newMeta.supersededBy;
+    delete newMeta.supersededAt;
+    delete newMeta.supersededReason;
+  }
+  save();
+  const ev = {
+    chatKey: String(chatKey || ''), oldText, newText: newText || '',
+    by: by === 'manual' ? 'manual' : 'model', manual: !newText,
+    reason: String(reason ?? '').slice(0, 120), at: Date.now(),
+  };
+  const hooks = emitSupersede(ev);
+  return { ok: true, old: oldText, replacedBy: newText || null, meta: oldMeta, hooks, event: ev };
+}
+
+/** O10 只读：某条长期事实的取代链（旧 → 新 / 新 ← 旧），给面板与工具用。 */
+export function supersedeChainOf(chatKey, content) {
+  const map = longMetaMap(chatKey);
+  const key = contentHash(content);
+  const meta = map[key];
+  if (!meta) return null;
+  const byHash = new Map(Object.entries(map).map(([h, m]) => [h, m]));
+  const oldHashes = Array.isArray(meta.replaces) ? meta.replaces : [];
+  return {
+    content: meta.content ?? String(content).slice(0, 300),
+    supersededBy: meta.supersededBy ?? null,
+    supersededAt: meta.supersededAt ?? null,
+    supersededReason: meta.supersededReason ?? '',
+    replaces: oldHashes.map((h) => byHash.get(h)?.content ?? h),
+    replacedByText: meta.supersededBy && meta.supersededBy !== 'manual' ? (byHash.get(meta.supersededBy)?.content ?? '(未找到新条目)') : null,
+  };
+}
+
 /** 给长期印象累加一次"被提到"（模型主动汇报或重复记录时调用）。 */
 export function bumpLongMeta(chatKey, content, kind = '') {
   const meta = setLongMeta(chatKey, content, {});

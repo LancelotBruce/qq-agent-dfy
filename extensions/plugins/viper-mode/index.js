@@ -263,14 +263,13 @@ function compact(text) {
   return t.replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase();
 }
 
-/** 「蓝澜关闭毒蛇模式」这类昵称+动词前缀。只在直读匹配失败后才剥，
- *  且必须紧跟「动词+同义词」才剥，避免把「毒蛇模式启动」剥成「启动」。 */
+/** 1.2.5：口令只认固定口令本身。
+ *  归一化（去 @段 / 媒体标签 / 标点空白）之后必须整句等于某个口令，
+ *  多字少字都不认——「蓝澜关闭毒蛇模式」「别关闭毒蛇模式」「积累3点冷静值就提前关闭孙吧模式」
+ *  一律当口语，不触发。要它关就 @它 说「关闭毒蛇模式」，或者私聊说整句。
+ *  （1.2.4 之前是剥昵称前缀猜口令，1.2.4 缩成只认真名，1.2.5 干脆不猜。） */
 function stripName(text) {
-  let t = String(text ?? '');
-  t = t.replace(/\[[^\]]{0,40}\]/g, ' ');
-  t = t.replace(/^@?[\p{L}\p{N}_-]{1,12}(?=(开启|打开|启动|进入|关闭|关掉|退出|结束|停|切回|恢复|上|来|开)(毒蛇|毒舌|孙吧))/u, ' ');
-  t = t.replace(/@[^\s@]{1,24}/g, ' ');
-  return t.replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase();
+  return compact(text);
 }
 
 const OPEN_PATTERNS = [
@@ -283,26 +282,16 @@ const CLOSE_PATTERNS = [
   /^(正常点|别怼了|别骂了|说人话)$/,
 ];
 
-/** 返回 'open' | 'close' | null。 */
+/** 返回 'open' | 'close' | null。整句等于口令才算，不做任何猜测。 */
 function detectAction(text, cfg = {}) {
-  const forms = [];
-  for (const form of [compact(text), stripName(text)]) if (form && !forms.includes(form)) forms.push(form);
-  if (!forms.length) return null;
-  const extraOpen = splitPhrases(cfg.extraOpen).flatMap((w) => [compact(w), stripName(w)]).filter(Boolean);
-  const extraClose = splitPhrases(cfg.extraClose).flatMap((w) => [compact(w), stripName(w)]).filter(Boolean);
-  for (const t of forms) {
-    if (extraOpen.includes(t)) return 'open';
-    if (extraClose.includes(t)) return 'close';
-    if (OPEN_PATTERNS.some((re) => re.test(t))) return 'open';
-    if (CLOSE_PATTERNS.some((re) => re.test(t))) return 'close';
-  }
-  // 自定义关闭词允许带昵称前缀（「蓝澜收工」），开启词不允许：
-  // 否则「关闭毒蛇模式」会以「毒蛇模式」结尾被后缀匹配判成 open，回到 1.1.0 的老 bug。
-  for (const t of forms) {
-    for (const w of extraClose) {
-      if (w.length >= 2 && t.length > w.length && t.endsWith(w)) return 'close';
-    }
-  }
+  const t = stripName(text);
+  if (!t) return null;
+  const extraOpen = splitPhrases(cfg.extraOpen).map((w) => stripName(w)).filter(Boolean);
+  const extraClose = splitPhrases(cfg.extraClose).map((w) => stripName(w)).filter(Boolean);
+  if (extraOpen.includes(t)) return 'open';
+  if (extraClose.includes(t)) return 'close';
+  if (OPEN_PATTERNS.some((re) => re.test(t))) return 'open';
+  if (CLOSE_PATTERNS.some((re) => re.test(t))) return 'close';
   return null;
 }
 
@@ -315,9 +304,9 @@ const STOP_WORDS = ['停', '别怼了', '别骂了', '正常点', '收', '闭嘴
  * 所以命中时不强制 @；内置词（开启孙吧模式）仍然要求 @ 或私聊，避免群聊里被随口带开。
  */
 function matchesCustom(text, raw) {
-  const pool = splitPhrases(raw).flatMap((w) => [compact(w), stripName(w)]).filter(Boolean);
+  const pool = splitPhrases(raw).map((w) => stripName(w)).filter(Boolean);
   if (!pool.length) return false;
-  return [compact(text), stripName(text)].filter(Boolean).some((t) => pool.includes(t));
+  return pool.includes(stripName(text));
 }
 
 function isStop(text) {
@@ -400,7 +389,7 @@ function scheduleCloseAck(context, chatKey, baseTick) {
 
 // ---------- 语料抽样 ----------
 
-function pickSamples(count, cfg) {
+function pickSamples(count, cfg, record = true) {
   const pool = [];
   for (const row of CORPUS) for (const line of row.say ?? []) pool.push(line);
   for (const line of splitList(cfg.extraLines)) pool.push(line);
@@ -416,7 +405,8 @@ function pickSamples(count, cfg) {
     const line = bag.splice(idx, 1)[0];
     if (line) out.push(line);
   }
-  if (out.length) {
+  // record=false 只给面板调试用：抽一次样看一眼，不写 recent、不动状态。
+  if (record && out.length) {
     s.recent = [...out, ...s.recent].slice(0, RECENT_KEEP);
     saveState();
   }
@@ -425,7 +415,7 @@ function pickSamples(count, cfg) {
 
 // ---------- 提示词 ----------
 
-function buildDirective(chatKey, cfg) {
+function buildDirective(chatKey, cfg, opts = {}) {
   const sharp = Math.max(1, Math.min(3, Number(cfg.sharpness) || 3));
   const perRound = Math.max(2, Math.min(8, Number(cfg.samples) || (sharp >= 3 ? 6 : 4)));
   const tone = sharp >= 3
@@ -433,7 +423,7 @@ function buildDirective(chatKey, cfg) {
     : sharp === 2
       ? '火力：尖酸、冷淡、阴阳。先拆对方话里的漏洞，再补一句收尾。'
       : '火力：只挑漏洞，淡淡刺一句，不补刀。';
-  const samples = pickSamples(perRound, cfg);
+  const samples = pickSamples(perRound, cfg, opts.record !== false);
   // 底线压成一句：红线由 after-response 在发送前强制拦截，不靠提示词自觉。
   // 提示词里罗列一长串「不许」会让模型整体变保守，最后连刺都不敢刺（2026-12-08 实测）。
   const lines = [
@@ -441,6 +431,7 @@ function buildDirective(chatKey, cfg) {
     tone,
     '形状：一到两句，20 字上下，短句直给。不复述对方原话，不解释自己在毒舌，不加括号，不写「我理解你」这种软话。',
     '别放过：哪怕对方说得听着没毛病，也要找角度刺一句——追依据、点破动机、把话降格定性。不许夸、不许点头、不许转去科普。被回嘴就再顶一句。',
+    '反复：同一个靶子不连打两轮——上一轮点过的毛病，这轮换角度或换人；重复一次不如闭嘴。',
     '底线一条：不带脏字、不骂家人外貌疾病。其余放开。',
     '有人明说「停」「别怼了」就立刻对他收火，换正常语气回一句。',
   ];
@@ -480,6 +471,37 @@ function buildCalmDirective(mutedIds = []) {
     '用平常语气正常回，正常回答、正常接话，一句刺都不要，也别提模式。',
     '模式对别人还开着，但这一轮不是他。',
   ].join('\n');
+}
+
+/**
+ * 面板「调试注入词」用：把四条当真会发出去的词各拼一份。
+ * record:false —— 抽样不写 recent、不落盘，看一眼就是看一眼，不污染真实去重。
+ * 没有开着会话时用一个占位 key，文本除「已收火名单」外与真跑一致。
+ */
+function buildPreview(chatKey) {
+  const cfg = settings();
+  const now = Date.now();
+  const s = getState();
+  const openKey = Object.keys(s.chats || {}).find((key) => {
+    const rec = s.chats[key];
+    return rec && rec.on === true && (!Number(rec.until) || now <= Number(rec.until));
+  });
+  const key = String(chatKey || openKey || 'group:0');
+  const sharp = Math.max(1, Math.min(3, Number(cfg.sharpness) || 3));
+  const muted = mutedIds(key);
+  return {
+    chatKey: key,
+    live: Boolean(openKey),
+    sharpness: sharp,
+    samples: Math.max(2, Math.min(8, Number(cfg.samples) || (sharp >= 3 ? 6 : 4))),
+    spareOwners: cfg.spareOwners !== false,
+    mutedCount: muted.length,
+    open: buildDirective(key, cfg, { record: false }),
+    calm: buildCalmDirective(muted),
+    deny: buildDenyDirective(),
+    close: buildCloseDirective(),
+    at: now,
+  };
 }
 
 // ---------- 注入 ----------
@@ -853,7 +875,8 @@ function registerConsoleTools(ctx) {
       category: 'utility',
       defaultEnabled: false,
       params: { type: 'object', properties: {}, additionalProperties: false },
-      execute: async () => snapshot(),
+      // 顺手带上四条注入词的当前文本：面板「调试注入词」直接吃这个，不必再开一条路由。
+      execute: async () => ({ ...snapshot(), preview: buildPreview() }),
     },
     {
       id: 'viper_control',
@@ -902,7 +925,7 @@ export function setup(ctx) {
 /** 自测用：不启插件也能把三段逻辑单独跑一遍。 */
 export const internals = {
   compact, stripName, detectAction, isStop, modeOf, openMode, closeMode, muteFor, mutedIds,
-  buildDirective, buildDenyDirective, buildCloseDirective, buildCalmDirective, pickSamples,
+  buildDirective, buildDenyDirective, buildCloseDirective, buildCalmDirective, buildPreview, pickSamples,
   validateFlags, bridgeRound, onContext, scheduleCloseAck,
   hitWords, hitAttacks, scrub, onIncoming, onLlmMessages, onResponse, getState, settings,
   snapshot, writeProgress, control, statsOf, dayKey,

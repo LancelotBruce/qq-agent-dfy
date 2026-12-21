@@ -219,7 +219,11 @@ export function createLocalProtocols({appRoot,dataDir,config,bus,log=console,env
       // Its native login must verify and register that account before any
       // primary endpoint binding is changed.
       config.update({...(!options.deferConnection?{onebot:{wsUrl:connection.wsUrl,httpUrl:connection.httpUrl,accessToken:connection.accessToken,httpAccessToken:connection.httpAccessToken}}:{}),localProtocols:{selectedId:id,account:record.account,deferConnection:options.deferConnection===true}});
-      bus?.emit('status',{configUpdated:true});notify();return snapshot();
+      bus?.emit('status',{configUpdated:true});
+      // 协议端（含手动停止后重启）已就绪：账号工作区据此恢复被异常禁用的
+      // 传输服务；正常情况下传输插件会随 onebot 配置变更自行重连。
+      if(!options.deferConnection)bus?.emit('local-protocols.launched',{instanceId:record.instanceId,id,account:record.account||'',httpPort,wsPort});
+      notify();return snapshot();
     }catch(error){
       if(record.treePending||record.child?.pid&&record.child.exitCode==null&&record.child.signalCode==null){
         try{await halt();}catch{if(!record.orphaned){record.status='running';record.error='启动未完成，且协议端进程尚未停止；请先停止后重试';}notify();throw error;}
