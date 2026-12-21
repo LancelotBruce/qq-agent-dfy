@@ -8,7 +8,7 @@
 >
 > **仅供学习研究。** 本仓库与发布包面向**个人学习、技术研究与技术交流**。请勿用于商业运营、代他人批量操控账号、群发骚扰、诈骗或任何违反腾讯服务条款与当地法律法规的用途。此条为使用立场与免责声明，不构成对 MIT 许可文本的额外限制：MIT 仍允许商用与再分发，但商用者须自行评估并承担全部风险。
 
-QQ Agent 是一套「薄内核 + 全插件」架构的 QQ 机器人桌面端：Electron 外壳负责界面与控制台，内核负责会话调度、提示词组装与插件加载，具体能力（记忆、表情、群聊分寸、链接解析等）全部由 `extensions/` 下的插件与技能提供。
+QQ Agent 是一套「薄内核 + 全插件」架构的 QQ 机器人桌面端：Electron 外壳负责界面与控制台，内核负责会话调度、提示词组装与插件加载，具体能力（记忆、表情、群聊收口与节奏、链接解析等）全部由 `extensions/` 下的插件与技能提供。
 
 本仓库是 **0.5 线（当前 `0.5.5` 稳定版）的源码快照**，只保留可读、可改的代码部分：
 
@@ -18,7 +18,7 @@ QQ Agent 是一套「薄内核 + 全插件」架构的 QQ 机器人桌面端：E
 
 ## 运行方式
 
-**整包改成三包分发。** 11-26 那个单文件便携包随旧 Release `v0.5.1-dfy.1` 下线（附件已归档，不再对外）。现行 `v0.5.5` 把整包拆成三个附件：核心运行时（155 MB）、核心应用（2.8 MB）、插件合集（3.3 MB），按「发布包」一节的顺序解压到同一目录即可运行。启动器也能一条命令拉齐再装：
+**整包改成三包分发。** 11-26 那个单文件便携包随旧 Release `v0.5.1-dfy.1` 下线（附件已归档，不再对外）。现行 `v0.5.5` 把整包拆成三个附件：核心运行时（155 MB）、核心应用（2.8 MB）、插件合集（3.4 MB），按「发布包」一节的顺序解压到同一目录即可运行。启动器也能一条命令拉齐再装：
 
 ```powershell
 pwsh tools/install/setup.ps1 -Action download -Tag v0.5.5 -Source .\release-split
@@ -96,7 +96,7 @@ resources/app/
 表里没有一个是「原版原样」的插件，全部经过二次开发，别拿它和市场版对照着用：
 
 - **起步来源**：多数插件最早是从原作者 Kondius 的「插件市场」下载的版本，作为起点；另一部分（`bili-video`、`xhh-post`、`dfy-chronicle` 等）直接在本地从零写的。粗略分辨法：看 `plugin.json` 的 `author`，写「本机定制 / 本地自建 / 为 QQ Agent 定制」的基本是自建或大改。
-- **版本已经跑偏**：这些插件是长期在本机群聊里按真实反馈迭代出来的，版本号和功能都远超市场版（如 `memory-plus` 2.15.0、`music-link-voice` 2.7.4、`sticker-steal` 5.5.10、`topic-ledger` 1.3.8）。不少插件的原始行为被整段替换，配置项、数据结构、提示词注入方式都与市场版不同，**不保证兼容**，旧插件目录请整目录替换而不是挑文件覆盖。
+- **版本已经跑偏**：这些插件是长期在本机群聊里按真实反馈迭代出来的，版本号和功能都远超市场版（如 `memory-plus` 2.17.0、`music-link-voice` 2.7.4、`sticker-steal` 5.5.10、`topic-ledger` 1.3.8）。不少插件的原始行为被整段替换，配置项、数据结构、提示词注入方式都与市场版不同，**不保证兼容**，旧插件目录请整目录替换而不是挑文件覆盖。
 - **融合了别处的思路**：分层记忆 + 按需检索、话题台账与收尾、好感度与关系网、抑制 AI 腔、前缀缓存稳定化等做法，参考了若干开源项目与同类机器人的实现，再按本机场景重写；思路可以借鉴，代码以本仓库为准。
 - **欢迎反馈**：觉得某处有更省 token / 更稳的实现思路，或有功能建议、兼容问题，欢迎开 Issue（附插件版本号 + 相关日志片段最有效）。若有更好的方案，会直接改进来。
 
@@ -220,7 +220,7 @@ pwsh tools/install/setup.ps1 -Action launch                   # 启动并等控�
 |---|---|---|---|
 | `QQAgent-dfy-0.5.5-core-runtime-YYYYMMDD.zip` | 155 MB | `QQ Agent.exe` + Electron 运行时（`*.dll`、`*.pak`、`locales`、`icudtl.dat` 等），不含 `resources/app` | 只有换 Electron / 换程序本体时才重打 |
 | `QQAgent-dfy-0.5.5-core-app-YYYYMMDD.zip` | 2.5~6 MB | `resources/app`（内核源码 `src`/`ui`/`bundled`/`overrides` 与 `node_modules`），不含 `extensions/` | 每次改内核、界面就重打这一个 |
-| `QQAgent-dfy-0.5.5-extensions-YYYYMMDD.zip` | 3.3 MB | `extensions/plugins`（16 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
+| `QQAgent-dfy-0.5.5-extensions-YYYYMMDD.zip` | 3.4 MB | `extensions/plugins`（16 个插件）+ `extensions/skills`（3 个技能） | 每次改插件就重打这一个 |
 
 安装顺序：先把运行时包解压到一个目录，再把应用包解压到**同一目录**（覆盖 `resources/app`），最后把插件包解压到**同一目录**（包内已保留 `extensions/` 层级）。三者都不含协议端、账号、聊天记录与任何个人数据。
 
@@ -248,9 +248,9 @@ pwsh tools/apply-package.ps1 -Package .\release-split\QQAgent-dfy-0.5.5-extensio
 
 | 附件命名 | 大小 | 说明 |
 |---|---|---|
-| `QQAgent-dfy-plugin-<插件名>-<版本>-YYYYMMDD.zip` | 4 KB ~ 4.2 MB | 只含 `extensions/plugins/<插件名>/`，用 `apply-package.ps1` 安装后重启或控制台热重载即可 |
+| `QQAgent-dfy-plugin-<插件名>-<版本>-YYYYMMDD.zip` | 5 KB ~ 2.5 MB | 只含 `extensions/plugins/<插件名>/`，用 `apply-package.ps1` 安装后重启或控制台热重载即可 |
 
-单包体积差异主要来自资源文件（`dfy-chronicle` 带一张约 3 MB 的长图，其余多在 100 KB 以内）。Release 正文里有逐包的版本与大小清单。
+单包体积差异主要来自资源文件（`dfy-chronicle` 带一张约 2.5 MB 的长图，其余多在 300 KB 以内）。Release 正文里有逐包的版本与大小清单。
 
 重打命令（仓库自带脚本，插件包几秒就好）：
 
