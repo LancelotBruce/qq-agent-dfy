@@ -603,7 +603,12 @@ function onIncoming(payload = {}) {
         return;
       }
       openMode(chatKey, senderId, cfg);
-      return;
+      // 开关口令是控制消息，不是台词：不叫醒模型（0 token）。
+      // 否则它会把「咬他」读成主人下的动作命令，整轮纠结咬不咬、还主动交代「主人让我咬」
+      // （2026-12-23 实测那场 4 次注入全栽在这）。消息照常入库，只是不进本轮；
+      // 下一句别人说话时它带着指令直接开火。
+      logInfo(`${chatKey} 开关词不进本轮（${senderId}）`);
+      return { skip: true };
     }
 
     // 关闭：主人随时能关；非主人只能在模式本来就开着时关（谁都能刹车）
@@ -687,6 +692,53 @@ function onContext(payload = {}) {
   bridgeRound(payload);
 }
 
+/**
+ * 把开关口令从「本轮送给模型的消息」里抹掉。
+ *
+ * 「蓝澜咬他」是一条带宾语的祈使句，留在上下文里必然被读成「主人命令我去咬人」：
+ * 2026-12-23 那场里，模型 01:12、01:15 两轮都在纠结「我凭啥咬你」，还主动交代指令来源。
+ * 这里只改模型看到的消息，不动存档、不动别的插件；下次运行重建提示词时会重新抹一遍。
+ * 关闭词不抹：它不是祈使句，不会被当成动作执行，留着还解释了后面语气为什么松了。
+ */
+function maskSwitchPhrases(messages, cfg) {
+  const phrases = splitPhrases(cfg?.extraOpen)
+    .map((word) => String(word ?? '').trim())
+    .filter((word) => word.length >= 2);
+  if (!phrases.length) return false;
+  const scrubText = (text) => {
+    if (typeof text !== 'string' || !text) return text;
+    let out = text;
+    for (const phrase of phrases) {
+      if (out.includes(phrase)) out = out.split(phrase).join('');
+    }
+    if (out === text) return text;
+    // 抹掉后留下的行尾空白收一收，避免渲染成一行空推进模型乱猜
+    return out.replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n');
+  };
+  let changed = false;
+  for (let i = 0; i < messages.length; i += 1) {
+    const message = messages[i];
+    if (!message || typeof message !== 'object') continue;
+    if (typeof message.content === 'string') {
+      const next = scrubText(message.content);
+      if (next !== message.content) { messages[i] = { ...message, content: next }; changed = true; }
+      continue;
+    }
+    if (Array.isArray(message.content)) {
+      let dirty = false;
+      const parts = message.content.map((part) => {
+        if (!part || typeof part.text !== 'string') return part;
+        const next = scrubText(part.text);
+        if (next === part.text) return part;
+        dirty = true;
+        return { ...part, text: next };
+      });
+      if (dirty) { messages[i] = { ...message, content: parts }; changed = true; }
+    }
+  }
+  return changed;
+}
+
 /** 每轮注入：模式开着就挂指令，非主人尝试开启就挂拒绝语。 */
 function onLlmMessages(payload = {}) {
   try {
@@ -695,6 +747,9 @@ function onLlmMessages(payload = {}) {
     const messages = payload.messages;
     const chatKey = String(payload.chatKey ?? '');
     if (!Array.isArray(messages) || !messages.length || !chatKey) return;
+
+    // 先抹开关口令，再挂指令：顺序反了会让指令里的标点变化影响口令匹配。
+    if (maskSwitchPhrases(messages, cfg) && cfg.verbose === true) logInfo(`${chatKey} 已抹掉上下文里的开关口令`);
 
     if (modeOf(chatKey)) {
       const s = getState();
@@ -814,24 +869,109 @@ function scrub(text, hits, attacks = []) {
   return FALLBACK_LINES[Math.floor(Math.random() * FALLBACK_LINES.length)];
 }
 
+/**
+ * 模型在毒蛇模式下会自己吐出伪 at 标记，而且常常不带号。
+ * 宿主 mention-guard.js:87 只认 `[at:123]`（带号才接管、转成 atUserId 并从正文剥掉），
+ * 裸 `[at]` / `[/at]` 会原样发进群 —— 实测最近 300 条里 4 条，全是蓝澜自己发的，
+ * 全落在毒蛇场次，别人 0 条。这里补掉。
+ */
+const AT_LEFTOVER_RE = /[\[【]\s*\/?\s*at\s*(?:[:：][^\]】]{0,20})?\s*[\]】]/gi;
+
+function stripAtLeftover(text) {
+  if (typeof text !== 'string' || !text.trim()) return text;
+  const next = text
+    .replace(AT_LEFTOVER_RE, '')
+    .replace(/[ \t]+$/gm, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+  return next || text; // 剥空了说明整条就是标记，宁可留着也不吞掉整句
+}
+
+const SEND_TOOL_NAMES = new Set(['send_message', 'send_to', 'send_poke', 'finish']);
+const SEND_TEXT_KEYS = ['text', 'texts', 'messages', 'message'];
+
+/**
+ * 把 fn 作用到「这一轮真正会发出去的文字」上。
+ *
+ * 实机每一次发送都走 send_message 工具（每轮日志都有「正文未调用发送工具，进行第 1 次
+ * 发送协议纠正（强制工具）」），正文在 tool_calls[].function.arguments 里，不在 content 里。
+ * 宿主的 callbackMessage 白名单本来就允许改 tool_calls（plugin-loader.js:45-70），
+ * affinity 删 `[aff:xx]` 走的就是这条通路。
+ * 有 send 工具就只改工具参数，避免正文和工具参数各被替换一次、变成两条发送。
+ */
+function rewriteSendTexts(message, fn) {
+  const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  let hadToolText = false;
+  let changed = false;
+  for (const call of calls) {
+    const name = String(call?.function?.name ?? '');
+    if (!SEND_TOOL_NAMES.has(name)) continue;
+    const raw = call?.function?.arguments;
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    let args = null;
+    try { args = JSON.parse(raw); } catch { args = null; }
+    if (!args || typeof args !== 'object') continue;
+    let dirty = false;
+    for (const key of SEND_TEXT_KEYS) {
+      if (!Object.hasOwn(args, key)) continue;
+      const value = args[key];
+      if (typeof value === 'string') {
+        hadToolText = true;
+        const next = fn(value);
+        if (typeof next === 'string' && next !== value) { args[key] = next; dirty = true; }
+      } else if (Array.isArray(value)) {
+        const next = value.map((item) => (typeof item === 'string' ? fn(item) : item));
+        if (next.some((item, index) => item !== value[index])) {
+          hadToolText = true;
+          args[key] = next;
+          dirty = true;
+        } else if (value.some((item) => typeof item === 'string')) {
+          hadToolText = true;
+        }
+      }
+    }
+    if (dirty) { call.function.arguments = JSON.stringify(args); changed = true; }
+  }
+  if (hadToolText) return changed;
+  if (typeof message.content === 'string' && message.content.trim()) {
+    const next = fn(message.content);
+    if (typeof next === 'string' && next !== message.content) { message.content = next; changed = true; }
+  }
+  return changed;
+}
+
 function onResponse(payload = {}) {
   try {
     const cfg = settings();
-    if (cfg.enabled === false || cfg.guard === false) return;
+    if (cfg.enabled === false) return;
     const message = payload?.response?.message;
-    if (!message || typeof message.content !== 'string' || !message.content.trim()) return;
-    if (Array.isArray(message.tool_calls) && message.tool_calls.length) return;
-    const hits = hitWords(message.content, cfg);
-    const attacks = hitAttacks(message.content);
-    if (!hits.length && !attacks.length) return;
-    const cleaned = scrub(message.content, hits, attacks);
-    if (cleaned === message.content) return;
-    message.content = cleaned;
+    if (!message || typeof message !== 'object') return;
+
+    // 1) 伪 at 残留：正文与发送工具参数双路清，格式垃圾和内容红线分成两道互不干扰。
+    if (rewriteSendTexts(message, stripAtLeftover)) logWarn('正文含伪 at 标记，已剥离');
+
+    if (cfg.guard === false) return;
+
+    // 2) 红线：同样双路覆盖。
+    // 原先只看 content、且一遇 tool_calls 就整段 return，而实机每轮发送都走工具，
+    // 等于这条兜底从上线起就没真正生效过（2026-12-23 查实）。不靠提示词自觉，靠这里拦。
+    let first = null;
+    const hitRed = rewriteSendTexts(message, (text) => {
+      const hits = hitWords(text, cfg);
+      const attacks = hitAttacks(text);
+      if (!hits.length && !attacks.length) return text;
+      if (!first) first = { hits, attacks };
+      return scrub(text, hits, attacks);
+    });
+    if (!hitRed) return;
     bumpStat('blocked');
     saveState();
     writeProgress();
-    const what = [...hits.slice(0, 6), ...(attacks.length ? [`人身攻击×${attacks.length}`] : [])].join('、');
-    logWarn(`草稿命中红线（${what}），已改写为：${cleaned.slice(0, 40)}`);
+    const what = [
+      ...(first?.hits ?? []).slice(0, 6),
+      ...(first?.attacks?.length ? [`人身攻击×${first.attacks.length}`] : []),
+    ].join('、');
+    logWarn(`草稿命中红线（${what}），已改写`);
   } catch (error) {
     logWarn(`兜底拦截失败：${error?.message ?? error}`);
   }
@@ -928,5 +1068,6 @@ export const internals = {
   buildDirective, buildDenyDirective, buildCloseDirective, buildCalmDirective, buildPreview, pickSamples,
   validateFlags, bridgeRound, onContext, scheduleCloseAck,
   hitWords, hitAttacks, scrub, onIncoming, onLlmMessages, onResponse, getState, settings,
+  maskSwitchPhrases, stripAtLeftover, rewriteSendTexts,
   snapshot, writeProgress, control, statsOf, dayKey,
 };

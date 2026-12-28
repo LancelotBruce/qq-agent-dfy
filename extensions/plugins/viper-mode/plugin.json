@@ -1,7 +1,7 @@
 {
   "id": "viper-mode",
   "name": "毒蛇模式",
-  "version": "1.2.5",
+  "version": "1.2.6",
   "apiVersion": 1,
   "category": "persona",
   "entry": "index.js",

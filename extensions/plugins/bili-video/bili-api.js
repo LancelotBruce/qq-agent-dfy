@@ -254,6 +254,101 @@ export async function fetchVideoInfo(link, { timeoutMs = 15000 } = {}) {
   };
 }
 
+// ── 评论区 ────────────────────────────────────────────────────────────────
+//
+// 记录的坑（2026-12-25 实测）：
+// · 老接口 `/x/v2/reply?ps=20` 免登录**固定只回 3 条**（带 nohot=1 也一样），
+//   这是「不登录读不到几个评论」的由来；要翻页必须用 wbi 签名的
+//   `/x/v2/reply/wbi/main`，一页 20 条，cursor 翻页，**全程不需要登录 Cookie**。
+// · 该接口的返回顺序是 B 站自己的「热度」排序，**不是点赞降序**（实测 2612 赞
+//   排在第 12 位、109 赞排在第 1 位），所以排序一律在本地重做。
+// · 只需 Referer + UA；不发 Cookie 也能过，领一份 buvid 指纹只为降低被 412 的概率。
+
+/** 2612 → "2612"，788264 → "78.8万"（评论区点赞数都很大，原样贴会很长）。 */
+export function formatLike(n) {
+  const v = Number(n) || 0;
+  if (v >= 100000000) return `${(v / 100000000).toFixed(1).replace(/\.0$/, '')}亿`;
+  if (v >= 10000) return `${(v / 10000).toFixed(1).replace(/\.0$/, '')}万`;
+  return String(v);
+}
+
+/** 评论洗成一行：去掉 [表情]、@某人、链接，压空白，截断。 */
+export function cleanComment(raw = '', maxChars = 60) {
+  const text = String(raw || '')
+    .replace(/\r/g, '')
+    .replace(/\[[^\[\]\s]{1,10}\]/g, '')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\bb23\.tv\/\S+/gi, ' ')
+    .replace(/@[\w\u4e00-\u9fa5·-]{1,20}/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const chars = Array.from(text);
+  if (!chars.length) return '';
+  return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : text;
+}
+
+/**
+ * 从接口原始列表里挑展示用的热评：按点赞降序，同赞看回复数。
+ * - 纯表情/纯 @人/太短的会被 cleanComment 洗成空串，直接丢掉（「水」评不上墙）。
+ * - minChars 默认 4，挡掉「依旧：」「wan♀」这种只有梗没有内容的。
+ * - 带图评论**保留文字**并记下 pics 数（图本身的 URL 不外发，只在文案里标「带图」）；
+ *   真正的纯图评论（没文字）文字洗成空，自然被过滤 —— 一行「（纯图）」没有信息量。
+ */
+export function pickHotComments(list = [], { show = 3, minLike = 1, minChars = 4, maxChars = 60 } = {}) {
+  const seen = new Set();
+  const picked = [];
+  for (const c of Array.isArray(list) ? list : []) {
+    const text = cleanComment(c?.content?.message, maxChars);
+    const like = Number(c?.like) || 0;
+    if (!text || like < minLike) continue;
+    if (Array.from(text).length < minChars) continue;
+    if (seen.has(text)) continue;
+    seen.add(text);
+    const pics = Array.isArray(c?.content?.pictures) ? c.content.pictures.length : 0;
+    picked.push({ uname: String(c?.member?.uname || '').trim(), like, rcount: Number(c?.rcount) || 0, top: !!c?.is_top, pics, text });
+  }
+  picked.sort((a, b) => b.like - a.like || b.rcount - a.rcount);
+  return picked.slice(0, Math.max(0, Number(show) || 0));
+}
+
+/**
+ * 取前 count 条热评（按 20 一页自动翻页，无需登录）。
+ *
+ * ⚠️ 这里**故意不带 Cookie**：实测（2026-12-25）带上 ensureFingerprint 领的
+ * buvid3/buvid4 游客指纹，同一个视频从「一页 20 条」直接降级成「只回 3 条」，
+ * 而且回的是另一批（更衣室那条 20 条那批是 109/630/495…，3 条那批是 325/234/0）。
+ * 不带 Cookie 反而 20 条齐全；只有撞上 412 风控时才补指纹重试。
+ * @returns {{ok:boolean, list:Array, error?:string}}
+ */
+export async function fetchHotComments(aid, { count = 20, timeoutMs = 10000, mode = 3 } = {}) {
+  const oid = Number(aid) || 0;
+  if (!oid) return { ok: false, error: '没有 aid，取不到评论', list: [] };
+  const want = Math.max(1, Math.min(100, Number(count) || 20));
+  const pages = Math.ceil(want / 20);
+  const out = [];
+  let offset = '';
+  for (let p = 0; p < pages; p++) {
+    const sign = () => wbiSign({
+      oid, type: 1, mode,
+      pagination_str: JSON.stringify({ offset }), plat: 1, web_location: 1315875
+    }, { timeoutMs });
+    let query = await sign();
+    if (!query) return { ok: false, error: '拿不到 wbi 签名密钥', list: out };
+    let r = await getJson(`${API}/x/v2/reply/wbi/main?${query}`, { timeoutMs });
+    if (!r.ok && (r.status === 412 || r.code === -412)) {
+      const cookie = await ensureFingerprint({ timeoutMs, force: true });
+      query = (await sign()) || query;
+      r = await getJson(`${API}/x/v2/reply/wbi/main?${query}`, { headers: cookie ? { Cookie: cookie } : {}, timeoutMs });
+    }
+    if (!r.ok) return { ok: false, error: `热评接口失败：${r.error}`, list: out };
+    const rep = Array.isArray(r.data?.replies) ? r.data.replies : [];
+    out.push(...rep);
+    offset = r.data?.cursor?.pagination_reply?.next_offset || '';
+    if (!offset || r.data?.cursor?.is_end || out.length >= want) break;
+  }
+  return { ok: true, list: out };
+}
+
 // ── 取流 ──────────────────────────────────────────────────────────────────
 
 const QN_LABEL = { 120: '4K', 116: '1080P60', 112: '1080P+', 80: '1080P', 74: '720P60', 64: '720P', 32: '480P', 16: '360P', 6: '240P' };
@@ -1041,7 +1136,7 @@ export function cleanDesc(raw = '') {
 }
 
 /** 拼一条人类可读的分享文案。 */
-export function shareCaption(info, { link = '' } = {}) {
+export function shareCaption(info, { link = '', comments = [] } = {}) {
   const bits = [];
   if (info?.title) bits.push(info.title);
   const meta = [];
@@ -1052,6 +1147,15 @@ export function shareCaption(info, { link = '' } = {}) {
   // 简介进文案：群友不用点开就知道视频在讲什么，机器人自己也能顺着这条话往下接。
   const desc = cleanDesc(info?.desc);
   if (desc) bits.push(`简介：${desc}`);
+  // 热评进文案：只放点赞数排前面的几条，带赞数让群友能自己核对，
+  // 比"评论区都在笑"这种没依据的转述可靠。
+  const hot = Array.isArray(comments) ? comments.filter((c) => c?.text) : [];
+  if (hot.length) {
+    bits.push('热评：');
+    // 「带图」只是提示这条原本配了图，图不下载不外发：群里看到的是原话，
+    // 不会因为丢图把"依旧："这种半句话当成人话（那是配图的梗）。
+    for (const c of hot) bits.push(`· ${c.text}（${formatLike(c.like)} 赞${Number(c.pics) > 0 ? '·带图' : ''}）`);
+  }
   const url = link || (info?.bvid ? `https://www.bilibili.com/video/${info.bvid}` : '');
   if (url) bits.push(url);
   return bits.join('\n');

@@ -1,5 +1,16 @@
 # 更新记录
 
+## 1.2.6 — 2026-12-23
+
+实机跑了一场（12-23 01:11–01:16，`group:2000000000`，开词「蓝澜咬他」），4 次注入只产出 2 轮正经发言，其中 1 轮还是重抽同一句。三条都从机制层修，注入词一个字没动（用户明确否掉「靠提示词加约束」这条路）。
+
+- **开关口令不再叫醒模型**：`onIncoming` 命中开词且是主人时，状态照写落盘后 `return { skip: true }`。宿主的语义是「消息照常入库，只是不叫醒模型」（`orchestrator.js:372-377`），0 token。原来那一轮模型会被叫醒，然后把「咬他」当成主人下的动作命令，整轮纠结「我咬你干啥」，还主动交代「主人让我咬」。
+- **开关口令从模型视野里抹掉**：新增 `maskSwitchPhrases()`，在 `onLlmMessages` 追加指令**之前**，把 `extraOpen` 里的自定义开词从本轮 messages 里整串删掉。只改送给模型的消息，不动存档、不动别的插件，下次运行重建提示词时自动重抹一遍。关闭词不抹——它不是祈使句，不会被当成动作执行，留着还解释了后面语气为什么松了。
+- **伪 at 标记补漏**：新增 `stripAtLeftover()`，剥掉裸 `[at]` / `[/at]` / `[at:xx]`。宿主 `mention-guard.js:87` 的正则只认 `[at:123]`（带号才接管并转成 `atUserId`），不带号的会原样发进群——实测最近 300 条里 4 条，全部是蓝澜自己发的、全落在毒蛇场次，别人 0 条。
+- **红线兜底原来从未生效（重要）**：旧 `onResponse` 里 `if (Array.isArray(message.tool_calls) && message.tool_calls.length) return;`，只要这轮调了工具就整段返回；而实机每一轮发送都走 `send_message`（每轮日志都有「正文未调用发送工具，进行第 1 次发送协议纠正（强制工具）」），红线扫的是一段根本发不出去的文字。改成 `rewriteSendTexts()`：有 send 工具就只改 `tool_calls[].function.arguments` 里的 `text/texts/messages/message`，没有才退回 `content`，避免正文和参数各替换一次变成两条。宿主 `callbackMessage` 白名单本来就允许改 `tool_calls`（`plugin-loader.js:45-70`），affinity 删 `[aff:xx]` 走的就是这条通路。
+- `internals` 新增 `maskSwitchPhrases` / `stripAtLeftover` / `rewriteSendTexts`，供 probe 直接打。
+- 回归：见下方实跑结果。
+
 ## 1.2.5 — 2026-12-10
 
 - **口令改成「只认固定口令」**：归一化（去 @段 / 媒体标签 / 标点空白）后整句必须等于某个口令，多一个字都不认。1.2.4 那套「只认真名前缀 + 否定词守卫」被整体撤掉——猜前缀这件事本身就是误判来源，不如不猜。原话：「强制要求执行固定口令就行了，口语化的内容判断大于口令就不接收」。

@@ -29,7 +29,7 @@ import { DATA_DIR } from '../../src/config.js';
 import {
   isBiliLink, pickBiliLink, pickBareVideoToken, resolveLink, fetchVideoInfo,
   getPlayUrl, downloadVideo, safeFileName, shareCaption, qualityLabel,
-  formatDuration, searchVideos
+  formatDuration, searchVideos, fetchHotComments, pickHotComments
 } from './bili-api.js';
 
 // ── 配置与依赖注入 ────────────────────────────────────────────────────────
@@ -220,6 +220,105 @@ function resolveMediaDir() {
   // 安装目录在 Program Files 下时通常不可写。
   const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
   return path.join(appRoot, 'data', 'bili-media');
+}
+
+/**
+ * 取展示用的热评（默认抓 20 条、本地按点赞降序取前 3）。
+ *
+ * 为什么顺序要在本地重排：`reply/wbi/main` 给的是 B 站「热度」序，不是点赞序
+ * （2026-12-25 实测：2612 赞的排第 12 条、109 赞的排第 1 条）。点赞数是群里
+ * 能一眼核对的硬指标，热度序解释不了，所以一律降序重排。
+ *
+ * 任何失败都吞掉 —— 评论拿不到不影响视频转发，只是文案少一段。
+ */
+async function hotCommentsFor(info) {
+  try {
+    const c = cfg() || {};
+    if (c.hotComments === false) return [];
+    const show = Number(c.commentShow);
+    const n = Number.isFinite(show) ? Math.max(0, Math.min(5, show)) : 3;
+    if (!n || !info?.aid) return [];
+    const want = Math.max(1, Math.min(100, Number(c.commentFetch) || 20));
+    const t0 = Date.now();
+    const r = await fetchHotComments(info.aid, { count: want });
+    if (!r.ok) {
+      log(`热评取失败（转发照常）：${r.error}`);
+      return [];
+    }
+    const picked = pickHotComments(r.list, { show: n });
+    log(`热评 ${Date.now() - t0}ms：抓到 ${r.list.length} 条，过滤后取 ${picked.length} 条`);
+    return picked;
+  } catch (e) {
+    log(`热评异常（转发照常）：${e?.message ?? e}`);
+    return [];
+  }
+}
+
+// ── 白名单外的"轻量预览" ───────────────────────────────────────────────────
+/**
+ * 名单外的人贴 B 站链接时，不下视频，只回一条「标题 / UP / 时长 / 简介 / 热评 / 链接」。
+ *
+ * 目的不是转发：视频本体仍然只有白名单里的人能指挥它下载。名单外只让它"读一下"，
+ * 群里就不会出现"机器人对着卡片装没看见"的情况；代价只有一次元信息 + 一次评论请求，
+ * 零 token（全程不走模型），文案由它自己发出来，进上下文也只是几十个字。
+ *
+ * 两个闸防止被刷屏：同一个人同一个群 60 秒内只回一次；同一个视频同一个群 10 分钟内不重复回。
+ * 这两条是必需的——名单外一旦回话，任何人连发十条链接就能让它连回十条。
+ */
+const LIGHT_SENDER_GAP_MS = 60 * 1000;
+const LIGHT_SAME_VIDEO_GAP_MS = 10 * 60 * 1000;
+const lightSenderAt = new Map();
+const lightVideoAt = new Map();
+
+function lightPreviewOn() {
+  const v = cfg().lightForOthers;
+  if (v === undefined || v === null || v === '') return true;   // 默认开
+  if (typeof v === 'boolean') return v;
+  return !/^(false|0|off|no|关|不)$/i.test(String(v).trim());
+}
+
+/** 只在内存里记，重启即清空：这两个闸是防刷屏，不是审计，没必要落盘。 */
+function lightThrottled(chatKey, uin, videoKey) {
+  const now = Date.now();
+  const sk = `${chatKey}|${uin || '-'}`;
+  if (now - (lightSenderAt.get(sk) || 0) < LIGHT_SENDER_GAP_MS) return true;
+  const vk = `${chatKey}|${videoKey || '-'}`;
+  if (videoKey && now - (lightVideoAt.get(vk) || 0) < LIGHT_SAME_VIDEO_GAP_MS) return true;
+  lightSenderAt.set(sk, now);
+  if (videoKey) lightVideoAt.set(vk, now);
+  if (lightSenderAt.size > 400) {
+    for (const [k, t] of lightSenderAt) if (now - t > LIGHT_SENDER_GAP_MS * 10) lightSenderAt.delete(k);
+  }
+  if (lightVideoAt.size > 400) {
+    for (const [k, t] of lightVideoAt) if (now - t > LIGHT_SAME_VIDEO_GAP_MS * 6) lightVideoAt.delete(k);
+  }
+  return false;
+}
+
+/**
+ * 名单外链接的只读版本。返回 { ok:true, text } 交给内核发；
+ * { throttled:true } 表示被上面两个闸挡了，按跳过处理（不刷屏也不报错）。
+ */
+async function lightPreview(rawUrl, { chatKey = '', uin = '' } = {}) {
+  const link = pickBiliLink(rawUrl) || pickBareVideoToken(rawUrl) || String(rawUrl || '').trim();
+  if (!link) return { skip: true };
+
+  const videoKey = (link.match(/BV[0-9A-Za-z]{10}/) || [])[0] || link;
+  if (lightThrottled(chatKey, uin, videoKey)) return { throttled: true };
+
+  const resolved = await resolveLink(link);
+  if (resolved.error) return { ok: false, friendly: '这个 B 站链接我打不开，可能被删了或者失效了' };
+  if (resolved.kind === 'unknown') return { skip: true };
+
+  const t0 = Date.now();
+  const info = await fetchVideoInfo(resolved);
+  if (!info.ok) return { ok: false, friendly: '视频信息拉不到，可能已删除或需要登录' };
+
+  const pageUrl = info.bvid ? `https://www.bilibili.com/video/${info.bvid}${info.page > 1 ? `?p=${info.page}` : ''}` : link;
+  const caption = shareCaption(info, { link: pageUrl, comments: await hotCommentsFor(info) });
+  const text = `${caption}\n（这条只报了名字和评论；视频本体只转白名单里的人贴的）`;
+  log(`白名单外 ${uin || '未知'} 的链接，只回名字和热评：《${info.title}》（${Date.now() - t0}ms）`);
+  return { ok: true, text, title: info.title, url: pageUrl, bvid: info.bvid };
 }
 
 /**
@@ -424,7 +523,7 @@ export async function shareBiliVideo({ url, chatKey, sender = null, onebot = nul
   if (!info.ok) return { ok: false, error: info.error, friendly: '视频信息拉不到，可能已删除或需要登录' };
 
   const pageUrl = info.bvid ? `https://www.bilibili.com/video/${info.bvid}${info.page > 1 ? `?p=${info.page}` : ''}` : link;
-  const caption = shareCaption(info, { link: pageUrl });
+  const caption = shareCaption(info, { link: pageUrl, comments: await hotCommentsFor(info) });
   const long = longDuration(info);
   if (long) {
     await sendVideoWithCaption({
@@ -522,7 +621,7 @@ async function prepareVideo(rawUrl) {
   if (!info.ok) return { ok: false, error: info.error, friendly: '视频信息拉不到，可能已删除或需要登录' };
 
   const pageUrl = info.bvid ? `https://www.bilibili.com/video/${info.bvid}${info.page > 1 ? `?p=${info.page}` : ''}` : link;
-  const caption = shareCaption(info, { link: pageUrl });
+  const caption = shareCaption(info, { link: pageUrl, comments: await hotCommentsFor(info) });
   const long = longDuration(info);
   if (long) {
     return { ok: true, degraded: true, reason: 'too-long', title: info.title, url: pageUrl,
@@ -672,12 +771,29 @@ function reportProgress(chatKey, startedAt, stage, done = false) {
 }
 
 async function claimFor05({ chatKey, text, signal, entry } = {}) {
-  if (!senderAllowed({ entry }, { strict: true })) {
-    log(`链接来自白名单外的 ${senderIdOf({ entry }) || '未知发送者'}，跳过转发`);
-    return { status: 'skip' };
-  }
+  const who = senderIdOf({ entry }) || '';
   const body = String(text || '');
-  if (!/https?:\/\/(?:www\.)?(?:bilibili\.com|b23\.tv|bili2233\.cn)\//i.test(body)) return { status: 'skip' };
+  const linkRe = /https?:\/\/(?:www\.)?(?:bilibili\.com|b23\.tv|bili2233\.cn)\//i;
+  if (!senderAllowed({ entry }, { strict: true })) {
+    const url = (body.match(/https?:\/\/(?:www\.)?(?:bilibili\.com|b23\.tv|bili2233\.cn)\/[^\s"'<>]+/i) || [])[0];
+    // 名单外：不下视频，但把名字 / 简介 / 热评报出来。群里看到的是"它读懂了这张卡片"，
+    // 而不是对着卡片装作没看见；视频本体仍然只有白名单能指挥它下载。
+    if (!lightPreviewOn() || !url) {
+      log(`链接来自白名单外的 ${who || '未知发送者'}，跳过转发`);
+      return { status: 'skip' };
+    }
+    const lp = await lightPreview(url, { chatKey, uin: who });
+    if (lp.throttled) {
+      log(`白名单外 ${who || '未知发送者'} 60 秒内重复贴链接或其同视频 10 分钟内已报过，跳过`);
+      return { status: 'skip' };
+    }
+    if (!lp.ok) {
+      if (lp.skip) return { status: 'skip' };
+      return { segments: [{ type: 'text', text: `${lp.friendly || '这个 B 站视频我没读到'} ${url}` }] };
+    }
+    return { segments: [{ type: 'text', text: lp.text }] };
+  }
+  if (!linkRe.test(body)) return { status: 'skip' };
   const url = (body.match(/https?:\/\/(?:www\.)?(?:bilibili\.com|b23\.tv|bili2233\.cn)\/[^\s"'<>]+/i) || [])[0];
   if (!url) return { status: 'skip' };
 
@@ -746,6 +862,7 @@ export const providers = {
     const { url, sender, onebot, kind, chatId, text } = payload;
     if (!isBiliLink(url)) return { skip: true };   // 不是 B 站 → 让抖音之类的插件去认领
     if (!senderAllowed(payload)) {
+      // 0.4 契约里没有"认领了但只发文字"的干净出口，轻量预览只做在 0.5 那条路上
       log(`链接来自白名单外的 ${senderIdOf(payload) || '未知发送者'}，跳过转发`);
       return { skip: true };
     }
@@ -804,9 +921,12 @@ export const internals = {
   shareBiliVideo,
   senderAllowed,
   senderIdOf,
+  lightPreview,
+  lightPreviewOn,
   prepareVideo,
   resolveMediaDir,
   longDuration,
   pruneOldFiles,
-  replyIdFromText
+  replyIdFromText,
+  hotCommentsFor
 };

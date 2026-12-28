@@ -385,7 +385,7 @@ export function chatMembers(chatKey) {
 /** 会话级的待办标记（整理排队 / 上次整理时间）。patch 为空时**不创建**会话条目。 */
 export function chatFlags(chatKey, patch = null) {
   const chat = chatState(chatKey, { create: !!patch });
-  if (!chat) return { lastConsolidatedAt: 0, pendingConsolidateAt: 0, lastAutoExtractAt: 0, lastRosterAt: 0, pendingPrune: [], deepScan: null };
+  if (!chat) return { lastConsolidatedAt: 0, pendingConsolidateAt: 0, lastAutoExtractAt: 0, lastRosterAt: 0, lastSelfRefreshAt: 0, pendingPrune: [], deepScan: null };
   if (patch) {
     Object.assign(chat, patch);
     save();
@@ -397,6 +397,8 @@ export function chatFlags(chatKey, patch = null) {
     pendingConsolidateAt: Number(chat.pendingConsolidateAt) || 0,
     lastAutoExtractAt: Number(chat.lastAutoExtractAt) || 0,
     lastRosterAt: Number(chat.lastRosterAt) || 0,
+    // 2.17.8：自号记忆自动刷新的时间戳。漏了这一行就等于没有节流（每次都判"从没刷过"）。
+    lastSelfRefreshAt: Number(chat.lastSelfRefreshAt) || 0,
     pendingPrune: (chat.pendingPrune || []).map((p) => ({ ...p })),
     // 全量深扫的断点：{ cursor(最后处理到的消息 ts), total, updatedAt, doneAt }
     deepScan: chat.deepScan && typeof chat.deepScan === 'object' ? { ...chat.deepScan } : null

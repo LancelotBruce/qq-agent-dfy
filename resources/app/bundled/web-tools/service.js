@@ -133,14 +133,43 @@ function parseBaiduImages(html, limit) {
   return collector.result;
 }
 
+// 2026-12-22：百度图搜的 HTML 结果页已解析不出图（中文 query 恒 empty，只能落到 Bing 的
+// 无关结果上）。百度自己的 acjson 接口仍可用，且中文专名召回明显更准，优先走它。
+function parseBaiduAcjson(text, limit) {
+  const collector = imageCollector(limit);
+  let rows = [];
+  try {
+    const data = JSON.parse(String(text));
+    rows = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.list) ? data.list : []);
+  } catch { return collector.result; }
+  for (const item of rows) {
+    if (!item || typeof item !== 'object') continue;
+    const url = item.middleURL || item.thumbURL || item.hoverURL || item.objURL;
+    if (!url) continue;
+    const extra = {};
+    const title = String(item.fromPageTitle || item.fromPageTitleEnc || '').replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').trim();
+    if (title) extra.title = title.slice(0, 120);
+    // fromURL 常是百度的加密跳转串（ippr_z2C…），对模型没信息量，只留真正的来源页。
+    if (item.fromURL && /^https?:\/\//i.test(String(item.fromURL))) extra.from = String(item.fromURL);
+    if (collector.add({ ...extra, url: decodeImageValue(url) })) return collector.result;
+  }
+  return collector.result;
+}
+
 function parseBingImages(html, baseUrl, limit) {
   const collector = imageCollector(limit);
   for (const match of String(html).matchAll(/\bm\s*=\s*(["'])([\s\S]*?)\1/gi)) {
     const raw = String(match[2]).replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&#39;/g, "'");
-    let value;
-    try { const data = JSON.parse(raw); value = data.murl || data.mediaurl; }
-    catch { value = raw.match(/"murl"\s*:\s*"([^"]+)"/)?.[1]; }
-    if (value && collector.add({ url: decodeImageValue(value) })) return collector.result;
+    let value, extra = {};
+    try {
+      const data = JSON.parse(raw);
+      value = data.murl || data.mediaurl;
+      // 2026-12-22：只回 URL 时模型无法判断相关性，只能凭域名猜（会误判"图都不对"）。
+      // Bing 的 m 属性里本就带标题 t 与来源页 purl，一并向模型提供文字依据。
+      if (data.t) extra.title = String(data.t).slice(0, 120);
+      if (data.purl) extra.from = String(data.purl);
+    } catch { value = raw.match(/"murl"\s*:\s*"([^"]+)"/)?.[1]; }
+    if (value && collector.add({ ...extra, url: decodeImageValue(value) })) return collector.result;
   }
   // Preserve the current standalone murl path as well as old m-attribute JSON.
   for (const match of String(html).matchAll(/"murl"\s*:\s*"((?:\\.|[^"\\])*)"/g)) {
@@ -173,9 +202,16 @@ export function createImageSearch({ cfg, http } = {}) {
     const network = { browseLocked: lock.enabled === true, allowedHosts: lock.hosts ?? [], allowPrivate: current.security?.allowPrivateImageHosts === true, maxBytes: 3 * 1024 * 1024, signal };
     const baidu = new URL('https://image.baidu.com/search/index');
     baidu.searchParams.set('tn', 'baiduimage'); baidu.searchParams.set('word', q);
+    const baiduJson = new URL('https://image.baidu.com/search/acjson');
+    baiduJson.searchParams.set('tn', 'resultjson_com');
+    baiduJson.searchParams.set('ipn', 'rj');
+    baiduJson.searchParams.set('word', q);
+    baiduJson.searchParams.set('pn', '0');
+    baiduJson.searchParams.set('rn', String(count));
     const bing = new URL(current.webSearch?.searchUrl || 'https://cn.bing.com/search');
     bing.pathname = '/images/search'; bing.searchParams.set('q', q);
     const sources = [], attempts = [
+      { name: 'Baidu', url: baiduJson, parse: parseBaiduAcjson },
       { name: 'Baidu', url: baidu, parse: parseBaiduImages },
       { name: 'Bing', url: bing, parse: (html, limit2) => parseBingImages(html, bing.toString(), limit2) },
     ];

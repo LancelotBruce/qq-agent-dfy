@@ -117,7 +117,9 @@ const TOOL_RESULT_MAX_CHARS = 200;
 const TOOL_RESULT_MAX_CHARS_WIDE = 2500;
 // 这些工具的结果截断后模型会重调，反而更贵，放宽到 2500 字。
 // web_fetch 抓取上限 2 万字，只回灌 200 字等于白抓，2026-12-13 并入放宽名单。
-const TOOL_RESULT_WIDE_TOOLS = new Set(['web_search', 'web_fetch', 'read_file', 'read_video', 'get_message_detail']);
+// search_images 一次 6 条就是 500–1000 字，砍到 200 只剩前 1–2 个 URL（常是无关图），
+// 模型据此判定"图都不对"并反复重搜，2026-12-22 并入放宽名单。
+const TOOL_RESULT_WIDE_TOOLS = new Set(['web_search', 'web_fetch', 'search_images', 'read_file', 'read_video', 'get_message_detail']);
 // 观测计数（2026-12-10）：裁剪是否真的发生过、省了多少，此前无从判断。
 // 进程级、重启归零，与 hookDegradeStats 同语义；calls 计所有进入函数的结果条数，
 // clipped 只计真的超过上限的；savedChars 是「原文长度 − 回灌正文长度」的毛值，

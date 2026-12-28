@@ -7,7 +7,7 @@
 - 对外提供只读能力 `affinity.read(chatKey, uids)`：给定会话与 QQ 号列表，返回每个人的 `{ userId, name, score, level, title, known }`。供其它插件（首个消费者是 dfy-state 0.5.0 的「按对面的人微调心情」）按人取用。
 - 只读约束写死在能力里：不写库、不落盘、不发消息、不发网络请求；查不到会话或人时返回 `known:false` 的占位而不是抛错，调用方不必为「对方没装/没记录」写特例。
 - `capabilities` 从 `[]` 改为 `["affinity.read"]`，新版本号 1.7.5。自定义能力名不经过宿主 `METHODS` 白名单，因此调用方不需要额外声明 `data.sessions.read`——权限门禁由本插件内部（`ensureLoaded` + 自己权限）兜住。
-- 修 `accumulate` 里的 `store.recent(chatKey, { limit })`：第二个参数是数字，传对象会静默退化成 `slice(-NaN)`=`slice(0)`，等于每轮都在扫全史（`group:636383189` 有 21608 条）。改为 `store.recent(chatKey, limit)` 后只扫最近的 `scanLimit` 条。
+- 修 `accumulate` 里的 `store.recent(chatKey, { limit })`：第二个参数是数字，传对象会静默退化成 `slice(-NaN)`=`slice(0)`，等于每轮都在扫全史（`group:2000000000` 有 21608 条）。改为 `store.recent(chatKey, limit)` 后只扫最近的 `scanLimit` 条。
 
 ## 1.7.4 · 2026-12-05
 

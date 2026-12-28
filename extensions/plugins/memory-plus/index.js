@@ -177,6 +177,17 @@ function objectSuspectOf(content, uid, pdir) {
 }
 
 /**
+ * 2.17.3 身份键守卫：档案主键只能是真人 QQ 号。
+ * 昵称会改、会撞名，所以昵称只能当别名；反过来这三个 key 根本不是人，
+ * 一旦进档案就会把某个群的流水写进所有人共用的那一份里。
+ */
+const PSEUDO_UIDS = new Set(['1000000000', '1000000001', '0']);
+const isPseudoKey = (raw) => {
+  const s = String(raw ?? '').trim();
+  return !s || /^_n_/.test(s) || PSEUDO_UIDS.has(s);
+};
+
+/**
  * 把一条短期观察写进「按人」的档案原料池（跨群共用）。
  * 任何写短期的地方都该顺手调一次：这样一个人无论在哪个群被记到，档案里都有同一份。
  * 失败只记日志，绝不影响主写入。
@@ -186,6 +197,15 @@ function mirrorPersonShort(chatKey, userId, item, opts = {}) {
     const uid = String(userId || '').replace(/\D/g, '');
     const content = String(item?.content ?? opts.content ?? '').trim();
     if (!uid || !content) return null;
+    // 2.17.3 身份键守卫：档案只用「真人 QQ 号」当主键。
+    // 下面这些不是人，混进来就会把一个群的流水写到所有人共用的档案里：
+    //   _n_群事件 —— 多个群共用一个假 key（会话层保留，档案层不写）
+    //   1000000000 —— ownerQq 回落占位号
+    //   1000000001 —— 提取链里给机器人正文用的占位号
+    if (isPseudoKey(userId) || PSEUDO_UIDS.has(uid)) {
+      verbose(`身份键守卫：${String(userId)} 不是真人 QQ 号，不写档案`);
+      return null;
+    }
     const c = cfg();
     if (c.profileMode === false) return null;
     const pdir = profileDirResolved(c);
@@ -334,7 +354,7 @@ function verbose(...args) { if (cfg().verbose) log(...args); }
 function ownerId() { return String(cfg().ownerQq || '').replace(/\D/g, ''); }
 
 // ── 其他机器人（2026-12-10 双 Bot 隔离）──────────────────────────────
-// 群里另一台机的机器人（默认占位 1000000000）说的话可以随便在前台聊，
+// 群里另一台机的机器人（默认占位 1000000000，本机改成自己那台的号）说的话可以随便在前台聊，
 // 但绝不入档：① 扫描存档时不把它的发言当候选；② 不许拿它的话当某个成员的原话出处。
 // 两条闸门一关，"删了记忆十分钟后又从存档复活"这条链就断了。
 const BOT_UIN_DEFAULT = '1000000000';
@@ -991,6 +1011,11 @@ function registerTools(api) {
     },
     async execute(ctx, args) {
       const chatKey = String(ctx?.chatKey || '');
+      // 2.17.12：面板整理 / 自动整理正在跑时，模型再调一次工具会并发跑两轮同一批人的整理
+      // （双倍 token + 同时写同一批档案）。这里和面板那个入口对齐，直接挡回。
+      if (job && !job.done) {
+        return { content: `已经有整理任务在跑（${job.chatKey}，第 ${job.step}/${job.total || '?'} 步），等它跑完再整理`, isError: true };
+      }
       progressBegin(chatKey, '工具触发整理');
       try {
         const r = await consolidateChat(ctx, {
@@ -1401,6 +1426,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
 
   const longMembers = safeMembers(ctx);
   const ids = new Set([...longMembers.map((m) => String(m.userId)), ...Object.keys(chatMembers(chatKey))]
+    .filter((uid) => !isPseudoKey(uid))   // 2.17.3：假 key 不做逐人整理
     .filter((uid) => !onlyOn || onlyOn.has(String(uid))));
 
   // ④ 从聊天记录里提取（先做，提取出来的会被后面的标签/晋升一起考虑）
@@ -1438,13 +1464,43 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
       }
     }
     if (!ex2.items.length && ex2.note) result.diagnostics.push(ex2.note);
+    // 2.17.12：这一轮回看已经覆盖了「自动提取」要看的同一段聊天记录（整理按 3 天窗口，
+    // 比自动提取的 120 条更宽），所以把自动提取的计时一起推到现在 —— 否则整理完 3 小时内
+    // 自动提取还会拿同一批消息再花一次模型调用，纯重复。
+    if (!ex2.error && !ex2.skipped) {
+      try { chatFlags(chatKey, { lastAutoExtractAt: now }); } catch (error3) { verbose(`推自动提取计时失败：${error3?.message ?? error3}`); }
+    }
   }
 
   // ② ③ 逐人压缩标签 + 判定晋升
+  // 2.17.5：自号没有"别人提到她"的素材（她自己的消息在提取链里被 self 过滤），
+  // 但她的发言本身就是素材；只要她在本会话说过话，就把她排进候选人，素材用自己的原话。
+  const selfPool = new Map();
+  const samplesFor = (ck) => {
+    const k = String(ck || '');
+    if (!selfPool.has(k)) selfPool.set(k, recentSelfSamples(k));
+    return selfPool.get(k);
+  };
+  for (const su of selfUinsOf(c)) {
+    if (onlyOn && !onlyOn.has(su)) continue;
+    if (samplesFor(chatKey).length) ids.add(su);
+  }
+  // 自号在各群的昵称可能是别名或号码：统一用人物档案的正式名，别让"名字"变成号码或旧昵称。
+  const selfName = new Map();
+  for (const su of selfUinsOf(c)) {
+    try { selfName.set(su, (readProfile(pdir, su) || {}).name || ''); } catch { selfName.set(su, ''); }
+  }
+  const nameFor = (uid, entry, long) => {
+    const self = isSelfUin(uid, c) ? (selfName.get(String(uid)) || '') : '';
+    if (self) return self;
+    const n = String(entry?.name || long?.name || '').trim();
+    return /^\d+$/.test(n) ? (self || String(uid)) : (n || String(uid));
+  };
   const pending = [...ids].filter((uid) => {
     const long = longMembers.find((m) => String(m.userId) === String(uid));
     const entry = chatMembers(chatKey)[uid];
-    return (long?.impressions?.length || 0) + ((entry?.short || []).length) > 0;
+    if ((long?.impressions?.length || 0) + ((entry?.short || []).length) > 0) return true;
+    return isSelfUin(uid, c) && samplesFor(chatKey).length > 0;
   });
   let tagCount = 0;
   let i = 0;
@@ -1452,7 +1508,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
   let sweptPromotes = 0; // 规则兜底晋升，一次整理最多 2 条
   for (const uid of pending) {
     i += 1;
-    step('members', `整理第 ${i}/${pending.length} 个人`, i, pending.length, { who: (chatMembers(chatKey)[uid] || {}).name || String(uid) });
+    step('members', `整理第 ${i}/${pending.length} 个人`, i, pending.length, { who: nameFor(uid, chatMembers(chatKey)[uid], null) });
     try {
       const long = longMembers.find((m) => String(m.userId) === String(uid));
       const entry = chatMembers(chatKey)[uid] || { short: [], labels: [] };
@@ -1463,10 +1519,13 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
       let traits = [];
       let judgeFailed = false;
       if (judge) {
+        // 2.17.5：她自己就是素材源——把她最近的原话喂进去，否则她的档案永远只有"别人提到她"的那点碎屑。
+        const selfSamples = isSelfUin(uid, c) ? samplesFor(chatKey) : [];
         const judged = await judgeMember({
-          name: entry.name || long?.name || uid,
+          name: nameFor(uid, entry, long),
           long: long?.impressions || [],
           shorts,
+          samples: selfSamples,
           maxTags: Math.max(1, Number(c.labelsPerMember) || 6),
           settings: c
         });
@@ -1501,7 +1560,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
         if (tags.length && !judgeFailed) {
           setLabels(chatKey, uid, tags, { sourceIds: shorts.map((s) => s.id) });
           // 档案层同步标签（同义合并、上限 12，跨会话累加）
-          try { setProfileTags(pdir, uid, chatKey, tags, { name: entry.name || long?.name || '' }); }
+          try { setProfileTags(pdir, uid, chatKey, tags, { name: nameFor(uid, entry, long) }); }
           catch (error2) { verbose(`档案标签写入失败：${error2?.message ?? error2}`); }
           tagCount += tags.length;
           counters.tags = tagCount;
@@ -1510,17 +1569,12 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
         if (!judgeFailed && traits.length) {
           for (const tr of traits) {
             try {
-              addTrait(pdir, uid, chatKey, {
-                text: tr.text,
-                dim: tr.dim || '性格',
-                confidence: Number(tr.confidence) || 80,
-                name: entry.name || long?.name || ''
-              });
-              result.traits.push({ userId: uid, name: entry.name || long?.name || uid, text: tr.text, confidence: tr.confidence });
+              traitAddDeduped(pdir, uid, chatKey, tr, nameFor(uid, entry, long));
+              result.traits.push({ userId: uid, name: nameFor(uid, entry, long), text: tr.text, confidence: tr.confidence });
             } catch (error2) { verbose(`性格画像写入失败：${error2?.message ?? error2}`); }
           }
         }
-        result.labels.push({ userId: uid, name: entry.name || long?.name || uid, tags: judgeFailed ? [] : tags });
+        result.labels.push({ userId: uid, name: nameFor(uid, entry, long), tags: judgeFailed ? [] : tags });
       }
       for (const p of promotes) {
         const s = shorts.find((x) => x.id === String(p.shortId));
@@ -1540,7 +1594,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
               kind: s.kind === 'appointment' ? 'appointment' : (KINDS.includes(s.kind) ? s.kind : 'general'),
               confidence: Math.max(70, Number(p.confidence) || 0),
               source: 'consolidate',
-              name: entry.name || long?.name || '',
+              name: nameFor(uid, entry, long),
               longCap: longCapOf(c),
               shortTtlDays: Number(c.shortTtlDays) || 60
             });
@@ -1565,7 +1619,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
         }
         result.promotions.push({
           userId: uid,
-          name: entry.name || long?.name || uid,
+          name: nameFor(uid, entry, long),
           shortId: s.id,
           content: body,
           hits,
@@ -1595,7 +1649,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
               kind,
               confidence: 72,
               source: 'rule-sweep',
-              name: entry.name || long?.name || '',
+              name: nameFor(uid, entry, long),
               longCap: longCapOf(c),
               shortTtlDays: Number(c.shortTtlDays) || 60
             });
@@ -1612,7 +1666,7 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
             promoteShortItem(chatKey, uid, s.id, { reason: `规则达标（命中 ${hitsN} 次、跨 ${daysN} 天）`, by: 'rule' });
             result.promotions.push({
               userId: uid,
-              name: entry.name || long?.name || uid,
+              name: nameFor(uid, entry, long),
               shortId: s.id,
               content: body,
               hits: hitsN,
@@ -1633,8 +1687,10 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
 
   // ⑤ 交叉验证：把本会话多个人的记忆放在一起核对（矛盾 / 归属错 / 重复 / 单向关系）。
   //    只出报告写到 <会话>/_交叉验证.json，绝不自动改记忆 —— 误判一次就会删掉真记忆。
+  //    2.17.13：只整理某一个人时跳过 —— 交叉验证是全员维度的事，跟"只看这一个人"无关，
+  //    留着就是白花一次模型调用，而且会把别的会话成员的报告顺手刷新掉。
   let cross = { issues: [] };
-  if (apply && c.crossCheckEnabled !== false) {
+  if (apply && c.crossCheckEnabled !== false && !onlyOn) {
     step('crosscheck', '交叉验证多人记忆', 0, 1);
     cross = await crossCheck(chatKey, { settings: c, longMembers: safeMembers(ctx), apply });
     if (cross.error) result.diagnostics.push(`交叉验证失败：${cross.error}`);
@@ -1644,8 +1700,12 @@ async function consolidateChat(ctx, { extract = null, judge = true, apply = true
   if (apply) {
     step('finalize', '补全记忆条目的主语', 0, 0);
     result.subjectFixed = fixShortSubjects(chatKey);
-    setLastConsolidated(chatKey, now);
-    lastConsolidatedAny = Math.max(lastConsolidatedAny, Number(now) || Date.now());
+    // 2.17.13：只整理某一个人（面板「整理他」）不算"这个会话整理过了" ——
+    // 否则自动整理会被这个时间戳挡住，整群 12 小时不再跑一轮。
+    if (!onlyOn) {
+      setLastConsolidated(chatKey, now);
+      lastConsolidatedAny = Math.max(lastConsolidatedAny, Number(now) || Date.now());
+    }
     chatFlags(chatKey, { pendingConsolidateAt: 0 });
   }
 
@@ -1778,12 +1838,15 @@ function sleep(ms) {
  * 让模型把某人的记忆压成标签 + 判晋升。
  * 返回 {tags, promote, raw, error}：**永远不抛错**，失败也把原因带回去（否则界面只会"点了没反应"）。
  */
-async function judgeMember({ name, long = [], shorts = [], maxTags = 6, settings = {} }) {
+async function judgeMember({ name, long = [], shorts = [], samples = [], maxTags = 6, settings = {} }) {
   const longLines = long.slice(0, 20).map((e) => `- ${trimText(e.content, 300)}`).join('\n');
   const shortLines = shorts.slice(0, 20)
     .map((s) => `- [id=${s.id} 提及×${Math.max(0, Number(s.hits) || 0)} 跨${distinctHitDays(s)}天 ${kindLabel(s.kind)}] ${trimText(s.content, 300)}`)
     .join('\n');
-  if (!longLines && !shortLines) return { tags: [], promote: [], traits: [], raw: '', error: '' };
+  // 2.17.5：机器人自己的号靠自己的发言被总结（别人的素材是别人说的她，她的素材是她自己说的）。
+  const sampleLines = (Array.isArray(samples) ? samples : []).slice(0, 30)
+    .map((t) => `- ${trimText(t, 120)}`).join('\n');
+  if (!longLines && !shortLines && !sampleLines) return { tags: [], promote: [], traits: [], raw: '', error: '' };
   const messages = [
     {
       role: 'system',
@@ -1797,25 +1860,45 @@ async function judgeMember({ name, long = [], shorts = [], maxTags = 6, settings
       content: `关于「${name}」现有记忆：\n`
         + `【长期（已确认、稳定）】\n${longLines || '（暂无）'}\n`
         + `【短期（临时观察，带提及次数和跨天数）】\n${shortLines || '（暂无）'}\n\n`
+        + (sampleLines
+          ? `【她自己最近在群里的原话（只用来总结她的说话风格、口癖、习惯、关注点；这些是她"怎么说话"，不是生活事实）】\n${sampleLines}\n\n`
+          : '')
         + `请输出 JSON：\n`
         + `1) tags：不超过 ${maxTags} 个"刻板印象"式短标签（每个 2~6 个汉字，如"嘴硬""夜猫子""爱发图"），用于让人一眼抓住这个人；不要整句、不要标点。\n`
         + `2) promote：从上面的短期记忆里挑出**确实已经稳定**的（至少在 3 个不同天出现、与长期记忆一致、是稳定特征/真实约定，而不是一时的话题或情绪），`
         + `最多 3 条。confidence 是你对"它就是稳定特征"的把握（0~100）。拿不准就不要放进 promote。\n`
         + `3) traits：总结这个人的性格，最多 2 条，每条 15~40 字，写稳定的性格/说话风格/处事方式，不写具体事件、不写评价性辱骂、不写"可能/也许"。`
-        + `必须有多条长期或短期记忆互相支撑，只有一条一次性观察就留空数组；dim 取 人格/性格/偏好/关系/身份 之一，confidence 低于 80 的不要输出。\n`
+        + `必须有多条长期或短期记忆互相支撑${sampleLines ? '，或由她的原话反复体现' : ''}，只有一条一次性观察就留空数组；dim 取 人格/性格/偏好/关系/身份 之一，confidence 低于 80 的不要输出。\n`
         + `4) tags 只写中性描述，不要写成评价性判断（"和事佬""很可爱"这类不要）。\n`
         + `5) promote 只收客观、可复现的特征；带推测、动机猜测、评价色彩的一律不晋升。\n`
         + `注意：短期记忆里带〔约定〕性质的（说好/答应/待提醒）如果不同天次数够、内容具体，优先考虑晋升。`
     }
   ];
-  const r = await askModel({ messages, temperature: 0.1, maxTokens: 1200, chatKey: '', settings });
+  const r = await askModel({ messages, temperature: 0.1, maxTokens: 2200, chatKey: '', settings });
   if (!r.ok) {
     const limited = !!r.rateLimited || /429|rate.?limit|rps|tpm|rpm/i.test(String(r.error || ''));
     return { tags: [], promote: [], traits: [], raw: '', error: `模型调用失败：${r.error}`, rateLimited: limited, configError: !!r.configError };
   }
-  const parsed = extractJson(r.text);
+  let text = r.text;
+  let parsed = extractJson(text);
   if (!parsed) {
-    return { tags: [], promote: [], traits: [], raw: trimText(r.text, 300), error: `模型输出不是合法 JSON（原文：${trimText(r.text, 120) || '(空)'}）` };
+    // 2.17.1：逐人整理时模型爱在 reason 里长篇解释，输出被 maxTokens 截断 → JSON 半截整人作废。
+    // 失败才补一次"只要 JSON"的复核（平时不多花调用），仍失败才放弃这个人。
+    const fix = await askModel({
+      messages: [...messages,
+        { role: 'assistant', content: trimText(r.text, 1800) || '（空）' },
+        { role: 'user', content: `上面的输出不是合法 JSON（可能被长度截断）。请只输出一个完整的 JSON 对象，不要解释文字、不要代码块；tags 不超过 ${maxTags} 个，promote 不超过 3 条且每条 reason 不超过 20 字，traits 不超过 2 条。` }
+      ],
+      temperature: 0, maxTokens: 2200, chatKey: '', settings
+    });
+    if (fix.ok) {
+      const again = extractJson(fix.text);
+      if (again) { parsed = again; text = fix.text; }
+      else text = fix.text || text;
+    }
+  }
+  if (!parsed) {
+    return { tags: [], promote: [], traits: [], raw: trimText(text, 300), error: `模型输出不是合法 JSON（原文：${trimText(text, 120) || '(空)'}）` };
   }
   const tagCorpus = [...long.map((e) => e.content), ...shorts.map((x) => x.content)].join(' ');
   const tags = cleanTags(pickTags(parsed), maxTags).filter((t) => {
@@ -1842,7 +1925,7 @@ async function judgeMember({ name, long = [], shorts = [], maxTags = 6, settings
     .filter((t) => t.text.length >= 8 && t.confidence >= 80)
     .slice(0, 2);
   const error = tags.length ? '' : `模型没给出可用标签（原始返回：${trimText(JSON.stringify(parsed), 160)}）`;
-  return { tags, promote, traits, raw: trimText(r.text, 300), error };
+  return { tags, promote, traits, raw: trimText(text, 300), error };
 }
 
 
@@ -2049,6 +2132,68 @@ function pickByQuota(raw, total = 10, factCap = 8, otherCap = 2) {
 }
 
 /** 回看聊天记录，让模型挑出值得记住的稳定信息。返回 {items, error, note}。 */
+/**
+ * 2.17.4 主语标签：默认就是昵称；只有「同群有另一个号也叫这个名」时才补 `#后4位`。
+ * 为什么不干脆一律用后 4 位：135 个人时后 4 位还没撞，按生日问题算 300 人左右几乎必撞一组，
+ * 而昵称给人和模型都更好读。所以尾数只当消歧后缀，主键永远是完整 QQ 号。
+ */
+function whoTag(chatKey, uid, name) {
+  // 昵称里常混零宽字符（本机就有带零宽字符的昵称、纯不可见名），写进记忆就是乱码主语，先洗掉。
+  const clean = String(name || '').replace(/[\u200B-\u200F\u2060-\u2064\uFEFF\u00AD]/g, '').trim();
+  const nm = clean || `QQ${uid}`;
+  try {
+    const chat = chatState(chatKey, { create: false });
+    const members = chat?.members || {};
+    const key = String(uid);
+    const clash = Object.entries(members)
+      .some(([u, m]) => String(u) !== key && String(m?.name || '').trim() === nm);
+    if (!clash) return nm;
+    const tail = key.length > 4 ? key.slice(-4) : key;
+    const tailClash = Object.keys(members)
+      .some((u) => String(u) !== key && String(members[u]?.name || '').trim() === nm
+        && (u.length > 4 ? u.slice(-4) : u) === tail);
+    return `${nm}#${tailClash ? key.slice(-6) : tail}`;
+  } catch { return nm; }
+}
+
+/**
+ * 2.17.5 机器人自己的号：这些号也是"人"，也要进整理、也要有标签和性格，
+ * 只是素材来源特殊——别人靠自己的发言被观察，她靠自己的发言被总结。
+ */
+function selfUinsOf(c) {
+  return String(c?.selfUins || '')
+    .split(/[,\s，、]+/)
+    .map((x) => String(x).replace(/\D/g, ''))
+    .filter(Boolean);
+}
+function isSelfUin(uid, c) {
+  const u = String(uid || '').replace(/\D/g, '');
+  return !!u && selfUinsOf(c || cfg()).includes(u);
+}
+
+/** 她自己在群里最近说过的话（洗掉媒体占位、去重、按长度筛），给 judgeMember 当风格素材。 */
+function recentSelfSamples(chatKey, { limit = 30, scan = 1500 } = {}) {
+  try {
+    const rows = readRecentFromDisk(chatKey, scan) || [];
+    const seen = new Set();
+    const out = [];
+    for (const m of rows) {
+      if (!m || !m.self || !m.text) continue;
+      const t = String(m.text)
+        .replace(/\[(record|image|video|voice|face|file|card|reply)\]/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (t.length < 8 || t.length > 120) continue;
+      if (/^@[^\s]{1,20}$/.test(t)) continue;
+      const k = t.slice(0, 24);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(t);
+    }
+    return out.slice(-limit);
+  } catch { return []; }
+}
+
 /** 模型偶尔漏主语（"喜欢打游戏"）：用昵称补上；代词开头的直接换成昵称。 */
 function ensureSubject(content, who) {
   const c = String(content || '').trim();
@@ -2063,8 +2208,7 @@ function ensureSubject(content, who) {
   return who + c;
 }
 
-/** 判断句子开头是否已经有主语：名片/别名+括号说明、称谓词、名字+谓语。 */
-function hasSubject(c) {
+/** 判断句子开头是否已经有主语：名片/别名+括号说明、称谓词、名字+谓语。 */function hasSubject(c) {
   const NAME = '[\\u4e00-\\u9fa5A-Za-z0-9_.·\\-]';
   return new RegExp(`^${NAME}{1,8}（[^）]{1,24}）`).test(c)
     || /^(主人|妈妈|爸爸|父皇|母后|父上|母上|姐姐|哥哥|弟弟|妹妹|老师|老板|群主|管理员|群友|大家|有人|某人)/.test(c)
@@ -2239,7 +2383,7 @@ function fixShortSubjects(chatKey) {
     if (!chat) return 0;
     let fixed = 0;
     for (const [uid, m] of Object.entries(chat.members || {})) {
-      const who = String(m?.name || '').trim() || `QQ${uid}`;
+      const who = whoTag(chatKey, uid, m?.name);
       for (const s of (m?.short || [])) {
         if (!s || !s.content) continue;
         const next = ensureSubject(s.content, who);
@@ -2432,7 +2576,8 @@ async function extractFromArchive(ctx, { scan = 120, days = 0, settings = {}, fo
     })).filter((it) => it.userId && it.content)
       // 收尾校验：模型还是常常漏主语/漏时间，这里兜一层，不让"喜欢打游戏"这种没头没尾的句子进库
       .map((it) => {
-        const who = it.name || `QQ${it.userId}`;
+        const ck0 = (typeof chatKey !== 'undefined' && chatKey) || (typeof ctx !== 'undefined' && ctx && ctx.chatKey) || '';
+        const who = whoTag(ck0, it.userId, it.name);
         const content = ensureSubject(it.content, who);
         if (it.kind === 'appointment' && !hasClockTime(content)) {
           // 约定没有时间就等于没约定，以后既没法提醒也没法核对，直接不记
@@ -2539,7 +2684,8 @@ async function backfillChat(chatKey, { batch = 40, maxBatches = 6, scan = 30000,
       actionable: actionabilityOf(it)
     })).filter((it) => it.userId && it.content && it.actionable >= ACTIONABLE_WRITE)
       .map((it) => {
-        const who = it.name || `QQ${it.userId}`;
+        const ck0 = (typeof chatKey !== 'undefined' && chatKey) || (typeof ctx !== 'undefined' && ctx && ctx.chatKey) || '';
+        const who = whoTag(ck0, it.userId, it.name);
         const content = ensureSubject(it.content, who);
         const sus = objectSuspectOf(content, it.userId, profileDirResolved(cfg()));
         if (sus.bad) { spillObjectSuspect(chatKey, it.userId, content, sus.reason); return null; }
@@ -2726,7 +2872,8 @@ async function deepScanChat(chatKey, { chunk = 500, maxChunks = 4, maxItems = 6,
       })
       .slice(0, cap)
       .map((it) => {
-        const who = it.name || `QQ${it.userId}`;
+        const ck0 = (typeof chatKey !== 'undefined' && chatKey) || (typeof ctx !== 'undefined' && ctx && ctx.chatKey) || '';
+        const who = whoTag(ck0, it.userId, it.name);
         const content = ensureSubject(it.content, who);
         const sus = objectSuspectOf(content, it.userId, profileDirResolved(cfg()));
         if (sus.bad) { spillObjectSuspect(chatKey, it.userId, content, sus.reason); return null; }
@@ -2822,7 +2969,8 @@ async function crossCheck(chatKey, { settings = {}, longMembers = null, apply = 
     // 面板勾了人再跑时，只取这几个人：语义才是"这几个人之间互相核对"，
     // 而不是像以前那样全群混着跑、报告里看不出到底谁在验谁。
     const want = (Array.isArray(userIds) ? userIds : []).map((x) => String(x || '').trim()).filter(Boolean);
-    const allIds = [...new Set([...members.map((m) => String(m.userId)), ...Object.keys(entries)])];
+    const allIds = [...new Set([...members.map((m) => String(m.userId)), ...Object.keys(entries)])]
+      .filter((uid) => !isPseudoKey(uid));   // 2.17.3：假 key（_n_群事件 / 占位号）不参与交叉验证
     const ids = want.length ? allIds.filter((uid) => want.includes(uid)) : allIds;
 
     const blocks = [];
@@ -2835,7 +2983,16 @@ async function crossCheck(chatKey, { settings = {}, longMembers = null, apply = 
       const longLines = (lm?.impressions || []).slice(0, 6).map((x) => `- ${trimText(x.content, 120)}`);
       const shortLines = (e.short || []).slice(0, 6).map((x) => `- ${trimText(x.content, 120)}`);
       if (!longLines.length && !shortLines.length) continue;
-      const block = `【${name}(${uid})】标签：${labels || '无'}\n长期：\n${longLines.join('\n') || '- 无'}\n短期：\n${shortLines.join('\n') || '- 无'}`;
+      // 2.17.2：把「这个人在群里叫过的名字」一起写进标题。
+      // 否则模型会把旧昵称当另一个人，把本人记的事判成"主语不是本人"。
+      // 12-26 实测 8 条 attribution 里 5 条都是这个原因（同一个人换过多个昵称，档案只认当前昵称）。
+      let aliasList = [];
+      try {
+        const prof = readProfile(profileDirResolved(c), uid) || {};
+        aliasList = [...new Set([name, ...(prof.aliases || [])].map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 6);
+      } catch { aliasList = [name].filter(Boolean); }
+      const aliasNote = aliasList.length > 1 ? `〔群里叫过：${aliasList.join('、')}〕` : '';
+      const block = `【${name}(${uid})${aliasNote}】标签：${labels || '无'}\n长期：\n${longLines.join('\n') || '- 无'}\n短期：\n${shortLines.join('\n') || '- 无'}`;
       // 总上限放宽到 4 万字：下面会按 10 人/批切开，不怕一次喂太多
       if (chars + block.length > 40000) break;
       chars += block.length;
@@ -2868,7 +3025,7 @@ async function crossCheck(chatKey, { settings = {}, longMembers = null, apply = 
     // ── 重复先用本地算法查：同一人名下（含长期 vs 短期）内容近似的，直接算重复 ──
     //    不花 token，也不怕模型把类型判错。这是交叉验证里最确定的一部分。
     //    ⚠️ 判重前必须先去掉两条共有的开头。记忆大多以群友名字起头
-    //    （「随缘的陈喵言在上班」/「随缘的陈喵言玩明日方舟」），
+    //    （「某群友在上班」/「某群友玩某游戏」），
     //    名字本身就是一长串公共 4-gram，重合度天然卡在 0.5 左右，会把两条无关的事判成重复。
     //    本机实测 7 条 duplicate 里有 5 条就是这么误报出来的。
     const normText = (s) => String(s || '').replace(/[\s，。、！？“”"'：:；;（）()·—\-…]/g, '');
@@ -2975,6 +3132,9 @@ async function crossCheck(chatKey, { settings = {}, longMembers = null, apply = 
             + '如果两条信息可以同时成立（例如都记"自称小猪"，只是详略不同），就不要报（重复由程序另行检查）。\n'
             + '2. attribution：某条记忆的句子主语不是该档案本人（如"乙答应某事"写在甲名下，或"管理员交代…"挂在普通群员名下）。\n'
             + '每条 content 必须是**档案里的原句**，只能引用一条记忆，禁止把两条拼在一起。\n'
+            + '判定 attribution 前先认清人：标题括号里的数字是本人 QQ 号，同一个人只会有一个号；标题后面〔群里叫过〕列的昵称都是**这同一个人**用过的名字，'
+            + '正文用旧昵称、旧称呼提他自己，不算主语错。仅当句子主语确实是**另一个 QQ 号的人**时才报。\n'
+            + '「主人（QQ号）」「群主（QQ号）」这类写本人身份的称呼，也不算主语错。\n'
             + '不要检查"别人怎么称呼我"这类单向关系（别人叫你豆哥，你的档案里本来就不会记），一律不报。\n'
             + '判定注意：不同群的角色扮演设定互不影响；同一人在不同群用不同昵称不算冲突；玩笑话按玩笑对待。\n'
             + '没有问题时输出 {"issues":[]}。'
@@ -4070,6 +4230,29 @@ async function handleAction(key, body, ctx) {
       return { body: { ok: true, ...jobSnapshot() } };
     }
 
+    /** 2.17.7：手动触发一次「自号记忆刷新」（和定时器同一条通路，便于验证/立刻补一次）。 */
+    case 'self-refresh': {
+      mustChat();
+      const r = await refreshSelfOne(chatKey);
+      return {
+        body: r
+          ? { ok: !r.error, ...r }
+          : { ok: false, note: '还不到刷新时间，或她这段时间的新发言不够（门槛：间隔到点 + 新发言 ≥ 8 条）' }
+      };
+    }
+
+    /** 2.17.11：看一眼/手动跑一次「自动整理」。body.dryRun=true 只算门槛不花钱。 */
+    case 'auto-consolidate': {
+      const dry = body.dryRun === true || body.dryRun === 'true';
+      const r = await maybeAutoConsolidate({ dryRun: dry });
+      if (dry) return { body: { ok: true, ...(r || { enabled: true, cands: [] }), last: lastAutoConsolidate } };
+      return {
+        body: r
+          ? { ok: true, started: true, ...r, job: jobSnapshot() }
+          : { ok: false, note: '没有够格的会话（门槛：距上次整理到点 + 这段时间新增消息够数），或已有任务在跑' }
+      };
+    }
+
     /** 界面常驻状态区：任务进度 + 标签队列 + 最近一次操作 + 计数 + 专用模型是否生效。 */
     case 'status': {
       return { body: statusSnapshot(chatKey) };
@@ -4465,6 +4648,7 @@ function startConsolidateJob(chatKey, opts) {
     counts: { extracted: 0, promoted: 0, tags: 0, traits: 0, issues: 0 },
     done: false,
     ok: true,
+    auto: !!opts.auto,
     summary: '',
     error: '',
     result: null
@@ -4501,6 +4685,11 @@ function startConsolidateJob(chatKey, opts) {
     } finally {
       mine.done = true;
       mine.finishedAt = Date.now();
+      // 自动整理跑挂了（限流/超时）：退避 3 小时，别让 30 分钟一个 tick 反复重撞同一笔 token
+      if (mine.auto && !mine.ok) {
+        autoConsolidateBackoffUntil = Date.now() + 3 * 3600 * 1000;
+        warn(`自动整理失败，退避 3 小时：${mine.error || mine.summary}`);
+      }
       chatFlags(chatKey, { pendingConsolidateAt: 0 });
       progressEnd(chatKey, mine.summary || (mine.ok ? '整理完成' : '整理失败'), mine.ok);
       refreshSnapshotSoon();
@@ -5058,6 +5247,196 @@ async function maybeAutoExtract({ force = false } = {}) {
   }
 }
 
+// ── 自号记忆自动刷新（2.17.7）────────────────────────────────────────────
+// 整理（标签压缩 / 性格总结）本身没有定时器，只有手动点。但机器人自己的号靠"自己说话"当素材，
+// 群里天天在说，不刷新就会一直停在最后一次手动整理的样子。这里给它一条便宜的通路：
+// 每个会话最多 selfRefreshHours 小时刷一次、且要有足够多的新发言，一次整理只花一次模型调用。
+const SELF_MIN_NEW = 8;
+let selfSweepBusy = false;
+
+// 「同一个意思换个说法」判重：字二元组的包含度。模型每次把"说话爱带[doge]"换个说法就又多一条，
+// 光靠 addTrait 里 0.78 的字面相似度拦不住，画像会越刷越长。
+const bigramsOf = (t) => {
+  const s = String(t || '').replace(/[\s，。、,.!?！？();；:：""''（）()「」【】~～]/g, '');
+  const out = new Set();
+  for (let i = 0; i < s.length - 1; i += 1) out.add(s.slice(i, i + 2));
+  return out;
+};
+function sameIdea(a, b) {
+  const A = bigramsOf(a); const B = bigramsOf(b);
+  if (!A.size || !B.size) return false;
+  let inter = 0;
+  for (const x of A) if (B.has(x)) inter += 1;
+  return inter / Math.min(A.size, B.size) >= 0.55;
+}
+/** 写画像前先按「同维度 + 同意思」找旧条目：找到就写旧文本（命中次数 +1），不新增。 */
+function traitAddDeduped(pdir, uid, chatKey, trait, name) {
+  const dim = trait.dim || '性格';
+  const cap = Math.max(4, Math.min(40, Number(cfg().traitCapPerMember) || 12));
+  let existing = null;
+  let pool = [];
+  try {
+    const p = readProfile(pdir, uid) || {};
+    pool = p.persona?.traits || [];
+    existing = pool.find((t) => (t.dim || '性格') === dim && sameIdea(t.text, trait.text)) || null;
+  } catch { existing = null; pool = []; }
+  // 上限保护：字面去重拦不住真正的"换句重说"，那就别让条数无限长——满了只累加最接近那条的命中次数。
+  if (!existing && pool.length >= cap) {
+    let best = null; let bestSim = -1;
+    for (const t of pool) {
+      if ((t.dim || '性格') !== dim) continue;
+      const s = (() => {
+        const A = bigramsOf(t.text); const B = bigramsOf(trait.text);
+        if (!A.size || !B.size) return 0;
+        let n = 0;
+        for (const x of A) if (B.has(x)) n += 1;
+        return n / Math.min(A.size, B.size);
+      })();
+      if (s > bestSim) { bestSim = s; best = t; }
+    }
+    if (best) existing = best;
+  }
+  return addTrait(pdir, uid, chatKey, {
+    text: existing ? existing.text : trait.text,
+    dim,
+    confidence: Number(trait.confidence) || 80,
+    name
+  });
+}
+
+async function refreshSelfOne(chatKey) {
+  const c = cfg();
+  const uins = selfUinsOf(c);
+  if (!uins.length) return null;
+  if (!chatKey) return null;
+  if (job && !job.done) return null;          // 手动整理在跑：让路
+  if (autoExtractBusy) return null;           // 自动提取在跑：让路，别抢同一批档案
+  const hours = Number(c.selfRefreshHours);
+  if (!(hours > 0)) return null;
+  const flags = chatFlags(chatKey);
+  const since = Number(flags.lastSelfRefreshAt) || 0;
+  // 2.17.12：整体整理（手动/自动）的逐人阶段也会判她一遍（2.17.5 起自号进整理）。
+  // 只要整理发生在她上次刷新之后，就说明她刚被重判过，这里直接跳过并补记时间，
+  // 不然一次整理后 6 小时内还要再为她单独烧一次模型调用。
+  if ((Number(flags.lastConsolidatedAt) || 0) > since) {
+    chatFlags(chatKey, { lastSelfRefreshAt: Date.now() });
+    return null;
+  }
+  if (since && Date.now() - since < hours * 3600 * 1000) return null;
+  let fresh = 0;
+  try {
+    for (const m of (readRecentFromDisk(chatKey, 800) || [])) {
+      if (m && m.self && m.text && Number(m.ts) > since) fresh += 1;
+    }
+  } catch { fresh = 0; }
+  if (fresh < SELF_MIN_NEW) return null;
+  const samples = recentSelfSamples(chatKey);
+  if (!samples.length) return null;
+
+  const pdir = profileDirResolved(c);
+  const u = uins[0];
+  let name = '';
+  try { name = (readProfile(pdir, u) || {}).name || ''; } catch { name = ''; }
+  const judged = await judgeMember({
+    name: name || u,
+    samples,
+    maxTags: Math.max(1, Number(c.labelsPerMember) || 6),
+    settings: c
+  });
+  // 不管成功失败都记时间：失败也刚刚花过一次调用，别 10 分钟后再撞一次。
+  chatFlags(chatKey, { lastSelfRefreshAt: Date.now() });
+  if (judged.error) {
+    warn(`自号记忆刷新失败（${chatKey}）：${judged.error}`);
+    return { chatKey, error: judged.error };
+  }
+  const entry = chatMembers(chatKey)[u] || {};
+  let tags = (entry.labels || []).filter((l) => l.pinned).map((l) => l.tag);
+  tags = [...new Set([...tags, ...(judged.tags || [])])].slice(0, Math.max(1, Number(c.labelsPerMember) || 6));
+  if (tags.length) {
+    try { setLabels(chatKey, u, tags, { sourceIds: [] }); } catch (error) { warn(`自号标签写入失败：${error?.message ?? error}`); }
+    try { setProfileTags(pdir, u, chatKey, tags, { name }); } catch { /* 档案层尽力而为 */ }
+  }
+  let wrote = 0;
+  for (const tr of (judged.traits || [])) {
+    try {
+      traitAddDeduped(pdir, u, chatKey, tr, name);
+      wrote += 1;
+    } catch (error) { warn(`自号性格写入失败：${error?.message ?? error}`); }
+  }
+  log(`自号记忆刷新（${chatKey}）：新发言 ${fresh} 条、标签 ${tags.length} 个、性格 ${wrote} 条`);
+  try { refreshSnapshotSoon(); } catch { /* ignore */ }
+  return { chatKey, fresh, tags: tags.length, traits: wrote };
+}
+
+/** 定时扫一遍：一次只刷一个会话，够格的先到先刷，剩下的下一轮。 */
+async function maybeRefreshSelfMemory() {
+  if (selfSweepBusy) return null;
+  const c = cfg();
+  if (!(Number(c.selfRefreshHours) > 0)) return null;
+  if (!selfUinsOf(c).length) return null;
+  selfSweepBusy = true;
+  try {
+    for (const it of archivedChats()) {
+      const done = await refreshSelfOne(it?.chatKey || it);
+      if (done) return done;
+    }
+    return null;
+  } finally {
+    selfSweepBusy = false;
+  }
+}
+
+// ── 自动整理（2.17.11）──────────────────────────────────────────────────
+// 老插件 conversation-memory 在 activate() 里挂过 `setInterval(consolidate, everyMin)`（默认 10 分钟一次），
+// 换成 memory-plus 后只保留了手动整理 + 排队整理，定时器这一路没继承下来 —— 这是"以前有自动整理"的来历。
+// 现在补回来，但门槛按 memory-plus 的成本重新定：整理整轮是「清理 + 回看 + 逐人 + 交叉验证」，
+// 一次几十次模型调用，绝不能 10 分钟一跑。规则：距该会话上次整理 ≥ autoConsolidateHours，
+// 且这段时间新增消息 ≥ autoConsolidateMinNewMessages，一次只挑新消息最多的那个会话跑。
+// 失败（限流/报错）退避 3 小时，避免每个 tick 都重撞一次。
+let autoConsolidateBusy = false;
+let autoConsolidateBackoffUntil = 0;
+let lastAutoConsolidate = null;
+
+async function maybeAutoConsolidate({ dryRun = false } = {}) {
+  if (autoConsolidateBusy) return null;
+  const c = cfg();
+  if (c.autoConsolidateEnabled === false) return dryRun ? { enabled: false, cands: [] } : null;
+  // 整理任务在跑 / 自动提取在等模型：都让路（同一批档案 + 同一笔 token）
+  if (job && !job.done) return dryRun ? { busy: 'job', cands: [] } : null;
+  if (autoExtractBusy) return dryRun ? { busy: 'extract', cands: [] } : null;
+  if (!dryRun && Date.now() < autoConsolidateBackoffUntil) return null;
+  const intervalH = Math.max(1, Number(c.autoConsolidateHours) || 12);
+  const minNew = Math.max(20, Number(c.autoConsolidateMinNewMessages) || 60);
+  const cands = [];
+  for (const it of archivedChats()) {
+    const chatKey = it?.chatKey || it;
+    if (!chatKey) continue;
+    try {
+      const rows = readRecentFromDisk(chatKey, 600);
+      if (!rows || rows.length < 20) continue;
+      const last = Number(chatFlags(chatKey).lastConsolidatedAt) || 0;
+      if (Date.now() - last < intervalH * 3600 * 1000) continue;
+      const fresh = rows.filter((m) => Number(m.ts) > last).length;
+      if (fresh < minNew) continue;
+      cands.push({ chatKey, fresh, last, hoursAgo: Math.round((Date.now() - last) / 3600000) });
+    } catch (error) { verbose(`自动整理挑会话失败：${error?.message ?? error}`); }
+  }
+  cands.sort((a, b) => b.fresh - a.fresh);
+  if (dryRun) return { enabled: true, intervalH, minNew, cands, backoffUntil: autoConsolidateBackoffUntil };
+  if (!cands.length) return null;
+  const pick = cands[0];
+  autoConsolidateBusy = true;
+  try {
+    const t0 = Date.now();
+    log(`自动整理：${pick.chatKey}（距上次 ${pick.hoursAgo} 小时，新增 ${pick.fresh} 条，门槛 ${intervalH}h/${minNew} 条）`);
+    lastAutoConsolidate = { chatKey: pick.chatKey, at: t0, fresh: pick.fresh };
+    startConsolidateJob(pick.chatKey, { judge: true, auto: true });
+    return { chatKey: pick.chatKey, fresh: pick.fresh };
+  } finally {
+    autoConsolidateBusy = false;
+  }
+}
+
 function startTimers() {
   stopTimers();
   const t1 = setInterval(() => {
@@ -5097,7 +5476,15 @@ function startTimers() {
       if (r.long || r.trait || r.cap) verbose(`自动回落：长期 ${r.long}、画像 ${r.trait}、上限挤下 ${r.cap}`);
     } catch (error) { warn(`自动回落失败：${error?.message ?? error}`); }
   }, 6 * 60 * 60 * 1000);
-  for (const t of [t1, t2, t3, t4, t5, t6]) { t.unref?.(); timers.push(t); }
+  // 自号记忆自动刷新：每 30 分钟看一眼，够久 + 攒够新发言才真的花一次模型调用（一次只刷一个会话）
+  const t7 = setInterval(() => {
+    maybeRefreshSelfMemory().catch((error) => warn(`自号记忆刷新失败：${error?.message ?? error}`));
+  }, 30 * 60 * 1000);
+  // 自动整理：每 30 分钟看一眼，到点 + 攒够新消息才真跑一轮（2.17.11，一次只挑一个会话）
+  const t8 = setInterval(() => {
+    maybeAutoConsolidate().catch((error) => warn(`自动整理失败：${error?.message ?? error}`));
+  }, 30 * 60 * 1000);
+  for (const t of [t1, t2, t3, t4, t5, t6, t7, t8]) { t.unref?.(); timers.push(t); }
   // 启动后 60 秒做一次"到点就清"的检查，别在启动瞬间抢 IO
   const boot = setTimeout(() => {
     try {

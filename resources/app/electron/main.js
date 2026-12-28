@@ -66,6 +66,19 @@ function appendBootDiag(stage, detail = '') {
     else fs.appendFileSync(path.join(APP_ROOT, 'boot-diag.log'), line, 'utf8');
   } catch { /* diagnostics must never block startup */ }
 }
+function manualStopFlagPath() {
+  const dataDir = runtime?.dataDir ?? process.env.QQ_AGENT_DATA_DIR ?? path.join(APP_ROOT, 'data');
+  return path.join(dataDir, 'manual-stop.flag');
+}
+function markManualStop() {
+  try {
+    fs.mkdirSync(path.dirname(manualStopFlagPath()), { recursive: true });
+    fs.writeFileSync(manualStopFlagPath(), new Date().toISOString(), 'utf8');
+  } catch { /* best effort */ }
+}
+function clearManualStop() {
+  try { fs.rmSync(manualStopFlagPath(), { force: true }); } catch { /* best effort */ }
+}
 
 function nonEmptyDirectory(dir) {
   try { return fs.existsSync(dir) && fs.readdirSync(dir).length > 0; } catch { return false; }
@@ -426,6 +439,7 @@ export async function stopElectron(electron, { beforeExit = null } = {}) {
       return { ok: false, error: String(stopError?.message ?? stopError) };
     }
     if(beforeExit)await beforeExit();
+    else markManualStop();
     appRef.quit?.();
     return { ok: true };
   })();
@@ -593,6 +607,7 @@ async function startElectronInternal(electronModule = null, { createKernel: crea
   appendBootDiag('kernel-created');
   const port = await kernel.start();
   appendBootDiag('kernel-started', String(port));
+  clearManualStop();
   appliedAutoStart = undefined;
   applyLoginItemSettings(app);
   desktopConfigCleanup = kernel?.config?.onChange?.(() => {

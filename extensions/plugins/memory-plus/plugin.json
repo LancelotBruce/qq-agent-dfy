@@ -1,7 +1,7 @@
 {
   "id": "memory-plus",
   "name": "记忆与存档优化",
-  "version": "2.17.0",
+  "version": "2.17.13",
   "apiVersion": 1,
   "category": "knowledge",
   "description": "记忆按 QQ 号一人一份、跨会话合并。三层：人物画像、长期记忆（结论＋事件流水）、短期原料（30 天自动归档）。同一件事记满 3 次或跨 3 个不同天转长期；整理前先用规则从刷屏里筛出可能是「本人自述」的句子，只把这些交给模型判定，问句、转述、扮演腔一律当噪声，噪声不占 token；关键事实单列、优先注入。模型可用记忆工具存取与查询。2.16.x 起提示词记忆段按用途重排成三块（【关于对方】【你们之间】【最近发生】）；2.17.0 新增 self-promise 自诺账本（从实际发出的文本里确定性捕获「N 分钟后 / 今晚 / 明早」类承诺，按人存 selfPromises，注入〔我答应过·别忘〕，工具 promise_memory 可核销 / 丢弃 / 列出）与 supersede 取代回调钩子。",
@@ -47,6 +47,9 @@
     "ruleExtractEnabled": true,
     "autoExtractIntervalHours": 3,
     "autoExtractMinNewMessages": 20,
+    "autoConsolidateEnabled": true,
+    "autoConsolidateHours": 12,
+    "autoConsolidateMinNewMessages": 60,
     "modelProvider": "",
     "modelName": "",
     "shortTtlDays": 60,
@@ -67,6 +70,9 @@
     "archiveCleanupIntervalDays": 7,
     "archiveBackupBeforePurge": true,
     "ownerQq": "1000000000",
+    "selfUins": "1000000000",
+    "selfRefreshHours": 6,
+    "traitCapPerMember": 12,
     "ownerAskEnabled": true,
     "askCooldownMinutes": 120,
     "uiPanel": true,
@@ -203,6 +209,30 @@
       "max": 500,
       "step": 5,
       "default": 20
+    },
+    "autoConsolidateEnabled": {
+      "type": "boolean",
+      "label": "按规则自动整理记忆（默认开）",
+      "description": "开启后每 30 分钟检查一次：某个会话距上次「整理」超过设定小时数、且这段时间新增消息够数，就自动在后台跑一轮完整整理（清理过期 → 回看存档 → 逐人整理 → 交叉验证）。一次只跑一个会话；手动整理或自动提取在跑时会让路；跑挂了退避 3 小时。整理整轮要几十次模型调用，间隔别调太短。",
+      "default": true
+    },
+    "autoConsolidateHours": {
+      "type": "number",
+      "label": "自动整理的最小间隔（小时）",
+      "description": "同一个会话最多这么久自动整理一次（默认 12 小时）。调大更省 token；调小到 1 小时基本等于每轮都跑。",
+      "min": 1,
+      "max": 168,
+      "step": 1,
+      "default": 12
+    },
+    "autoConsolidateMinNewMessages": {
+      "type": "number",
+      "label": "自动整理需要的新消息条数",
+      "description": "距上次整理至少新增这么多条消息才值得跑一轮（默认 60 条）。冷清群达不到就一直不跑，不会白花钱。",
+      "min": 20,
+      "max": 1000,
+      "step": 10,
+      "default": 60
     },
     "modelProvider": {
       "type": "string",
@@ -373,7 +403,29 @@
       "label": "主人 QQ 号（拿不准时问谁）",
       "description": "填上你的 QQ 号后，模型在「这条该不该记 / 该不该晋升」上拿不准时，可以主动私聊问你。留空 = 关闭主动询问（模型会按保守规则自己处理）。"
     },
-    "ownerAskEnabled": {
+    "selfUins": {
+      "type": "string",
+      "label": "机器人自己的 QQ 号（也要整理记忆）",
+      "description": "填机器人自己的号（多个用逗号分隔）。她的消息在聊天记录里以「自己」存储、不会走普通的「别人提到她」路径，填在这里后，整理时会拿她自己的发言总结标签和性格，不再让她的档案空着。留空 = 不启用。"
+    },
+    "selfRefreshHours": {
+      "type": "number",
+      "label": "机器人自己的记忆自动刷新（小时，0 = 关）",
+      "description": "「整理」本身没有定时器，只有手动点。这一项只负责机器人自己：每个会话最多这么久刷一次，且她在这段时间里至少新说了 8 句话才真跑，一次只花一次模型调用（不会跑标签晋升、也不跑交叉验证）。默认 6 小时。0 = 关掉自动，只跟手动整理走。",
+      "min": 0,
+      "max": 168,
+      "step": 1,
+      "default": 6
+    },
+    "traitCapPerMember": {
+      "type": "number",
+      "label": "每人的画像结论最多几条（超了只累加命中）",
+      "description": "字面去重拦不住「换句话重说」，所以再给一条硬上限：同一个人的画像结论（性格/关系/偏好这些）到这么多条后，新结论不再单开一行，而是把命中次数加到同维度里最接近的那条上。默认 12。",
+      "min": 4,
+      "max": 40,
+      "step": 1,
+      "default": 12
+    },    "ownerAskEnabled": {
       "type": "boolean",
       "label": "允许模型主动私聊问主人",
       "description": "开启（默认）：模型拿不准记忆判定时，可以调 ask_owner 主动私聊你提问。问题会出现在「记忆」页的「待你裁决」里，你直接在私聊里回它就行。"
