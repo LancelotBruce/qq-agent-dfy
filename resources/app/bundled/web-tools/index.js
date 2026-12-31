@@ -108,8 +108,8 @@ export default {
           const search = provider.search;
           const res = await search.call(provider, q, { signal: context?.signal });
           if (context?.signal?.aborted) throw context.signal.reason ?? new Error('查梗已中止');
-          const current = ctx.capability('web.search');
-          if (current !== provider || current?.search !== search) throw new Error('搜索提供者已切换，旧结果已丢弃');
+          // web.search 经 SDK facet 暴露，每次 ctx.capability() 都返回新的 Proxy，不能比较对象身份；
+          // 权限失效/插件卸载由 facet 自身守卫兜底，中止由上面的 signal 检查兜底（与 web_search 一致）。
           const rows = (Array.isArray(res?.results) ? res.results : []).slice(0, 3).map((row) => ({
             标题: String(row?.title ?? '').slice(0, 60),
             摘要: String(row?.snippet ?? '').slice(0, 160),

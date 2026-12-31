@@ -51,6 +51,246 @@ export function sim(a, b) {
   return n / (A.size + B.size - n);
 }
 
+// ── 长期重复合并（2026-12-31）────────────────────────────────────────────
+// 同一件事被不同轮整理换句话写进 longTerm（例：北北川的「弟弟/车」、无一的「贵民大/放假」
+// 各写了两三条）。这里只做保守的本地同义判定：宁漏不误并。
+// 两条硬护栏：否定词的有无不同不并（「喜欢/不喜欢」），数字集合互不包含不并（日期/金额冲突）。
+const LONG_STOP_WORDS = new Set(
+  '的 了 在 是 有 和 也 都 还 就 才 不 没 自己 他 她 它 这 那 一个 一辆 什么 怎么 等 吧 呢 啊 呀 我 你 他们 她们 给 被 把 让 对 说 时 要 会 能 可以 因为 所以 但 但是 而 而且 或 或者 将 于 与 跟 同 及 以及 并 并且 其 之 着 过 地 得 表示 称 叫 到 来 去 上 下 里 中 后 前 时候 现在 已经 正在 一直 很 太 更 最 比较 非常 挺 好 多 少 大 小 又 再 只 只要 只有 还是 就是'.split(' ')
+);
+const LONG_NEG_WORDS = new Set(
+  '不 没 没有 无 未 别 勿 不是 不会 不能 不要 不再 从不 从未 并不 还没 不用 不必 不太 不算 不在 不给 不到 不够 不如 不愿 不想 不肯 不常 没再'.split(' ')
+);
+const LONG_MEASURE_RE = /^[0-9一二两三四五六七八九十百千万几]+[个只辆条位次件年天月日岁块元角分兆张本台把碗杯瓶顿回](.+)$/;
+const LONG_SEGMENTER = (() => {
+  try { return typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter('zh', { granularity: 'word' }) : null; } catch { return null; }
+})();
+
+function longClean(raw) {
+  return String(raw || '')
+    .replace(/[\s\u3000]+/g, '')
+    .replace(/[，。！？、；：""''「」『』（）()【】\[\]…—～~,.!?;:'"`]/g, '')
+    .toLowerCase();
+}
+
+/** 去掉括号里的补充说明（如「无一9218（无一）」「贵民大（贵州民族大学）」），避免同一事实因括注不同判成两条。 */
+function longStripParen(raw) {
+  let s = String(raw || '');
+  for (let i = 0; i < 3; i += 1) {
+    const next = s.replace(/[（(][^（）()]*[）)]/g, '');
+    if (next === s) break;
+    s = next;
+  }
+  return s;
+}
+
+function longWordsOf(raw) {
+  if (LONG_SEGMENTER) {
+    try { return [...LONG_SEGMENTER.segment(String(raw || ''))].filter((x) => x.isWordLike).map((x) => x.segment.toLowerCase()); } catch { /* 回退到标点切分 */ }
+  }
+  return String(raw || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+function longNegSet(raw) {
+  return new Set(longWordsOf(raw).filter((w) => LONG_NEG_WORDS.has(w) || w.startsWith('不')));
+}
+
+function longNumbersCompatible(a, b) {
+  const A = new Set(String(a || '').match(/\d+/g) || []);
+  const B = new Set(String(b || '').match(/\d+/g) || []);
+  if (!A.size || !B.size) return true;
+  let aInB = true; let bInA = true;
+  for (const x of A) if (!B.has(x)) aInB = false;
+  for (const x of B) if (!A.has(x)) bInA = false;
+  return aInB || bInA;
+}
+
+function longTokens(s) {
+  const out = new Set();
+  for (let w of longWordsOf(s)) {
+    if (!w || LONG_STOP_WORDS.has(w)) continue;
+    if (/^\d+$/.test(w)) { out.add(w); continue; }
+    const m = LONG_MEASURE_RE.exec(w);
+    if (m && m[1]) w = m[1];
+    if (w) out.add(w);
+  }
+  return [...out];
+}
+
+/**
+ * 两条长期记忆是不是同一件事（写前防重 + 存量合并共用）。
+ * 命中规则任一：
+ *   ① 去标点/括注后完全相同；
+ *   ② 剥掉短公共前缀（人名/昵称）后，2-gram Jaccard ≥0.55（换语序、加转折词）；
+ *   ③ 分词关键词包含度 ≥0.62 且 Jaccard ≥0.35（补日期写法、量词差异等）。
+ * 否定有无不同、数字集合互不包含时直接判不同。
+ */
+export function sameLongTerm(a, b) {
+  const rawA = String(a ?? ''); const rawB = String(b ?? '');
+  if (!rawA.trim() || !rawB.trim()) return false;
+  if ((longNegSet(rawA).size > 0) !== (longNegSet(rawB).size > 0)) return false;
+  if (!longNumbersCompatible(rawA, rawB)) return false;
+  const A = longClean(longStripParen(rawA)) || longClean(rawA);
+  const B = longClean(longStripParen(rawB)) || longClean(rawB);
+  if (!A || !B) return false;
+  if (A === B) return true;
+  let px = 0; const max = Math.min(A.length, B.length);
+  while (px < max && A[px] === B[px]) px += 1;
+  // 只剥「短公共前缀」；像「半夜发现…」这种 22 字公共上下文要留下来贡献相似度。
+  const canStrip = px >= 2 && px <= 12 && A.length - px >= 1 && B.length - px >= 1;
+  const x = canStrip ? A.slice(px) : A;
+  const y = canStrip ? B.slice(px) : B;
+  if (sim(x, y) >= 0.55) return true;
+  const TA = longTokens(x); const TB = longTokens(y);
+  if (TA.length < 4 || TB.length < 4) return false;
+  const sa = new Set(TA); const sb = new Set(TB);
+  let inter = 0;
+  for (const w of sa) if (sb.has(w)) inter += 1;
+  const containment = inter / Math.min(sa.size, sb.size);
+  const jaccard = inter / (sa.size + sb.size - inter);
+  return inter >= 3 && containment >= 0.62 && jaccard >= 0.35;
+}
+
+const LONG_KIND_RANK = { general: 1, event: 1, fact: 2, preference: 3, relation: 4, correction: 5, appointment: 6 };
+
+/** 受保护条目（主人亲口/置顶/红线/约定/雷区/已升画像）不能被合并掉，只能作为保留项。 */
+function isProtectedLong(it) {
+  return !!(it && (it.pinned || it.redline || it.source === 'owner' || it.promoted
+    || it.kind === 'appointment' || it.kind === 'correction'));
+}
+
+/** 把 extra 并入 keep（保留 keep 的 id 和正文），命中次数累加、字段取更强者。 */
+function mergeLongInto(keep, other, now = nowMs()) {
+  if (!keep || !other || keep === other) return keep;
+  const keepProtected = isProtectedLong(keep);
+  keep.hits = (Number(keep.hits) || 1) + (Number(other.hits) || 1);
+  keep.lastVerified = Math.max(Number(keep.lastVerified) || 0, Number(other.lastVerified) || 0, Number(now) || 0);
+  keep.confidence = Math.max(Number(keep.confidence) || 0, Number(other.confidence) || 0);
+  const kc = Number(keep.createdAt) || 0; const oc = Number(other.createdAt) || 0;
+  if (oc && (!kc || oc < kc)) keep.createdAt = oc;
+  if (!keepProtected && (LONG_KIND_RANK[other.kind] || 0) > (LONG_KIND_RANK[keep.kind] || 0)) keep.kind = other.kind;
+  if (other.source === 'owner') keep.source = 'owner';
+  else if (!keep.source && other.source) keep.source = other.source;
+  if (other.pinned) keep.pinned = true;
+  if (other.redline) keep.redline = true;
+  if (other.promoted) { keep.promoted = true; if (other.traitId && !keep.traitId) keep.traitId = other.traitId; }
+  if (other.flag && !keep.flag) keep.flag = other.flag;
+  if (!keep.evidence || (other.evidence && String(other.evidence).length > String(keep.evidence).length)) {
+    if (other.evidence) keep.evidence = other.evidence;
+  }
+  if (!Array.isArray(keep.chats)) keep.chats = [];
+  for (const c of (Array.isArray(other.chats) ? other.chats : [])) if (c && !keep.chats.includes(c)) keep.chats.push(c);
+  if (Array.isArray(other.hitDays) || Array.isArray(keep.hitDays)) {
+    keep.hitDays = [...new Set([
+      ...(Array.isArray(keep.hitDays) ? keep.hitDays : []),
+      ...(Array.isArray(other.hitDays) ? other.hitDays : [])
+    ])].sort().slice(-60);
+  }
+  if (other.dueAt && !keep.dueAt) keep.dueAt = other.dueAt;
+  keep.mergedFrom = Array.isArray(keep.mergedFrom) ? keep.mergedFrom : [];
+  keep.mergedFrom.push({
+    id: other.id || '', text: other.text || '', hits: Number(other.hits) || 1,
+    createdAt: Number(other.createdAt) || 0, mergedAt: Number(now) || nowMs()
+  });
+  if (keep.mergedFrom.length > 20) keep.mergedFrom = keep.mergedFrom.slice(-20);
+  return keep;
+}
+
+function longKeepOrder(a, b) {
+  const pa = isProtectedLong(a) ? 1 : 0; const pb = isProtectedLong(b) ? 1 : 0;
+  if (pa !== pb) return pb - pa;
+  const la = longClean(longStripParen(a.text)).length; const lb = longClean(longStripParen(b.text)).length;
+  if (la !== lb) return lb - la;
+  const ha = Number(a.hits) || 0; const hb = Number(b.hits) || 0;
+  if (ha !== hb) return hb - ha;
+  const ca = Number(a.confidence) || 0; const cb = Number(b.confidence) || 0;
+  if (ca !== cb) return cb - ca;
+  return (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0);
+}
+
+/**
+ * 扫描全部人物档案，把同一人名下判定为同一件事的 longTerm 合并成一条。
+ * 不物理丢弃被合并项：先写 <记忆根>/_长期合并留存.jsonl，再改写档案；dryRun=true 只看方案不改盘。
+ */
+export function mergeDuplicateLongTerms(dir, { dryRun = false, now = nowMs() } = {}) {
+  const d = profileDir(dir);
+  const plans = [];
+  const details = [];
+  let scanned = 0;
+  for (const p of listProfiles(d)) {
+    scanned += 1;
+    const data = dryRun ? JSON.parse(JSON.stringify(p)) : p;
+    const L = Array.isArray(data.longTerm) ? data.longTerm : [];
+    if (L.length < 2) continue;
+    const idx = L.map((_it, i) => i).filter((i) => {
+      const it = L[i];
+      return it && it.text && it.status !== '废弃' && it.kind !== 'event'
+        && it.flag !== 'sensitive' && !isSensitive(it.text);
+    });
+    if (idx.length < 2) continue;
+    const parent = new Map(idx.map((i) => [i, i]));
+    const find = (x) => {
+      let cur = x;
+      while (parent.get(cur) !== cur) cur = parent.get(cur);
+      while (parent.get(x) !== x) { const nx = parent.get(x); parent.set(x, cur); x = nx; }
+      return cur;
+    };
+    const union = (a, b) => {
+      const ra = find(a); const rb = find(b);
+      if (ra !== rb) parent.set(rb, ra);
+    };
+    for (let a = 0; a < idx.length; a += 1) {
+      for (let b = a + 1; b < idx.length; b += 1) {
+        if (sameLongTerm(L[idx[a]].text, L[idx[b]].text)) union(idx[a], idx[b]);
+      }
+    }
+    const clusters = new Map();
+    for (const i of idx) {
+      const r = find(i);
+      if (!clusters.has(r)) clusters.set(r, []);
+      clusters.get(r).push(L[i]);
+    }
+    for (const items of clusters.values()) {
+      if (items.length < 2) continue;
+      const sorted = items.slice().sort(longKeepOrder);
+      const keep = sorted[0];
+      const deletable = sorted.slice(1).filter((it) => !isProtectedLong(it));
+      if (!deletable.length) continue;
+      plans.push({ data, keep, deletable });
+      details.push({
+        userId: String(data.userId || ''), name: String(data.name || ''),
+        keptId: keep.id || '', keptText: keep.text || '',
+        removed: deletable.map((it) => ({ id: it.id || '', text: it.text || '', hits: Number(it.hits) || 0, kind: it.kind || '', createdAt: Number(it.createdAt) || 0 }))
+      });
+    }
+  }
+  const removedCount = plans.reduce((n, p) => n + p.deletable.length, 0);
+  const archived = path.join(path.dirname(d), '_长期合并留存.jsonl');
+  if (!removedCount) return { scanned, profiles: 0, merged: 0, archived: '', details: [] };
+  if (dryRun) return { scanned, profiles: new Set(plans.map((p) => p.data.userId)).size, merged: removedCount, archived: '', details };
+  fs.mkdirSync(path.dirname(archived), { recursive: true });
+  const rows = [];
+  for (const plan of plans) {
+    for (const it of plan.deletable) {
+      rows.push({
+        ...it, profileUserId: String(plan.data.userId || ''), name: String(plan.data.name || ''),
+        layer: 'profile.longTerm', keptId: plan.keep.id || '', keptText: plan.keep.text || '',
+        mergedAt: now, mergedReason: 'long-duplicate'
+      });
+    }
+  }
+  fs.appendFileSync(archived, rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  for (const plan of plans) {
+    for (const it of plan.deletable) mergeLongInto(plan.keep, it, now);
+    const drop = new Set(plan.deletable);
+    plan.data.longTerm = (plan.data.longTerm || []).filter((x) => !drop.has(x));
+    plan.data.updatedAt = now;
+    audit(plan.data, 'merge-long', 'longTerm', `${plan.deletable.length} 条并入 ${String(plan.keep.text || '').slice(0, 60)}`);
+    writeProfile(d, plan.data);
+  }
+  return { scanned, profiles: new Set(plans.map((p) => p.data.userId)).size, merged: removedCount, archived, details };
+}
+
 function uidOf(uid) {
   return String(uid ?? '').replace(/\D/g, '');
 }
@@ -238,7 +478,7 @@ export function ingestObservation(dir, uid, chatKey, { content, kind = 'general'
   touch(data, chatKey);
   const conf = Number(confidence) || 60;
 
-  const hitLong = data.longTerm.find((it) => it.text === text || sim(it.text, text) >= 0.78);
+  const hitLong = data.longTerm.find((it) => sameLongTerm(it.text, text));
   if (hitLong) {
     hitLong.hits = (hitLong.hits || 1) + 1;
     hitLong.lastVerified = nowMs();
@@ -338,7 +578,7 @@ export function ingestShortObservation(dir, uid, chatKey, { content, kind = 'gen
   const at = nowMs();
   const ck = String(chatKey || '');
   // 已经是长期结论的，不再占原料池；但上面的别名/名字改动仍要落盘（此前这里直接 return 会丢）
-  if (data.longTerm.some((it) => it.text === text || sim(it.text, text) >= 0.78)) {
+  if (data.longTerm.some((it) => sameLongTerm(it.text, text))) {
     writeProfile(dir, data);
     return { status: 'duplicate' };
   }
@@ -428,7 +668,7 @@ export function addLongTerm(dir, uid, chatKey, { content, kind = 'general', conf
     data.aliases.push(String(name).trim());
   }
   touch(data, chatKey);
-  const hit = data.longTerm.find((it) => it.text === text || sim(it.text, text) >= 0.78);
+  const hit = data.longTerm.find((it) => sameLongTerm(it.text, text));
   if (hit) {
     hit.hits = (hit.hits || 1) + 1;
     hit.lastVerified = nowMs();
@@ -437,7 +677,7 @@ export function addLongTerm(dir, uid, chatKey, { content, kind = 'general', conf
     if (pinned) hit.pinned = true;
     if (!Array.isArray(hit.chats)) hit.chats = [];
     if (!hit.chats.includes(String(chatKey))) hit.chats.push(String(chatKey));
-    data.candidates = (data.candidates || []).filter((c) => !(c.text === text || sim(c.text, text) >= 0.78));
+    data.candidates = (data.candidates || []).filter((c) => !sameLongTerm(c.text, text));
     enforceLongCap(data, { cap: longCap, shortTtlDays, now: nowMs(), protectId: hit.id });
     writeProfile(dir, data);
     return hit;
@@ -449,7 +689,7 @@ export function addLongTerm(dir, uid, chatKey, { content, kind = 'general', conf
     chats: chatKey ? [String(chatKey)] : []
   };
   data.longTerm.push(item);
-  data.candidates = (data.candidates || []).filter((c) => !(c.text === text || sim(c.text, text) >= 0.78));
+  data.candidates = (data.candidates || []).filter((c) => !sameLongTerm(c.text, text));
   audit(data, 'add', 'longTerm', text.slice(0, 60));
   enforceLongCap(data, { cap: longCap, shortTtlDays, now: nowMs(), protectId: item.id });
   writeProfile(dir, data);
@@ -598,10 +838,11 @@ export function demoteTraitToLong(dir, uid, id = '') {
   const t = (data.persona?.traits || []).find((x) => String(x.id) === String(id));
   if (!t) return null;
   data.persona.traits = data.persona.traits.filter((x) => String(x.id) !== String(id));
-  const hit = (data.longTerm || []).find((x) => x.text === t.text || sim(x.text, t.text) >= 0.78);
+  const hit = (data.longTerm || []).find((x) => sameLongTerm(x.text, t.text));
   if (hit) {
     hit.hits = (Number(hit.hits) || 1) + 1;
     hit.lastVerified = nowMs();
+    hit.confidence = Math.max(Number(hit.confidence) || 0, Number(t.confidence) || 0);
     hit.promoted = false;
   } else {
     data.longTerm.push({
@@ -648,9 +889,10 @@ export function demoteLongToCandidate(dir, uid, id = '') {
 const STICKY_KINDS = new Set(['preference', 'relation', 'general']);
 
 export function demoteStale(dir, { longDays = 0, stickyDays = 0, traitDays = 0, shortTtlDays = 60, longCap = 5 } = {}) {
-  const out = { scanned: 0, long: 0, trait: 0, cap: 0, candidates: 0 };
+  const out = { scanned: 0, long: 0, trait: 0, cap: 0, candidates: 0, merged: 0 };
   const now = nowMs();
   try { out.candidates = pruneCandidates(dir, { now }).removed; } catch { /* 清候选失败不影响回落 */ }
+  try { out.merged = mergeDuplicateLongTerms(dir, { now }).merged; } catch { /* 合并失败不影响回落 */ }
   const ttlMs = Math.max(1, Number(shortTtlDays) || 60) * 86400000;
   const cutLong = longDays > 0 ? now - longDays * 86400000 : 0;
   // 属性类窗口：stickyDays 为 0 时跟随 longDays（等于旧行为），两者都给 0 就都不动
@@ -691,9 +933,11 @@ export function demoteStale(dir, { longDays = 0, stickyDays = 0, traitDays = 0, 
         const ref = Math.max(Number(t.lastVerified) || 0, Number(t.firstSeen) || 0);
         if (!ref || ref >= cutTrait) continue;
         data.persona.traits = data.persona.traits.filter((x) => x !== t);
-        const hit = (data.longTerm || []).find((x) => x.text === t.text || sim(x.text, t.text) >= 0.78);
+        const hit = (data.longTerm || []).find((x) => sameLongTerm(x.text, t.text));
         if (hit) {
           hit.hits = (Number(hit.hits) || 1) + 1;
+          hit.lastVerified = now;
+          hit.confidence = Math.max(Number(hit.confidence) || 0, Number(t.confidence) || 0);
           hit.promoted = false;
         } else {
           data.longTerm.push({
@@ -1082,7 +1326,7 @@ export function buildProfileBlock({ dir, chatKey = '', userIds = null, limits = 
       const obs = (p.observations || [])
         .filter((it) => it.status !== '废弃' && !it.flag && !isSensitive(it.text))
         .filter((it) => !Number(it.expiresAt) || Number(it.expiresAt) > now)
-        .filter((it) => !(p.longTerm || []).some((l) => l.text === it.text || sim(l.text, it.text) >= 0.78))
+        .filter((it) => !(p.longTerm || []).some((l) => sameLongTerm(l.text, it.text)))
         .filter((it) => !(p.persona?.traits || []).some((t) => sim(t.text, it.text) >= 0.8))
         .filter((it) => !picked.some((l) => sim(l.text, it.text) >= 0.8))
         .sort((a, b) => (Number(b.lastSeen) || 0) - (Number(a.lastSeen) || 0)

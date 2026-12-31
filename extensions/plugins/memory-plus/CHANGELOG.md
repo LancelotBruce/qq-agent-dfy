@@ -1,3 +1,11 @@
+## 2.17.14（2026-12-31）长期重复合并
+
+- **问题**：同一件事换个说法写进 `longTerm`（如北北川的「弟弟/车」2 条、无一的「贵民大/放假」3 条），原 `sim >= 0.78` 只拦字面几乎一致的，改写全漏。
+- **新增 `sameLongTerm(a,b)`**：去标点/括注后判同；剥短公共前缀（人名/昵称）后 2-gram Jaccard ≥ 0.55；分词关键词包含度 ≥ 0.62 且 Jaccard ≥ 0.35。否定词有无不同、数字集合互不包含时不判同，避免把「喜欢/不喜欢」「29号/30号」误并。
+- **写入防重**：`ingestObservation`、`ingestShortObservation`、`addLongTerm`、`demoteTraitToLong`、`demoteStale` 回落画像、`buildProfileBlock` 近期观察过滤改用同一判定；`addLongTerm` 命中同义时保留原条、累加 hits。
+- **存量合并 `mergeDuplicateLongTerms`**：挂进 `demoteStale`（6 小时维护），也可单独 dryRun；重复项先写 `<记忆根>/_长期合并留存.jsonl` 再改写档案；保留项优先受保护条目/信息更全者，字段合并、hits 累加，`mergedFrom` 留痕。
+- 本机预扫 88 份档案：6 组 7 条重复待并（长期 49 → 42）；只读演练与临时副本实测通过。
+
 ## 2.17.13（2026-12-27）单人整理不再冒充"整群整理过"
 
 - 面板「整理他」走的是同一套 `consolidateChat`，结束时会写 `lastConsolidatedAt` —— 自动整理拿这个时间当门槛，等于"只整理了一个人，整群 12 小时不再跑"。修法：只有整群整理（没指定 userIds）才写这个时间戳。
