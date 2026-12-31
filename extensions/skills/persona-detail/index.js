@@ -709,7 +709,11 @@ function isAdmin(chatKey) {
   if (!admins.length) return { ok: false, why: '未配置管理员 QQ 号' };
   const c = senderCache.get(String(chatKey));
   if (!c) return { ok: false, why: '无法确认发送者身份，请重新发一条' };
-  const hit = [...c.ids].some((id) => admins.includes(id));
+  // 只认这一轮的触发者本人：早先按整批发送者并集判断，管理员 30 分钟内说过一句，
+  // 同批次任何人都能过校验（群友诱导即可绕过待确认队列直接改档案）。
+  const trigger = String(c.trigger || '').trim();
+  if (!trigger) return { ok: false, why: '无法确认发送者身份，请重新发一条' };
+  const hit = admins.includes(trigger);
   return hit ? { ok: true, why: '' } : { ok: false, why: '只有管理员能管理细节档案' };
 }
 
@@ -1221,11 +1225,17 @@ export const hooks = {
     try {
       if (!chatKey) return;
       const ids = new Set();
+      let atMeSender = '';
+      let lastSender = '';
       for (const e of triggerEntries || []) {
         const sid = String(e?.senderId ?? '').trim();
-        if (sid && !e?.self) ids.add(sid);
+        if (!sid || e?.self) continue;
+        ids.add(sid);
+        lastSender = sid;
+        if (e?.atMe) atMeSender = sid;
       }
-      if (ids.size) senderCache.set(String(chatKey), { ids, at: Date.now() });
+      const trigger = atMeSender || lastSender;
+      if (ids.size) senderCache.set(String(chatKey), { ids, trigger, at: Date.now() });
       const now = Date.now();
       for (const [k, v] of senderCache) {
         if (now - v.at > 30 * 60 * 1000) senderCache.delete(k);
