@@ -625,6 +625,16 @@ export function setup(ctx) {
   });
 }
 
+/**
+ * 宿主停用 / 热重载 / 退出时调用（loader 的 deactivate 阶段）。
+ * 这是收尾落盘唯一有效的时机：此刻 entry.deactivating=true，ctx 仍判有效、storage 可写；
+ * 若留给 dispose 阶段的 lifecycle.onStop，ctx 已失效，只会刷一条
+ * 「shadow 落盘失败：插件实例已失效」并丢掉最后一批不足 20 条的样本。
+ */
+export function deactivate() {
+  try { shadowFlush(true); } catch { /* 收尾失败不阻断卸载 */ }
+  ctxRef = null;   // 之后 onStop 兜底再调一次也只会静默返回，不再误报
+}
 /** 自测用。 */
 export const internals = { DEFAULT_FILLERS, isMediaOnly, isFiller, waterReason, bumpStreak, streaks, lastBotSpeakAt, stats, handle,
   botBrake, botBrakeDecide, botBrakeSettings, BOT_BRAKE_KEY,
