@@ -50,7 +50,7 @@
       {
         "id": "memory-recall-guide",
         "title": "回忆旧聊天",
-        "content": "【回忆旧聊天】有人提起更早的事、或你记不全的人名/约定/梗，先调 memory-recall__memory_recall（写具体名词比整句准，也可直接写日期/时段；查人写外号）。搜不到就说记不清，别编。只用来翻旧对话原文和时间点：问某人性情、偏好、印象用 recall_impression；问今天或最近的约定、未决事项用 ledger_search。",
+        "content": "【回忆旧聊天】要翻旧对话的时间点和原话，用 memory-recall__memory_recall；问某人性情、偏好、印象用 recall_impression；问今天或最近的约定、未决事项用 ledger_search。",
         "priority": 45
       }
     ]
