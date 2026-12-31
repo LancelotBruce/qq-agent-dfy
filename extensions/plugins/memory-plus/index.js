@@ -358,10 +358,20 @@ function ownerId() { return String(cfg().ownerQq || '').replace(/\D/g, ''); }
 // 但绝不入档：① 扫描存档时不把它的发言当候选；② 不许拿它的话当某个成员的原话出处。
 // 两条闸门一关，"删了记忆十分钟后又从存档复活"这条链就断了。
 const BOT_UIN_DEFAULT = '1000000000';
+let botUinFallbackNoted = false;
 function botUinSet() {
   const raw = cfg().botUins;
   const list = Array.isArray(raw) ? raw : String(raw ?? BOT_UIN_DEFAULT).split(/[\s,，;；、]+/);
-  const ids = list.map((x) => String(x).replace(/\D/g, '')).filter(Boolean);
+  // 占位号是发布态留的空位（plugin.json 的默认值就是它），不是真号。
+  // 只改配置治不了根：升级、重装、新建账号工作区都会把设置回落到占位号，
+  // 一旦被当成真号用，连代码里的默认真号也一起盖掉，双 Bot 隔离直接失效
+  // （12-25 修过一次，12-31 复现）。这里按「未设置」处理，回落到默认值。
+  const digits = list.map((x) => String(x).replace(/\D/g, ''));
+  const ids = digits.filter((x) => x && !PSEUDO_UIDS.has(x));
+  if (!ids.length && !botUinFallbackNoted) {
+    botUinFallbackNoted = true;
+    log(`[botUins] 设置里只有占位号或空值（${digits.join(',') || '空'}），按未设置处理，回落到默认的其他机器人号`);
+  }
   return new Set(ids.length ? ids : [BOT_UIN_DEFAULT]);
 }
 function isBotUin(id) {
@@ -5538,6 +5548,12 @@ export function setup(api) {
   }
   try { installSupersedeHooks(); } catch (error) { api.error?.(`安装取代钩子失败：${error?.message ?? error}`); }
   api.log('记忆与存档优化已加载（长期/短期两层记忆 + 聊天记录检索 + 存档清理 + 一键回档）');
+  // 双 Bot 隔离目标自检：把实际生效的集合写进日志。配置被回落成占位号时会回落到默认值，
+  // 从这一行就能看出隔离到底在挡谁（12-25 修过一次、12-31 又复发过，复发点在这里可见）。
+  try {
+    const ids = [...botUinSet()];
+    api.log(`[botUins] 其他机器人隔离目标：${ids.join(',') || '（空）'}`);
+  } catch { /* 自检失败不影响功能 */ }
 }
 
 /** 被启用（或热重载后重新激活）：装界面、起定时器。 */
@@ -5607,4 +5623,6 @@ export function available() {
 }
 
 export { consolidateChat, chatOverview, refreshSnapshot as _refreshSnapshot, jobSnapshot as _jobSnapshot, ruleExtract as _ruleExtract, maybeAutoExtract as _maybeAutoExtract };
-export const internals = { resolveMember, applyRename, applyFact };
+export const internals = { resolveMember, applyRename, applyFact,
+  // 自测用：直接观测 botUinSet 的解析结果，并临时替换 cfg 输入。
+  botUinSet, isBotUin, __setCfg: (o) => { cfg = () => (o || {}); } };
