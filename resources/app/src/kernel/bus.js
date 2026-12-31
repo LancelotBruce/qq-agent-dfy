@@ -3,13 +3,17 @@
 const NAMES = new Set([
   // 日志与生命周期
   'log', 'server.ready', 'plugin.loaded', 'plugin.unloaded', 'plugin.error', 'extensions.changed',
+  'plugin.circuit-open', // 熔断开闸诊断（2026-12-31 修）：发端 plugin-loader.js:1226，此前未登记被丢弃
   // 消息链路（M1 接线）
   'message.in', 'message.out', 'message.sent', 'wake',
   // 会话与存档（M1）
   'session.start', 'session.update', 'session.delta', 'session.end', 'chat.update', 'memory.update',
   // 传输与外部进程状态（M1/M4）
-  'onebot.status', 'transport.status', 'local-protocols', 'protocol-login', 'accounts', // 工具与权限
+  // local-protocols.launched（2026-12-31 修）：协议端启动就绪的内部事件，发端
+  // protocols/manager.js:225、收端 accounts/manager.js:241，此前未登记导致双向失效
+  'onebot.status', 'transport.status', 'local-protocols', 'local-protocols.launched', 'protocol-login', 'accounts', // 工具与权限
   'tool.call', 'tool.result', 'permission.ask', 'permission.decision',
+  'tool.conflict', // 工具 id 撞车诊断（2026-12-31 修）：发端 tools.js:75，此前未登记被丢弃
   // LLM / 遥测 / 其它周期行为
   'llm.call', 'telemetry.tick', 'reminder.fire', 'market.install', 'feedback', 'status',
   // 周期同步结果（价格源 / 云端屏蔽名单，2026-10-06）：内核 emit，面板与日志可观察
