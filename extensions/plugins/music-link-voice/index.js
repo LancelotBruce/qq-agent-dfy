@@ -1755,16 +1755,38 @@ function mp3Duration(buf) {
 
 // ── 发送 ──────────────────────────────────────────────────────────────────
 
+// 缓存目录只是「发送时要有个本地文件路径」的落脚点：文件名带时间戳+随机数，发完不复用。
+// 原来只按「留最近 30 个」收口，但单条语音 4–7 MB，30 个就能堆到 100 MB 以上，所以再加一道
+// 体积上限：旧的先删，刚写进去那一个（发送还要读）永远留着。
+const CACHE_KEEP_FILES = 30;
+const CACHE_MAX_BYTES = 40 * 1024 * 1024;
+
+function pruneCache(keepPath = '') {
+  const entries = [];
+  let total = 0;
+  for (const name of fs.readdirSync(cacheDir)) {
+    const p = path.join(cacheDir, name);
+    try {
+      const st = fs.statSync(p);
+      if (!st.isFile()) continue;
+      entries.push({ p, t: st.mtimeMs, size: st.size, keep: p === keepPath });
+      total += st.size;
+    } catch { /* 读不到就跳过 */ }
+  }
+  entries.sort((a, b) => a.t - b.t);   // 旧的在前
+  let count = entries.length;
+  for (const e of entries) {
+    if (total <= CACHE_MAX_BYTES && count <= CACHE_KEEP_FILES) break;
+    if (e.keep) continue;
+    try { fs.unlinkSync(e.p); total -= e.size; count -= 1; } catch { /* 删不掉就下次再说 */ }
+  }
+}
+
 function writeCache(bytes, ext) {
   try { fs.mkdirSync(cacheDir, { recursive: true }); } catch { /* 已存在 */ }
   const file = path.join(cacheDir, `music-${Date.now()}-${Math.floor(Math.random() * 1e6)}.${ext}`);
   fs.writeFileSync(file, bytes);
-  try {
-    const files = fs.readdirSync(cacheDir).map((n) => path.join(cacheDir, n))
-      .map((p) => ({ p, t: (() => { try { return fs.statSync(p).mtimeMs; } catch { return 0; } })() }))
-      .sort((a, b) => a.t - b.t);
-    for (const f of files.slice(0, Math.max(0, files.length - 30))) fs.unlinkSync(f.p);
-  } catch { /* 清理失败无所谓 */ }
+  try { pruneCache(file); } catch { /* 清理失败无所谓 */ }
   return file;
 }
 
@@ -2240,6 +2262,8 @@ export function setup(ctx) {
     cacheDir = path.join(process.cwd(), 'data', 'music-voice-cache');
     try { fs.mkdirSync(cacheDir, { recursive: true }); } catch { /* ignore */ }
   }
+  // 启动时先按上限收一遍（旧版只按 30 个计数，可能已经堆到 100 MB 以上）。
+  try { pruneCache(); } catch { /* 启动清理失败不影响使用 */ }
 
   // 点歌这件事的判断标准写在提示词里，交给模型泛化；插件不再用关键词猜意图。
   try {
@@ -2383,4 +2407,4 @@ export function setup(ctx) {
 
 export function available() { return true; }
 
-export const internals = { singerLike, flatName, splitSingers, tooShort, tooLong, isShortish, candidatesOf, nameCovers, handleLink, resolveSong, findOnQQ, audioOf, sendVoice, sendRecord, parseLink, splitTitle, scoreSong, pickBest, scanMp3, trimMp3, mp3Duration, pickLink, cookieOf, panelCookieOf, cookieFields, uinOf, hasRefreshToken, diagOf, canRefresh, whyNoRefresh, renewedKeys, withRenewedCookie, wallText, cfg, descTokens, scoreByDesc, rankByDescription, searchByDescription, pointByDescription, playByQuery, relatedTo, pickByVersion, versionOf, reviewOf, captionOf, onIncoming, normSong, ledgerKey, findLedgerEntry, recordSong, annoyOf, annoyMoodText, songLedger };
+export const internals = { singerLike, flatName, splitSingers, tooShort, tooLong, isShortish, candidatesOf, nameCovers, handleLink, resolveSong, findOnQQ, audioOf, sendVoice, sendRecord, writeCache, pruneCache, parseLink, splitTitle, scoreSong, pickBest, scanMp3, trimMp3, mp3Duration, pickLink, cookieOf, panelCookieOf, cookieFields, uinOf, hasRefreshToken, diagOf, canRefresh, whyNoRefresh, renewedKeys, withRenewedCookie, wallText, cfg, descTokens, scoreByDesc, rankByDescription, searchByDescription, pointByDescription, playByQuery, relatedTo, pickByVersion, versionOf, reviewOf, captionOf, onIncoming, normSong, ledgerKey, findLedgerEntry, recordSong, annoyOf, annoyMoodText, songLedger };
